@@ -111,6 +111,14 @@ RUN set -eux; \
     echo "${SHA256}  /tmp/kirocli.zip" | sha256sum -c -; \
     unzip -q /tmp/kirocli.zip -d /tmp; \
     Q_INSTALL_GLOBAL=1 Q_SKIP_SETUP=1 /tmp/kirocli/install.sh; \
+    # kiro-cli 3.10.0's installer ignores Q_INSTALL_GLOBAL and writes to
+    # /root/.local/bin, which neither root's PATH nor the runtime user can use.
+    # Move whatever it wrote there to /usr/local/bin. Older installers wrote to
+    # /usr/local/bin directly, so this is a no-op for them.
+    if [ -d /root/.local/bin ]; then \
+        for f in /root/.local/bin/*; do [ -e "$f" ] && install -m 0755 "$f" /usr/local/bin/; done; \
+        rm -rf /root/.local/bin; \
+    fi; \
     rm -rf /tmp/kirocli /tmp/kirocli.zip /tmp/kirocli-manifest.json; \
     mkdir -p /usr/local/share/kirocrew; \
     printf '%s\n' "${RESOLVED}" > /usr/local/share/kirocrew/kiro-cli-version; \
