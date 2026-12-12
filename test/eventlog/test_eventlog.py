@@ -17,9 +17,7 @@ from kiro_crew.eventlog.service import MemberEventLogService
 from kiro_crew.projection import ProjectionRegistry
 
 
-# ---------------------------------------------------------------------------
 # MemberLog
-# ---------------------------------------------------------------------------
 def _log(tmp_path, slug="alice"):
     return MemberLog(slug)
 
@@ -174,9 +172,7 @@ def test_history_newest_first_and_before(tmp_path):
     assert [e["seq"] for e in h2] == [2, 1]
 
 
-# ---------------------------------------------------------------------------
 # Projections
-# ---------------------------------------------------------------------------
 def _registry():
     reg = ProjectionRegistry()
     for u in all_units():
@@ -276,9 +272,7 @@ def test_disposer_removes_unit():
     assert types.PROJ_DRIVING not in reg.snapshot("alice")["values"]
 
 
-# ---------------------------------------------------------------------------
 # Service
-# ---------------------------------------------------------------------------
 def test_service_ensure_append_snapshot(tmp_path, monkeypatch):
     import kiro_crew.members as members
 
@@ -496,24 +490,22 @@ def test_redact_projection_value_scrubs_keys_not_just_values():
 
 
 def test_redact_projection_value_scrubs_short_url_secret_param():
-    """A short URL-embedded credential whose query is under the exfiltration
-    heuristic's length floor and whose value is not credential-shaped
-    (`?api_key=abc123`) is not altered by the exfiltration or credential passes,
-    so the projection chain must apply the URL-secret-parameter layer the
-    sibling roster egress carries. The roster projection block of GET /api/members
+    """A short URL-embedded credential whose value is not credential-shaped
+    (`?api_key=abc123`) is masked by its parameter name alone, as the sibling
+    roster egress masks it. The roster projection block of GET /api/members
     and the live member-projection WS push both fold this function and the roster
     ROW masks the same leaf, so the value is masked here too."""
     from kiro_crew.eventlog.service import _redact_projection_value
 
     leaf = "https://h.example/v1?api_key=abc123"
     out = _redact_projection_value({"roster": {"model": leaf}})
-    assert out["roster"]["model"] == "https://h.example/v1?api_key=[REDACTED]"
+    assert out["roster"]["model"] == "https://h.example/v1?api_key=[REDACTED: credential]"
     assert "abc123" not in json.dumps(out)
 
     # Nested-list leaf: the str branch runs under list recursion too, so a secret
     # carried inside a list value is masked just as a nested dict value is.
     nested = _redact_projection_value({"roster": {"models": [leaf]}})
-    assert nested["roster"]["models"] == ["https://h.example/v1?api_key=[REDACTED]"]
+    assert nested["roster"]["models"] == ["https://h.example/v1?api_key=[REDACTED: credential]"]
     assert "abc123" not in json.dumps(nested)
 
 
@@ -531,6 +523,8 @@ def test_service_broadcast_never_raises(tmp_path, monkeypatch):
     svc.ensure("carol", "Carol")
     # Must not raise out of append.
     svc.append("carol", types.SLOT_OPENED, {"slot_key": "member-carol"})
+    # The failed push costs the frame only: the event was still folded.
+    assert svc.snapshot("carol")["values"][types.PROJ_DRIVING]["open"] == ["member-carol"]
 
 
 def test_service_ensure_is_idempotent(tmp_path, monkeypatch):
@@ -854,9 +848,7 @@ class TestEnsureCostsAStatOnARepeat:
         assert types.MEMBER_BINDING in etypes, etypes
 
 
-# ---------------------------------------------------------------------------
 # MemberLog: publishing the header, and the failures a real filesystem hands back
-# ---------------------------------------------------------------------------
 def test_create_is_a_no_op_when_another_writer_published_first(tmp_path, monkeypatch):
     """Two spawns can call ``create`` for the same member at once.
 

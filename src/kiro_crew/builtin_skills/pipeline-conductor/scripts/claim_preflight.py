@@ -215,7 +215,16 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+#: ``owner/repo`` for the ``gh`` calls below, bounded at GitHub's own widths: a
+#: login is 1-39 characters, a repository name at most 100 (the same numbers
+#: ``kiro_crew.github_runner`` publishes; this script runs as a bare file without
+#: ``kiro_crew`` on the import path, and a test pins the two spellings together).
+#: ``\Z``, not ``$``: ``$`` also matches before a final newline.
+_GITHUB_MAX_OWNER_CHARS = 39
+_GITHUB_MAX_REPO_CHARS = 100
+_REPO_RE = re.compile(
+    rf"^[A-Za-z0-9._-]{{1,{_GITHUB_MAX_OWNER_CHARS}}}/[A-Za-z0-9._-]{{1,{_GITHUB_MAX_REPO_CHARS}}}\Z"
+)
 
 #: What a closure request has to be ABOUT. Measured: `\bplease\s+close\b` alone
 #: fired on "Please close the file after reading it" and "Remember to please
@@ -1523,10 +1532,10 @@ def verdict(checks: dict) -> tuple[str, str, dict]:
         if prose.get("closure_requested"):
             # NOT CLOSE. A prose reading is the weakest evidence this script
             # collects and closing is the strongest thing it could do with it,
-            # aimed at work somebody else may still be doing. Nine false-CLOSE
-            # paths in one review made the case that the pairing was the defect
-            # rather than the patterns, so the reading survives and the response
-            # is withheld: the item leaves the dispatch queue, nothing is
+            # aimed at work somebody else may still be doing. The pairing, not
+            # any one pattern, is what produces false closes, so the reading
+            # survives and the response is withheld: the item leaves the
+            # dispatch queue, nothing is
             # written, and a human or the conductor decides. Rule 1 above still
             # closes, on a merge commit that is an ancestor of the base.
             return (

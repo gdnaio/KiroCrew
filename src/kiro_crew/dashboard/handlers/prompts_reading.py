@@ -29,7 +29,11 @@ from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.executors import discovery_executor
 from kiro_crew.frontmatter import SKILL_LOADER, parse_frontmatter
 from kiro_crew.hooks import safe_read_file_bytes_nolink, validate_file_path
-from kiro_crew.security import redact_credentials, redact_exfiltration_urls
+from kiro_crew.security import (  # noqa: F401 - pinned by test_prompts_handler_facade.py
+    redact_credentials,
+    redact_exfiltration_urls,
+)
+from kiro_crew.user_json import wide_bom_reason
 
 from ._shared import _read_session_key
 
@@ -131,7 +135,11 @@ def _extract_sop_description(path: Path) -> str:
     unbounded by-name read could not do.
     """
     # Strict decode: a file that is not UTF-8 has no description we can trust,
-    # and replacement characters would put mojibake in the list.
+    # and replacement characters would put mojibake in the list. ``utf-8-sig``
+    # is still strict; it drops a leading byte-order mark so the column-0
+    # frontmatter fence of a file saved "UTF-8 with BOM" is still seen. A file
+    # saved as UTF-16 or UTF-32 is not decoded: its row says so and how to fix it
+    # (``user_json.wide_bom_reason``), the line the @mention refusal gives.
     try:
         canonical = validate_file_path(str(path))
         if canonical is None:
@@ -143,7 +151,7 @@ def _extract_sop_description(path: Path) -> str:
         if raw is None:
             _audit_unread("api_prompts", "prompt", "error", {"path": str(path)})
             return ""
-        return _description_from_text(raw.decode("utf-8"))
+        return wide_bom_reason(raw) or _description_from_text(raw.decode("utf-8-sig"))
     except (OSError, UnicodeDecodeError):
         return ""
 
@@ -180,8 +188,9 @@ def _gated_sop_description(path: Path, root_real: Path) -> str:
     withheld read is SEL-recorded — an entry listing with no description is
     otherwise byte-identical to a prompt that simply has none, so a planted alias
     would leave the operator nothing to find. Strict decode, so a file that is not
-    UTF-8 yields no description rather than mojibake; that one is NOT recorded,
-    being a property of bytes the gate already admitted.
+    UTF-8 yields no description rather than mojibake, and one saved as UTF-16 or
+    UTF-32 yields the re-save reason; neither is recorded, being a property of
+    bytes the gate already admitted.
 
     ``allow_truncate`` rather than a byte cap, for the reason
     :func:`_extract_sop_description` gives: a description is frontmatter or a
@@ -195,7 +204,7 @@ def _gated_sop_description(path: Path, root_real: Path) -> str:
         _audit_unread("api_prompts", "prompt", "error", {"path": str(path)})
         return ""
     try:
-        return _description_from_text(raw.decode("utf-8"))
+        return wide_bom_reason(raw) or _description_from_text(raw.decode("utf-8-sig"))
     except UnicodeDecodeError:
         return ""
 
@@ -272,8 +281,9 @@ def _local_prompt_entry(name: str, project_dir: Path | None) -> dict[str, Any] |
 def _redact_prompt(p: dict[str, Any]) -> None:
     """Redact credential patterns and exfiltration URLs from prompt metadata."""
     for field in ("description", "path"):
-        p[field], _ = redact_credentials(p[field])
-        p[field], _ = redact_exfiltration_urls(p[field])
+        from kiro_crew.security import redact
+
+        p[field] = redact(p[field])
 
 
 async def api_prompts(request: web.Request) -> web.Response:

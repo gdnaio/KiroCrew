@@ -9,6 +9,7 @@ pack files. The module-wide autouse fixtures come from ``apps_registry_helpers.p
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import shutil
@@ -22,9 +23,11 @@ import pytest
 from apps_registry_helpers import _catalog_absent  # noqa: F401 - fixture
 from apps_registry_helpers import _explicit_registry_execution_admission  # noqa: F401 - fixture
 from apps_registry_helpers import unsandboxed_spawn  # noqa: F401 - fixture
+from git_maintenance_helpers import GIT_MAINTENANCE_OFF_CONFIG
 
 from kiro_crew import platform_compat
 from kiro_crew.apps import registry
+from kiro_crew.config.paths import config_dir
 from kiro_crew.testing.wait import await_until
 
 
@@ -227,6 +230,32 @@ async def test_credentialed_pull_appends_exec_neutralizers_after_inherited_confi
             }
 
 
+def _registry_fixture_env(home) -> dict[str, str]:
+    """The fixture git env of the transport tests: no global or system config.
+
+    It carries no ``GIT_CONFIG_*`` entries on purpose, since the tests index the
+    entries the transport env appends, so :func:`_init_registry_fixture_repo`
+    keeps auto maintenance off through the repository's own config instead.
+    """
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Registry Test",
+        "GIT_AUTHOR_EMAIL": "registry@example.invalid",
+        "GIT_COMMITTER_NAME": "Registry Test",
+        "GIT_COMMITTER_EMAIL": "registry@example.invalid",
+    }
+
+
+def _init_registry_fixture_repo(git) -> None:
+    """``git init`` through *git*, then turn auto maintenance off in the repo's own config."""
+    git("init", "--quiet", "--template=")
+    for key, value in GIT_MAINTENANCE_OFF_CONFIG:
+        git("config", key, value)
+
+
 @pytest.mark.skipif(
     not platform_compat.IS_POSIX,
     reason="real Git hook inheritance and executable-bit semantics are POSIX-only",
@@ -253,16 +282,7 @@ def test_credential_transport_env_prevents_checkout_and_merge_hooks_from_seeing_
     home.mkdir()
     hooks.mkdir()
 
-    fixture_env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(home),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Registry Test",
-        "GIT_AUTHOR_EMAIL": "registry@example.invalid",
-        "GIT_COMMITTER_NAME": "Registry Test",
-        "GIT_COMMITTER_EMAIL": "registry@example.invalid",
-    }
+    fixture_env = _registry_fixture_env(home)
     commands: list[list[str]] = []
 
     def _git(*args: str, env: dict[str, str] | None = None) -> None:
@@ -284,7 +304,7 @@ def test_credential_transport_env_prevents_checkout_and_merge_hooks_from_seeing_
             pytest.skip("git is unavailable")
         assert completed.returncode == 0, completed.stderr
 
-    _git("init", "--quiet", "--template=")
+    _init_registry_fixture_repo(_git)
     _git("checkout", "--quiet", "-b", "main")
     (repo / "payload.txt").write_text("base\n", encoding="utf-8")
     _git("add", "payload.txt")
@@ -432,16 +452,7 @@ def test_checkout_filter_sees_secret_only_when_given_network_environment(tmp_pat
         encoding="utf-8",
     )
     filter_command = f'"{sys.executable}" "{filter_script}"'
-    fixture_env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(tmp_path),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Registry Test",
-        "GIT_AUTHOR_EMAIL": "registry@example.invalid",
-        "GIT_COMMITTER_NAME": "Registry Test",
-        "GIT_COMMITTER_EMAIL": "registry@example.invalid",
-    }
+    fixture_env = _registry_fixture_env(tmp_path)
 
     def _git(*args, env):
         try:
@@ -460,7 +471,7 @@ def test_checkout_filter_sees_secret_only_when_given_network_environment(tmp_pat
             pytest.skip("git is unavailable")
         assert completed.returncode == 0, completed.stderr
 
-    _git("init", "--quiet", "--template=", env=fixture_env)
+    _init_registry_fixture_repo(functools.partial(_git, env=fixture_env))
     (repo / ".gitattributes").write_text("payload.txt filter=leak\n", encoding="utf-8")
     (repo / "payload.txt").write_text("payload\n", encoding="utf-8")
     _git("add", ".gitattributes", "payload.txt", env=fixture_env)
@@ -780,7 +791,7 @@ async def test_double_cancel_waits_for_fetch_cleanup_before_restoring_checkout(
     async def _spawn(*argv, **_kwargs):
         return _Proc(argv)
 
-    def _gated_rmtree(path):
+    def _gated_rmtree(path, **_kwargs):
         nonlocal cleanup_calls
         cleanup_calls += 1
         if cleanup_calls == 1:
@@ -789,6 +800,7 @@ async def test_double_cancel_waits_for_fetch_cleanup_before_restoring_checkout(
         shutil.rmtree(path, ignore_errors=True)
         if cleanup_calls == 1:
             cleanup_done.set()
+        return True
 
     monkeypatch.setattr(registry, "is_clone_host_trusted", lambda _url: True)
     monkeypatch.setattr(registry, "_clone_origin_url", _origin)
@@ -831,23 +843,13 @@ async def test_double_cancel_waits_for_fetch_cleanup_before_restoring_checkout(
     assert (dest / "local-edit.txt").is_file(), "late cleanup deleted restored checkout"
 
 
-# ---------------------------------------------------------------------------
 # A failed FRESH clone must actually remove the partial checkout on Windows.
 #
-# git writes `.git/objects/pack/*.{pack,idx,rev}` read-only. On Windows that is
-# FILE_ATTRIBUTE_READONLY, so `shutil.rmtree(..., ignore_errors=True)` cannot
-# unlink them and silently reports success over a tree that is still on disk.
-# The update path already copes with a surviving tree -- its `finally` moves the
-# leftover aside so the restore rename cannot collide -- but the fresh-install
-# path had no such guard, so the leftover became permanent: the next install
-# sees `dest/.git` with a matching origin, takes the fast-forward branch, and
-# `git pull` in a never-finished clone fails on every retry.
-#
-# POSIX cannot express this: the read-only bit there does not govern unlink (the
-# parent directory's write permission does), so `rmtree` succeeds either way and
-# the test would be green before the fix. Hence a platform gate rather than a
-# simulated failure -- the real file attribute is the entire mechanism.
-# ---------------------------------------------------------------------------
+# git writes `.git/objects/pack/*` read-only; on Windows `shutil.rmtree(...,
+# ignore_errors=True)` cannot unlink them and reports success. A leftover `dest/.git`
+# sends every retry down the fast-forward branch, where `git pull` fails.
+# POSIX unlink ignores the file's read-only bit, so this needs a platform gate, not a
+# simulated failure.
 
 
 def _partial_clone(dest):
@@ -932,6 +934,32 @@ def _fresh_clone_harness(monkeypatch, dest, *, mode):
         return _Proc()
 
     monkeypatch.setattr(registry, "create_subprocess_limited", _fake_spawn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not platform_compat.IS_POSIX, reason="POSIX mode bits")
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_a_first_checkout_creates_the_app_sources_root_owner_only(monkeypatch, pinned):
+    """Both checkout paths create ``app-sources/`` itself ``0700``, as every data-home directory."""
+    dest = config_dir() / "app-sources" / "demoapp"
+    _fresh_clone_harness(monkeypatch, dest, mode="exit")
+    previous = os.umask(0o022)
+    try:
+        if pinned:
+            await registry._git_fetch_commit(
+                "https://example.com/demo.git",
+                "a" * 40,
+                dest,
+                [],
+                clone_env={},
+                sandbox_mode="strict",
+            )
+        else:
+            await registry._git_clone_or_pull("https://example.com/demo.git", "main", dest, [])
+    finally:
+        os.umask(previous)
+
+    assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
 
 
 @pytest.mark.asyncio

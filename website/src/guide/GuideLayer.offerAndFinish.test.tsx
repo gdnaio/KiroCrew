@@ -11,7 +11,7 @@
  * import cannot be reassigned, src/i18n/dynamicKeys.test.ts allows L's
  * assembled key only in a .test. file.
  */
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
@@ -75,7 +75,9 @@ let qc: QueryClient
 /** *chatSlot* stands in for the open chat pane, whose conversation holds the
  *  offer's row (guide `g1`, the id every fixture here uses). */
 function renderGuide(path: string, extra?: ReactNode, chatSlot: string | null = 'slot-A') {
-  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  // The roster read retries on its own (`retryThroughRestart`); no backoff, so
+  // a failed roster read settles at once.
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   return render(
     <Provider store={store}>
       <QueryClientProvider client={qc}>
@@ -156,7 +158,7 @@ describe('MCP: navigate to the native add form, never install', () => {
   it('resolves only with empty params and navigates to the existing MCP page', () => {
     const r = resolveGuideAction({ id: 'mcp.open_add', params: {} })
     if (!r.ok) throw new Error('expected ok')
-    expect(r.action.enter.to({ pathname: '/chat/slot-A', search: '' })).toBe('/capabilities?tab=mcp')
+    expect(r.action.enter.to({ pathname: '/chat/slot-A', search: '' })).toBe('/capabilities?tab=mcp-servers')
     // Into the form the button opens: the guide ends on its JSON box (where
     // the env variables go), and only the person's Done ends it there.
     expect(r.action.steps.map(st => st.complete.kind)).toEqual(['reach', 'reach', 'ack'])
@@ -182,7 +184,7 @@ describe('MCP: navigate to the native add form, never install', () => {
     await screen.findByTestId('guide-start')
     expect(document.querySelector('[data-guide-anchor="mcp.custom-form"]')).toBeNull()
     fireEvent.click(screen.getByTestId('guide-start'))
-    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/capabilities?tab=mcp'))
+    await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/capabilities?tab=mcp-servers'))
 
     // Step 1: the arrow is on the existing MCP Servers tab; nothing auto-opens.
     expect(await screen.findByText(L('step_mcp_open_tab'))).toBeTruthy()
@@ -241,15 +243,34 @@ describe('MCP: navigate to the native add form, never install', () => {
 
   it('the native pages carry the registered anchors and no guide prefill', () => {
     const src = (rel: string) => readFileSync(path.join(__dirname, rel), 'utf-8')
-    const connections = src('../pages/connections/ConnectionsPage.tsx')
+    const mcpPage = src('../pages/settings/McpManagement.tsx')
     const mcpTab = src('../pages/overview/McpTab.tsx')
     const modal = src('../components/McpCustomServerModal.tsx')
-    expect(connections).toContain(`guideAnchor('${GUIDE_ANCHORS.mcpServersTab}')`)
+    expect(mcpPage).toContain(`guideAnchor('${GUIDE_ANCHORS.mcpServersTab}')`)
     expect(mcpTab).toContain(`guideAnchor('${GUIDE_ANCHORS.mcpAddCustom}')`)
     expect(modal).toContain(`'${GUIDE_ANCHORS.mcpCustomForm}'`)
-    for (const text of [connections, mcpTab, modal]) {
+    for (const text of [mcpPage, mcpTab, modal]) {
       expect(text).not.toMatch(/guide\/GuideContext|useGuide|X-Guide|draft=/)
     }
+  })
+
+  it('no control writes a guide anchor attribute without registering it', () => {
+    // The guide finds an anchor through the registry only (`findGuideAnchor`):
+    // a bare `data-guide-anchor` prop is never found, so the step waits forever.
+    const root = path.join(__dirname, '..')
+    const raw: string[] = []
+    const walk = (dir: string) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name)
+        if (e.isDirectory()) { if (e.name !== 'test') walk(p); continue }
+        if (!/\.tsx$/.test(e.name) || /\.test\.tsx$/.test(e.name)) continue
+        readFileSync(p, 'utf-8').split('\n').forEach((line, i) => {
+          if (/data-guide-anchor=/.test(line) && !/guideAnchor\(/.test(line)) raw.push(`${path.relative(root, p)}:${i + 1}`)
+        })
+      }
+    }
+    walk(root)
+    expect(raw).toEqual([])
   })
 })
 
@@ -284,6 +305,14 @@ describe('in-chat offer card', () => {
     await waitFor(() => expect(writes('/api/guide/claim')).toHaveLength(1))
     expect(writes('/api/guide/claim')[0].body).toEqual({ guide_id: 'g1', tab_id: TAB_ID, revision: 1 })
     await waitFor(() => expect(screen.getByTestId('loc').textContent).toContain('/members'))
+  })
+
+  it('draws Dismiss as the shared secondary button beside Start, not muted, as on a change card', async () => {
+    pending = [guide()]
+    renderGuide('/chat/slot-A')
+    const classes = (await screen.findByTestId('guide-dismiss')).className.split(/\s+/)
+    expect(classes).not.toContain('text-muted')
+    expect(classes).toEqual(expect.arrayContaining(['text-text', 'border-border']))
   })
 
   it('Dismiss cancels and the card is REPLACED by one result line', async () => {
@@ -409,7 +438,7 @@ describe('in-chat offer card', () => {
     expect(endedBySlot([{ ...recent, dismissed: true }], new Set())['slot-A']).toBeUndefined()
   })
 
-  it('a completed crewmate guide leaves the created line in the chat', async () => {
+  it('a completed mate guide leaves the created line in the chat', async () => {
     pending = [guide()]
     renderGuide('/chat/slot-A')
     await screen.findByTestId('guide-start')
@@ -478,7 +507,7 @@ describe('a surface the guide opened', () => {
     expect(onClose).not.toHaveBeenCalled()
   })
 
-  it('the Crewmates page wires it to the New crewmate card and its edited flag', () => {
+  it('the Mates page wires it to the New mate card and its edited flag', () => {
     const src = readFileSync(path.join(__dirname, '../pages/members/MembersPage.tsx'), 'utf-8')
     expect(src).toMatch(/useGuideOpenedSurface\('crewmate\.create'/)
     expect(src).toMatch(/isPristine: \(\) => !createEditedRef\.current && !createBusyRef\.current/)
@@ -491,7 +520,7 @@ describe('the way back once a guide ends', () => {
   const radarRow = { name: 'radar', kiro_agent: 'kirocrew', slug: 'radar', slot_key: 'slot-radar', running: false }
 
   beforeEach(() => {
-    server.use(http.get('/api/members', () => HttpResponse.json({ members: [pilotRow, radarRow] })))
+    server.use(http.get('/v1/crew/owner/bots', () => HttpResponse.json({ members: [pilotRow, radarRow] })))
   })
 
   /** Owns *slot*'s guide in this tab, away from every chat, and lets it end. */
@@ -590,7 +619,7 @@ describe('the way back once a guide ends', () => {
   })
 
   it.each([['complete', 'finished_completed'], ['cancel', 'finished_cancelled']] as const)(
-    '%s from a crewmate\'s chat: the way back lands on that crewmate\'s thread and keeps its result line',
+    '%s from a mate\'s chat: the way back lands on that mate\'s thread and keeps its result line',
     async (how, finishedKey) => {
       await endOwnedGuide('slot-radar', how)
       const back = await screen.findByTestId('guide-back')
@@ -613,7 +642,21 @@ describe('the way back once a guide ends', () => {
     await waitFor(() => expect(screen.getByTestId('loc').textContent).toBe('/chat?slot=slot-A'))
   })
 
-  it('shows no way back while the user is already on that crewmate\'s chat', async () => {
+  it.each([['complete', 'finished_completed'], ['cancel', 'finished_cancelled']] as const)(
+    '%s of a link guide: the result shows with no way back, since no chat opened it',
+    async (how, finishedKey) => {
+      await endOwnedGuide('guide-link:tab-1', how)
+      await waitFor(() => expect(screen.getByTestId('guide-pill').textContent).toContain(L(finishedKey)))
+      expect(screen.queryByTestId('guide-back')).toBeNull()
+    },
+  )
+
+  it('names no way back for a link guide slot, whatever the roster says', () => {
+    expect(guideReturnFor('guide-link:tab-1', undefined, true)).toBeNull()
+    expect(guideReturnFor('guide-link:tab-1', [{ ...pilotRow, slot_key: 'guide-link:tab-1' }], false)).toBeNull()
+  })
+
+  it('shows no way back while the user is already on that mate\'s chat', async () => {
     setViewedThreadSlot('slot-pilot')
     await endOwnedGuide('slot-pilot', 'complete', '/members?member=pilot')
     await act(async () => { await tickTracker(1) })
@@ -643,7 +686,7 @@ describe('the way back once a guide ends', () => {
     expect(guideReturnFor('slot-cap', [{ ...pilotRow, slot_key: 'slot-cap' }], false)).toEqual({ kind: 'chat', to: '/members?member=pilot' })
   })
 
-  it('reads a crewmate thread from its slot key, never the chat page, which does not show it', () => {
+  it('reads a mate thread from its slot key, never the chat page, which does not show it', () => {
     expect(memberSlugOfSlot('member-radar')).toBe('radar')
     expect(memberSlugOfSlot('member-pilot.memory-pilot-v2')).toBe('pilot')
     for (const k of ['member-', 'member-Radar', 'member--x', 'xmember-radar', 'chat-1-2', 'slot-A']) expect(memberSlugOfSlot(k)).toBeNull()
@@ -662,8 +705,8 @@ describe('the way back once a guide ends', () => {
   it.each([
     ['the roster failed', () => HttpResponse.json({ error: 'boom' }, { status: 500 }), '/members?member=radar'],
     ['the binding moved on', () => HttpResponse.json({ members: [pilotRow, { ...radarRow, name: 'Radar', slot_key: 'member-radar.memory-radar-v2' }] }), '/members?member=Radar'],
-  ])('a crewmate\'s guide goes back to that crewmate when %s', async (_why, members, to) => {
-    server.use(http.get('/api/members', members))
+  ])('a mate\'s guide goes back to that mate when %s', async (_why, members, to) => {
+    server.use(http.get('/v1/crew/owner/bots', members))
     await endOwnedGuide('member-radar', 'complete')
     const back = await screen.findByTestId('guide-back')
     expect(back.textContent).toBe(i18nT('components.meetCrewmatesFlow.back_to_chat'))
@@ -885,11 +928,11 @@ describe('the way back once a guide ends', () => {
   })
 })
 
-describe("the offering crewmate's own words in a guide", () => {
+describe("the offering mate's own words in a guide", () => {
   // The guide's slot is a crewmate's pinned thread, so its words are that
   // crewmate's: the "From" line names it from the roster.
   beforeEach(() => {
-    server.use(http.get('/api/members', () => HttpResponse.json({
+    server.use(http.get('/v1/crew/owner/bots', () => HttpResponse.json({
       members: [{ name: 'radar-keeper', display_name: 'Skipper', kiro_agent: 'kirocrew', slug: 'radar-keeper', slot_key: 'slot-A', running: false }],
     })))
   })
@@ -901,7 +944,7 @@ describe("the offering crewmate's own words in a guide", () => {
   })
   const follows = (a: HTMLElement, b: HTMLElement) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
 
-  it('shows the intro on the offer card under its title, attributed to the offering crewmate', async () => {
+  it('shows the intro on the offer card under its title, attributed to the offering mate', async () => {
     pending = [guide(noted())]
     renderGuide('/chat/slot-A')
     const intro = await screen.findByTestId('guide-offer-intro')
@@ -920,7 +963,7 @@ describe("the offering crewmate's own words in a guide", () => {
   })
 
   it("puts the intro on the first step, under the dashboard's own line, and no note there", async () => {
-    await startCrewmate(<Target anchor={GUIDE_ANCHORS.mcpServersTab} />, noted(), '/capabilities')
+    await startCrewmate(<Target anchor={GUIDE_ANCHORS.mcpServersTab} />, noted(), '/capabilities?tab=mcp-servers')
     const template = await screen.findByTestId('guide-step-text')
     expect(template.textContent).toBe(L('step_mcp_open_tab'))
     const intro = screen.getByTestId('guide-step-intro')
@@ -930,7 +973,7 @@ describe("the offering crewmate's own words in a guide", () => {
   })
 
   it("shows an action's note under its final step and keeps the template line", async () => {
-    await startCrewmate(<Target anchor={GUIDE_ANCHORS.mcpCustomJson} />, noted({ step_index: 2 }), '/capabilities')
+    await startCrewmate(<Target anchor={GUIDE_ANCHORS.mcpCustomJson} />, noted({ step_index: 2 }), '/capabilities?tab=mcp-servers')
     const template = await screen.findByTestId('guide-step-text')
     expect(template.textContent).toBe(L('step_mcp_custom_json'))
     const note = screen.getByTestId('guide-step-note')

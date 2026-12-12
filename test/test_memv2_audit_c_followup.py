@@ -10,6 +10,7 @@ import pytest
 
 from kiro_crew import embeddings as emb
 from kiro_crew.dashboard.handlers import memory as handlers
+from kiro_crew.testing.wait import await_until
 
 
 def model_file(tmp_path):
@@ -109,7 +110,7 @@ async def test_missing_or_stale_stamp_heals_without_operator_action(
         release.set()
         await asyncio.to_thread(worker.join, 5)
         assert not worker.is_alive()
-        backend = await asyncio.wait_for(constructor, 5)
+        backend = await await_until(constructor, what="the shared embedder constructing")
         assert backend.model_path == model
         healed = json.loads((await handlers.api_memory_embedding_status(SimpleNamespace())).body)
         assert ":sha256:" in healed["model_id"]
@@ -128,7 +129,11 @@ async def test_missing_or_stale_stamp_heals_without_operator_action(
     finally:
         release.set()
         if constructor is not None:
-            await asyncio.wait_for(asyncio.gather(constructor, return_exceptions=True), 5)
+            await await_until(
+                asyncio.gather(constructor, return_exceptions=True),
+                what="the constructor settling in teardown",
+                timeout=5,
+            )
         worker = emb._model_verification_thread
         if worker is not None:
             await asyncio.to_thread(worker.join, 5)
@@ -200,6 +205,31 @@ def test_bulk_shared_cache_retries_after_explicit_deadline(tmp_path, monkeypatch
     try:
         assert emb._shared_sync_embed("retry", priority=emb.PRIORITY_BULK) == [1.0, 0.0]
         assert calls == ["retry"]
+    finally:
+        backend.close()
+
+
+def test_expired_work_still_reads_a_cached_vector(tmp_path, monkeypatch):
+    """A cache hit waits for nothing, so the deadline only refuses new inference."""
+    backend = emb.LlamaCppEmbedder(model_path=tmp_path / "model.gguf", dim=2)
+    calls = []
+
+    def infer(texts):
+        calls.extend(texts)
+        return {"data": [{"embedding": [1.0, 0.0]} for _ in texts]}
+
+    backend._llm = SimpleNamespace(create_embedding=infer)
+    monkeypatch.setattr(emb, "get_shared_embedder", lambda: backend)
+    try:
+        assert emb._shared_sync_embed("cached") == [1.0, 0.0]
+        previous = emb.embedding_work.get()
+        emb.embedding_work.set(emb.EmbeddingWork(deadline=0))
+        try:
+            assert emb._shared_sync_embed("cached") == [1.0, 0.0]
+            assert emb._shared_sync_embed("new") is None
+        finally:
+            emb.embedding_work.set(previous)
+        assert calls == ["cached"]
     finally:
         backend.close()
 

@@ -26,7 +26,8 @@ import { useAppSelector } from '../store'
 import { isChatPath } from '../hooks/notificationBanner'
 import { getViewedThreadSlot, subscribeViewedThreadSlot } from '../lib/viewedThread'
 import { useGuardedLeave } from '../components/NavigationLeaveGuard'
-import { ApiError } from '../api/apiError'
+import { ApiError, apiErrorCode } from '../api/apiError'
+import { i18nT } from '../i18n/t'
 import { GUIDE_FOUND_MAX_ATTEMPTS } from './useGuideStepTracker'
 import { TAB_ID } from '../api/tabId'
 import {
@@ -42,6 +43,9 @@ import {
 } from '../api/guide'
 import { currentGuideViewport, guideClaimPlacements, replanPlacementFor, resolveGuideActions, subscribeGuideViewport, type GuideStepPlan, type ResolvedGuideAction } from './guideActions'
 import { abortProbes, findReport } from './findByName'
+import { linkWalkableHere, resolveGuideLink } from './guideLinks'
+import { announceGuideLinkNotice, registerGuideLinkOpener } from './guideLinkEvents'
+import { reportForError } from '../utils/errorReport'
 
 /** A `ui.find` step's search, as the gateway may hear it (`findReport`); undefined for any other step. */
 function findReportFor(step: GuideStepPlan | null): ReturnType<typeof findReport> | undefined {
@@ -52,6 +56,25 @@ function findReportFor(step: GuideStepPlan | null): ReturnType<typeof findReport
     if (inner?.kind === 'find') return findReport(inner.query, inner.key)
   }
   return undefined
+}
+
+/**
+ * What a refused guide write says to the person, from the refusal's `code`
+ * and never from the gateway's own `error` text, which is English prose for
+ * logs ("the guide changed; reload it"). The guide is re-read on a 409 either
+ * way, so the line says what happened and that pressing again works.
+ */
+export function guideErrorText(err: unknown): string {
+  switch (apiErrorCode(err)) {
+    case 'stale_revision':
+    case 'owned_elsewhere':
+    case 'not_owner_tab':
+      return i18nT('components.guideLayer.error_moved')
+    case 'guide_finished':
+      return i18nT('components.guideLayer.error_ended')
+    default:
+      return i18nT('components.guideLayer.error_generic')
+  }
 }
 
 /** Heartbeat cadence: well inside the gateway's 45 s owner lease. */
@@ -163,6 +186,13 @@ interface GuideContextValue {
   records: Readonly<Record<string, Guide>>
   /** Hide *slotKey*'s result line, for every tab. */
   dismissRecord: (slotKey: string) => void
+  /** A press on the guide link *href* (`/go/...`): start its guide in this tab
+   *  in one step, open the plain route when the guide cannot run here, or show
+   *  the link notice when the link may not open its place. `replace`: the
+   *  `/go` page itself, which every navigation replaces in the history.
+   *  `waitForTab`: the page just loaded, so its socket may not be registered on
+   *  the gateway yet; a `not_own_tab` refusal is retried a few times. */
+  openLink: (href: string, opts?: { replace?: boolean; waitForTab?: boolean }) => void
 }
 
 const GuideContext = createContext<GuideContextValue | null>(null)
@@ -195,6 +225,10 @@ export function useGuideSaveLifecycle(actionId: string): { sync: () => Promise<b
 
 /** How long a save waits for an in-flight guide report before going ahead. */
 export const GUIDE_SYNC_WAIT_MS = 3_000
+/** A `/go` page's press, refused because the gateway has not registered this
+ *  tab's socket yet, is retried this many times, this far apart. */
+export const LINK_TAB_RETRIES = 6
+export const LINK_TAB_RETRY_MS = 500
 /** Cancel attempts, for the person's Cancel and for closing a guide whose save
  *  went through without it. After a 409 the next one waits for the re-read to
  *  land, not for a timer. */
@@ -317,12 +351,12 @@ export function GuideProvider({ children }: { children: ReactNode }) {
     // A 409 means another tab or the agent moved the guide: re-read it
     // rather than guessing, and say so without claiming anything happened.
     if (err instanceof ApiError && err.status === 409) void queryClient.invalidateQueries({ queryKey: GUIDE_PENDING_QUERY_KEY })
-    setError(err instanceof Error ? err.message : String(err))
+    setError(guideErrorText(err))
   }, [queryClient])
 
   /** Navigate for the owned guide's current action. Only ever runs after
    *  this tab holds the claim. */
-  const enter = useCallback((g: Guide, leaveGranted = false) => {
+  const enter = useCallback((g: Guide, leaveGranted = false, replace = false) => {
     const resolved = resolveGuideActions(g.actions, g.guide_id)
     if (!resolved.ok) return
     const action = resolved.actions[g.action_index]
@@ -334,7 +368,7 @@ export function GuideProvider({ children }: { children: ReactNode }) {
     // draft typed meanwhile was never part of that answer.
     navigate(
       action.enter.to({ pathname: locationRef.current.pathname, search: locationRef.current.search }),
-      leaveGranted ? { state: { leaveGranted: true } } : undefined,
+      leaveGranted || replace ? { ...(leaveGranted ? { state: { leaveGranted: true } } : {}), ...(replace ? { replace: true } : {}) } : undefined,
     )
   }, [navigate])
 
@@ -364,6 +398,71 @@ export function GuideProvider({ children }: { children: ReactNode }) {
   }, [busy, guardedLeave, store, enter, refused])
 
   const start = useCallback((g?: Guide) => claim(false, g), [claim])
+
+  // The latest press wins: an answer to an earlier one neither navigates nor
+  // starts its guide.
+  const linkPress = useRef(0)
+  const openLink = useCallback((href: string, opts?: { replace?: boolean; waitForTab?: boolean }) => {
+    const replace = opts?.replace === true
+    const press = ++linkPress.current
+    const res = resolveGuideLink(href)
+    if (!res.ok) {
+      announceGuideLinkNotice(res.reason)
+      if (replace) navigate('/', { replace: true })
+      return
+    }
+    const here = linkWalkableHere(res)
+    if (!here.ok || busy) {
+      guardedLeave(() => navigate(res.fallbackRoute, replace ? { replace: true } : undefined))
+      return
+    }
+    guardedLeave(async () => {
+      setBusy(true)
+      setError(null)
+      try {
+        let next: Guide | null = null
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            next = await guideApi.open(res.action, here.placements)
+            break
+          } catch (err) {
+            if (!opts?.waitForTab || attempt >= LINK_TAB_RETRIES || apiErrorCode(err) !== 'not_own_tab' || press !== linkPress.current) throw err
+            await new Promise(resolve => window.setTimeout(resolve, LINK_TAB_RETRY_MS))
+          }
+        }
+        store(next)
+        if (press !== linkPress.current) {
+          // A later press superseded this one: end the guide this answer opened.
+          if (next && next.owner_tab === TAB_ID) guideApi.cancel(next).then(store, () => undefined)
+          return
+        }
+        if (next && next.owner_tab === TAB_ID && (next.status === 'active' || next.status === 'target_missing')) guardedLeave(() => enter(next, false, replace))
+        else guardedLeave(() => navigate(res.fallbackRoute, replace ? { replace: true } : undefined))
+      } catch (err) {
+        if (press !== linkPress.current) return
+        // The gateway said this place is not one a link opens: say so, and
+        // never open its route instead (B3). Any other failure (an older
+        // gateway without the route, a dropped connection) opens the plain
+        // route, which this tab's own check already allowed.
+        const code = apiErrorCode(err)
+        if (code === 'link_refused' || code === 'link_unknown') {
+          announceGuideLinkNotice(code === 'link_unknown' ? 'unknown' : 'refused', { report: reportForError(err) })
+          if (replace) navigate('/', { replace: true })
+        } else {
+          // Asked again: a draft typed while the request was out was never
+          // part of the first answer.
+          guardedLeave(() => navigate(res.fallbackRoute, replace ? { replace: true } : undefined))
+        }
+      } finally {
+        setBusy(false)
+      }
+    })
+  }, [busy, guardedLeave, store, enter, navigate])
+
+  // A guide link pressed outside this provider (the notification region).
+  const openLinkRef = useRef(openLink)
+  openLinkRef.current = openLink
+  useEffect(() => registerGuideLinkOpener(href => openLinkRef.current(href)), [])
 
   // One report per step: a second tick must not repeat a write the gateway
   // already accepted, and an owner that lost the claim never writes at all.
@@ -426,6 +525,18 @@ export function GuideProvider({ children }: { children: ReactNode }) {
   const inflightRef = useRef(0)
   const waitersRef = useRef<Array<() => boolean>>([])
   const [settleTick, setSettleTick] = useState(0)
+  // A waiter with a deadline. The effect below runs waiters only when the view
+  // or a report settles, and an unchanged re-read moves neither, so a timer
+  // also runs it at the deadline until it answers true.
+  const pushDeadlineWaiter = useCallback((waiter: () => boolean, deadline: number) => {
+    waitersRef.current.push(waiter)
+    const arm = () => setTimeout(() => {
+      if (!waitersRef.current.includes(waiter)) return
+      if (waiter()) waitersRef.current = waitersRef.current.filter(w => w !== waiter)
+      else arm()
+    }, Math.max(0, deadline - Date.now()) + 1)
+    arm()
+  }, [])
   // Set synchronously on the Cancel press and held until the cancel settles:
   // no progress report, recovery, heartbeat or re-plan is sent meanwhile, so
   // nothing this tab does moves the guide on past the press.
@@ -473,7 +584,7 @@ export function GuideProvider({ children }: { children: ReactNode }) {
           return true
         }
         void queryClient.invalidateQueries({ queryKey: GUIDE_PENDING_QUERY_KEY }).then(() => {
-          if (!moved()) waitersRef.current.push(moved)
+          if (!moved()) pushDeadlineWaiter(moved, deadline)
         })
       })
     }
@@ -483,7 +594,7 @@ export function GuideProvider({ children }: { children: ReactNode }) {
       return true
     }
     if (!startWhenSettled()) waitersRef.current.push(startWhenSettled)
-  }, [busy, store, refused, queryClient])
+  }, [busy, store, refused, queryClient, pushDeadlineWaiter])
 
   const report = useCallback((outcome: GuideOutcome, resumeStepIndex?: number, detail?: GuideMissingDetail): boolean => {
     const v = viewRef.current
@@ -577,7 +688,7 @@ export function GuideProvider({ children }: { children: ReactNode }) {
           refused(err)
           return
         }
-        setError(err.message)
+        setError(guideErrorText(err))
         // Retry only once the re-read has LANDED and shows this guide past
         // the revision that was refused: a timer alone can fire while a slow
         // read is still in flight, and spend every attempt on the stale one.
@@ -590,12 +701,12 @@ export function GuideProvider({ children }: { children: ReactNode }) {
           return true
         }
         void queryClient.invalidateQueries({ queryKey: GUIDE_PENDING_QUERY_KEY }).then(() => {
-          if (!moved()) waitersRef.current.push(moved)
+          if (!moved()) pushDeadlineWaiter(moved, deadline)
         })
       })
     }
     attempt()
-  }, [store, refused, queryClient])
+  }, [store, refused, queryClient, pushDeadlineWaiter])
   const noteSaveRefused = useCallback((actionId: string) => {
     const v = viewRef.current
     if (v?.action?.id === actionId) setSubmittedKey(null)
@@ -736,8 +847,8 @@ export function GuideProvider({ children }: { children: ReactNode }) {
   const value = useMemo<GuideContextValue>(() => ({
     view, busy, cancelling, error, start, takeOver, continueAction, returnToStep, trackNonce, notePageSeen, cancel, replay, report,
     requestHeadersFor, awaitSync, noteSaveRefused, noteSavedWithoutGuide, submitted, stalled, finished: finishedShown, finishedAt, dismissFinished,
-    pendingError, guides, guidesLoaded, records, dismissRecord,
-  }), [view, busy, cancelling, error, start, takeOver, continueAction, returnToStep, trackNonce, notePageSeen, cancel, replay, report, requestHeadersFor, awaitSync, noteSaveRefused, noteSavedWithoutGuide, submitted, stalled, finishedShown, finishedAt, dismissFinished, pendingError, guides, guidesLoaded, records, dismissRecord])
+    pendingError, guides, guidesLoaded, records, dismissRecord, openLink,
+  }), [view, busy, cancelling, error, start, takeOver, continueAction, returnToStep, trackNonce, notePageSeen, cancel, replay, report, requestHeadersFor, awaitSync, noteSaveRefused, noteSavedWithoutGuide, submitted, stalled, finishedShown, finishedAt, dismissFinished, pendingError, guides, guidesLoaded, records, dismissRecord, openLink])
 
   return <GuideContext.Provider value={value}>{children}</GuideContext.Provider>
 }

@@ -117,7 +117,10 @@ only if the transcript still exists with the exact signature the generation
 started from; otherwise it refuses (returns `False`) and the generator discards
 the payload without pushing a WS update or advancing its turn mark. The same
 check drops a summary a mid-generation append has already made stale, rather
-than storing it as the latest word.
+than storing it as the latest word. `_summarize_one` makes the same signature
+check inside its `publication_hold` before `set_cached_summary`: a transcript
+deleted during the model call gets no sidecar and an empty summary, so the
+caller falls back to the title; a changed one gets its summary back uncached.
 
 **Both halves of the identity are snapshotted by the CALLER, before the model
 call.** The generation is captured next to `sig`, never read at write time, for
@@ -184,13 +187,20 @@ to 50; a long list stops being read. Durable cross-session preferences belong in
 
 `extract_turns()` reduces raw transcript records to a bounded input:
 
-- **`role` and `content` only.** Every other field is ignored, notably the `meta`
+- **`role`, `content` and `ts`; `meta` only to skip a whole row.** Every other field is ignored, notably the `meta`
   blob on assistant rows — in one real 15.6 MB session, message content totalled
   602 KB and `meta` was the other 14.65 MB. Ignoring it rather than excerpting it
-  is the single largest saving available.
+  is the single largest saving available. `meta` is read only to drop a whole
+  row: a warm task brief, or a steer marked `steerState: superseded` whose
+  `supersededBy` successor is in the same list (the chat's own rule), here and
+  in the user-turn count. That steer's turn ended before reading it, so the text
+  ran as its own turn under the successor row; reading both would count one
+  message twice and call the turn that ran it a resend.
 - **Tool and error rows are dropped.** The assistant has already distilled them.
 - **User messages capped at 4 000 characters (head kept), assistant messages
-  excerpted** head-and-tail at `assistant_excerpt_chars` (default 400). Intent lives in the user's messages,
+  excerpted** head-and-tail at `assistant_excerpt_chars` (default 400). A cut user
+  message is labelled `[first N characters of a longer message]`, as a cut
+  assistant one is `ASSISTANT [excerpt]`. Intent lives in the user's messages,
   which are small; progress lives in the assistant's, which are not.
 
 Measured against three real sessions, this reads roughly 1% of a transcript's
@@ -215,18 +225,21 @@ without judgement, so they are labelled in extraction rather than left to the
 prompt:
 
 - **Automation posting under `role: "user"`** — cron notifications, subagent
-  completion events, auto-nudge cycles, structured monitor wakes, tool refusals,
-  restored webhook context.
+  completion events, auto-nudge cycles, structured monitor and work-ledger wakes,
+  tool refusals and stalls, `[system]` rows,
+  the turn the gateway runs when a workflow finishes, restored webhook context.
   These are flagged `injected`, excluded from the user-turn count, and rendered
   as `[automation, not the user]`. Counting one invents a goal the person never
   had.
-- **A verbatim resend** of the previous user message is marked `repeat_of`. A
+- **A verbatim resend** of the previous user message is marked `repeat_of`. The
+  whole message is compared, not its capped head. A
   resend looks identical to insistence, and reading it as insistence produces
   "the user asked repeatedly, so it was ignored" for a request that already
   succeeded.
 
 An oversized user paste (a stack trace, a log dump) is capped so one paste cannot
-crowd out the session; intent survives truncation.
+crowd out the session. Its label says it was cut, so the model does not read the
+kept head as the whole request.
 
 ## Generation
 
@@ -234,8 +247,8 @@ Dispatched from `_finish_queue_cycle` in `dashboard/chat_turn/queue_cycle.py` �
 hub, alongside auto-titling — as a background task, for a cycle in which a turn
 reached a provider (learn-cron-dashboard.md, "Every turn exit runs the turn's
 tail"); a cycle of local commands has nothing to summarize. Not from `hooks.py`: the
-`Stop` hook event is script/config-driven and fires only for dashboard turns, and
-shipped behavior does not belong on a user-extension seam.
+`Stop` hook event is script/config-driven, and shipped behavior does not belong on
+a user-extension seam.
 
 `_should_summarize()` returns a **skip reason string** rather than a boolean, so a
 declined pass is auditable in logs; a feature that silently declines to run is
@@ -244,9 +257,9 @@ indistinguishable from one that is broken.
 | Reason | Cause |
 |---|---|
 | `disabled` | The flag is off — the common case, and it costs nothing |
-| `in_flight` | A pass for this slot is already running. The marker is taken **before the first await**, so two concurrent callers cannot both reach the model call — on-demand generation made that reachable from two clients at once |
+| `in_flight` | A pass for this slot is already running. The marker is taken **before the first await**, so two concurrent callers cannot both reach the model call — on-demand generation made that reachable from two clients at once. A turn-end pass skipped this way is owed, not dropped: the running pass read the transcript before that turn landed, so when it ends it runs that pass as the turn would have (`slot._summary_pass_owed`, in memory only): the config is read again and every gate applies. A Generate click whose model call a turn ends inside answers after that pass |
 | `running` | A turn is in flight (`slot.running`). Consulted directly rather than inferred from the stop reason, because the marker is cleared at turn start: an empty `_last_stop_reason` means BOTH "idle session restored in a later process" and "streaming right now". **Holds under `force`** |
-| `memory_mode` | Incognito or temporary: no derived artifact from this conversation (mirrors `history.INCOGNITO_MEMORY_MODES` — the transcript is kept for the user's own History, and a summary is exactly the kind of model-produced artifact the mode withholds). Checked on the live slot AND on the on-disk line (`history.transcript_withholds_derivation`, before and after the transcript read, failing closed on an unreadable line), because the rows come from disk and the file can be stricter than the slot that kept it in memory. The panel read applies the same two gates while holding the transcript lock across its `.intents` sidecar read, so a summary cached before a same-key restricted recreation is not served. The sidecar is retained rather than deleted: a later persistent holder may legitimately reuse it if its transcript signature still matches. |
+| `memory_mode` | Incognito or temporary: no derived artifact from this conversation (mirrors `history.INCOGNITO_MEMORY_MODES` — the transcript is kept for the user's own History, and a summary is exactly the kind of model-produced artifact the mode withholds). Checked on the live slot AND on the on-disk line (`ConversationLog.derive_messages_chained` validates the line and reads the rows under one lock hold, failing closed on an unreadable line), because the rows come from disk and the file can be stricter than the slot that kept it in memory. The panel read applies the same two gates while holding the transcript lock across its `.intents` sidecar read, so a summary cached before a same-key restricted recreation is not served. The sidecar is retained rather than deleted: a later persistent holder may legitimately reuse it if its transcript signature still matches. |
 | `stop_reason:<r>` | The turn did not cleanly end |
 | `too_few_turns` | Below `min_user_turns` |
 | `cadence` | Fewer than `regenerate_after_turns` since the last pass |
@@ -265,7 +278,7 @@ finished" and skips as `stop_reason:missing`.
 keeps only the most recent 500 messages in memory (`chat_persistence` caps the
 restore), so summarizing the in-memory tail of a long session would regenerate
 from a truncated view and overwrite the sidecar — earlier intents would silently
-vanish from the panel. The generator reads `read_messages_chained()` off the event
+vanish from the panel. The generator reads `derive_messages_chained()` off the event
 loop; the cheap slot-level gates (disabled, unclean stop) run first so the common
 skip cases cost no disk IO, and `extract_turns` plus `render_bounded_input` bound
 what the model reads.
@@ -387,6 +400,20 @@ endpoint under the same react-query key the tab uses, so it is one cheap
 read-only request per slot that doubles as the tab's prefetch, and it fails OPEN
 so a slow response can never hide a feature that is enabled.
 
+With Pin Summary in Side Panel (`dashboard.side_panel_pin_summary`) on, Summary is
+the first pinned tab instead, ahead of Changes, Artifacts and Files
+(`pages/chat/usePinnedViews.ts`), and the `+` menu leaves its row out. The pin reads
+the same flag strictly: Summary is pinned only once a read says on, since a chip
+pinned on an unknown flag would come down again when the read says off. Until a
+chat's read answers, the strip keeps the pinned block it has. A plain show of the
+panel lands on Summary once per show, after a read that says on; a panel opened for
+something specific, like a file chip, keeps that item (`takePlainPanelShow` in
+`hooks/usePanelTabs.ts`). After that landing, an automatic discovery open creates or
+updates its Git, Changes or Issues tab without moving focus while pinned Summary
+remains active. Before the landing, after another tab is chosen, with Pin Summary
+off, and for every explicit open, the opened tab takes focus as before. A host that
+withholds Summary, such as the Members page, never pins it.
+
 ### `POST /api/chat/slots/{slot}/summary` — generate on request
 
 Same path, different verb, because **reading must stay free of side effects**: the
@@ -457,8 +484,8 @@ the true reason is recorded via SEL.
 The payload is model output derived from transcript text, so anything the user
 pasted into the conversation — a token, a key, a beacon URL — can be reproduced
 inside it. `normalize_payload()` therefore runs the whole payload through the
-standard `redact_credentials` + `redact_exfiltration_urls` chain before it is
-returned, recursively: the payload nests (intents → next_steps → strings) and a
+canonical `security.redact` composition (exfiltration-URL then credential
+redaction) before it is returned, recursively: the payload nests (intents → next_steps → strings) and a
 top-level-only pass would leave every field the panel actually renders unredacted.
 
 Redaction sits in normalization rather than at the write site so that every path
@@ -505,7 +532,7 @@ than "not the dashboard":
 | Slack | `slack/handler_runtime/turn.py` (native ACP loop, run by `slack/handler.py`) or `messaging/driver.py` (`TurnDriver`) |
 | Discord, Telegram, Teams, Webex, WeCom, WeChat | `messaging/driver.py` (`TurnDriver`), one shared loop |
 | Task runner | `task_executor.py`, streaming an ACP client directly |
-| Cron wake | `slack/gateway_runtime/cron_turn.py` and `cron_delivery.py`; the result is *appended* into a `cron-<id>` slot by `dashboard/cron_inject.py` — a bare append with no turn lifecycle |
+| Cron wake | `slack/gateway_runtime/cron_turn.py`, `cron_turn_sequence.py` and `cron_delivery.py`; the result is *appended* into a `cron-<id>` slot by `dashboard/cron_inject.py` — a bare append with no turn lifecycle |
 | Agent webhooks | `dashboard/handlers/hooks.py` |
 | Workflow phase calls | `workflows/agent_exec.py` |
 | Subagents | `subagent.py` — never a `_ChatSlot` at all, so a `.intents` sidecar is not reachable |

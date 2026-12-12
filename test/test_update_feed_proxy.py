@@ -53,7 +53,8 @@ def feed_transport(monkeypatch):
     ids=["https-first", "https-only", "http-fallback", "direct"],
 )
 async def test_feed_proxy_selection(monkeypatch, feed_transport, proxies, expected):
-    monkeypatch.setattr(urllib.request, "getproxies", lambda: proxies)
+    monkeypatch.setattr("kiro_crew.http_proxy._system_proxies", lambda: dict(proxies))
+    monkeypatch.setattr("kiro_crew.http_proxy._os_reader", lambda: dict)
     bypass = MagicMock(return_value=False)
     monkeypatch.setattr(urllib.request, "proxy_bypass", bypass)
     request, sessions = feed_transport
@@ -67,7 +68,10 @@ async def test_feed_proxy_selection(monkeypatch, feed_transport, proxies, expect
     assert sessions[0].trust_env is False
     assert sessions[0].closed
     if expected:
-        bypass.assert_called_once_with("updates.example")
+        assert [c.args for c in bypass.call_args_list] == [
+            ("updates.example",),
+            ("updates.example:443",),
+        ]
     else:
         bypass.assert_not_called()
 

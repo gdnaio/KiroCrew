@@ -3,22 +3,22 @@
 import type { UiGuidePlan } from './types'
 
 /** The `build_digest` of the packaged index this bundle was built with (see `guideBuildDigest`). */
-export const GUIDE_BUILD_DIGEST = "sha256:7f7baa40aba433a67d5e5a9c1499766dc1648957af748480fc2f8b5e777519c0"
+export const GUIDE_BUILD_DIGEST = "sha256:46306c01c70d8f5288a9a16ca1d0250a84a6894fe0a0e7404d94d7f38ce2b9f7"
 
 /** Curated location ids: the only ids a live observation may name. */
 export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "agents.add",
-  "agents.chat",
   "agents.create-first",
   "agents.crew-list",
   "agents.delete",
   "agents.edit-avatar",
-  "agents.manage-memory",
   "agents.model",
   "agents.section-danger",
   "agents.section-model",
-  "agents.section-place",
   "apps.detail.disable",
+  "apps.detail.enable",
+  "apps.detail.enable-builtin",
+  "apps.detail.enable-self-managed",
   "apps.detail.install",
   "apps.detail.sync",
   "apps.detail.uninstall",
@@ -40,6 +40,7 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "artifacts.list",
   "artifacts.new",
   "artifacts.new-folder",
+  "artifacts.new-mobile",
   "artifacts.starred",
   "backup.export",
   "backup.import-file",
@@ -53,6 +54,7 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "chat.side-panel-open",
   "chat.side-panel.add",
   "chat.side-panel.browser",
+  "chat.side-panel.context",
   "chat.start-new-chat",
   "composer.add-menu",
   "composer.add-menu.reference-file",
@@ -68,35 +70,56 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "composer.automation.stop-monitor",
   "composer.context-usage",
   "composer.expand",
+  "composer.project-aws-profile",
   "composer.send",
   "composer.stop",
   "composer.voice",
-  "connections.mcp-servers-tab",
+  "knowledge.add-source",
+  "knowledge.sources-tab",
   "mcp.add-custom",
   "mcp.add-server",
   "mcp.probe",
+  "mcp.review-approve",
+  "mcp.servers-view",
+  "mcp.share-switch",
+  "mcp.sharing-view",
   "members.add-menu",
+  "members.add-menu.import",
   "members.add-menu.new",
   "members.back",
+  "members.bot-sessions-switch",
+  "members.dashboard-tab",
   "members.details",
   "members.edit",
+  "members.empty.import",
+  "members.goals-tab",
   "members.new",
   "members.new-advanced",
   "members.permissions",
+  "members.profile-tab",
   "members.roster-list",
+  "members.schedule-tab",
+  "members.sessions-tab",
+  "members.settings",
   "members.switcher",
+  "members.switcher.import",
   "members.switcher.new",
   "members.switcher.show-roster",
   "members.switcher.unread",
   "members.switcher.unread-more",
+  "memory.audit-tab",
+  "memory.more-actions",
+  "memory.settings-tab",
+  "memory.summarize-now",
+  "memory.test-recall",
   "notifications.clear-all",
   "notifications.detail.mark-unread",
   "notifications.mark-all-read",
   "notifications.mute-channel",
   "notifications.page-clear-all",
   "notifications.page-mark-all-read",
-  "overview.memory-details",
   "schedule.add-job",
+  "schedule.batch-actions",
   "schedule.cancel-run",
   "schedule.create-first",
   "schedule.delete",
@@ -130,9 +153,7 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "sessions.row-menu.rename",
   "sessions.show-all-older",
   "shell.connect-phone",
-  "shell.developer",
   "shell.focus-mode",
-  "shell.kiro-account",
   "shell.menu-search",
   "shell.mobile-menu",
   "shell.nav-toggle",
@@ -170,10 +191,20 @@ export const GUIDE_REVEAL_SCOPES = {
     "revealer": "composer.expand",
     "state": "composer_collapsed"
   },
+  "members.panel": {
+    "kind": "state",
+    "revealer": "members.details",
+    "state": "crewmate_panel_closed"
+  },
   "members.profile": {
     "kind": "state",
     "revealer": "members.edit",
     "state": "crewmate_profile_closed"
+  },
+  "members.profile-tab": {
+    "kind": "state",
+    "revealer": "members.profile-tab",
+    "state": "crewmate_profile_tab_closed"
   },
   "members.roster": {
     "kind": "state",
@@ -184,6 +215,16 @@ export const GUIDE_REVEAL_SCOPES = {
     "kind": "state",
     "revealer": "members.back",
     "state": "crewmate_chat_open_phone"
+  },
+  "members.sessions-tab": {
+    "kind": "state",
+    "revealer": "members.sessions-tab",
+    "state": "crewmate_profile_sessions_tab_closed"
+  },
+  "members.settings": {
+    "kind": "state",
+    "revealer": "members.settings",
+    "state": "crewmate_settings_closed"
   },
   "menu:apps.sources": {
     "kind": "menu",
@@ -212,6 +253,14 @@ export const GUIDE_REVEAL_SCOPES = {
   "menu:members.switcher": {
     "kind": "menu",
     "revealer": "members.switcher"
+  },
+  "menu:memory.more-actions": {
+    "kind": "menu",
+    "revealer": "memory.more-actions"
+  },
+  "menu:schedule.batch-actions": {
+    "kind": "menu",
+    "revealer": "schedule.batch-actions"
   },
   "menu:sessions.create-menu": {
     "kind": "menu",
@@ -249,9 +298,13 @@ export const GUIDE_REVEAL_SCOPES = {
     "kind": "open",
     "revealer": "composer.automation"
   },
-  "open:connections.mcp-servers-tab": {
+  "open:knowledge.sources-tab": {
     "kind": "open",
-    "revealer": "connections.mcp-servers-tab"
+    "revealer": "knowledge.sources-tab"
+  },
+  "open:mcp.servers-view": {
+    "kind": "open",
+    "revealer": "mcp.servers-view"
   },
   "shell.nav-rail": {
     "kind": "state",
@@ -271,9 +324,9 @@ export const GUIDE_REVEAL_SCOPES = {
     "kind": "tab",
     "revealer": "agents.section-model"
   },
-  "tab:agents.section-place": {
+  "tab:memory.settings-tab": {
     "kind": "tab",
-    "revealer": "agents.section-place"
+    "revealer": "memory.settings-tab"
   }
 } as const
 
@@ -320,31 +373,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
-  "agents.chat": {
-    "version": 2,
-    "label_key": "memoryV2.chat_member",
-    "placements": [
-      {
-        "id": "any",
-        "route": "/capabilities?tab=crews",
-        "steps": [
-          {
-            "id": "any:select:crewmate_editor_open",
-            "kind": "select",
-            "location": "agents.crew-list",
-            "label_key": "pages.kiroCrewAgentsPage.agents",
-            "selection": "crewmate_editor_open",
-            "entity": "crewmate"
-          },
-          {
-            "id": "any:agents.chat",
-            "location": "agents.chat",
-            "label_key": "memoryV2.chat_member"
-          }
-        ]
-      }
-    ]
-  },
   "agents.delete": {
     "version": 2,
     "label_key": "pages.kiroCrewAgentsPage.delete_crew",
@@ -364,7 +392,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
           {
             "id": "any:agents.section-danger",
             "location": "agents.section-danger",
-            "label_key": "pages.kiroCrewAgentsPage.danger_zone",
+            "label_key": "crewEditorNext.section_danger",
             "scope": "tab:agents.section-danger"
           },
           {
@@ -395,43 +423,15 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
             "entity": "crewmate"
           },
           {
+            "id": "any:agents.section-model",
+            "location": "agents.section-model",
+            "label_key": "crewEditorNext.section_general",
+            "scope": "tab:agents.section-model"
+          },
+          {
             "id": "any:agents.edit-avatar",
             "location": "agents.edit-avatar",
             "label_key": "components.avatarBuilder.edit_avatar"
-          }
-        ]
-      }
-    ]
-  },
-  "agents.manage-memory": {
-    "version": 2,
-    "label_key": "pages.kiroCrewAgentsPage.manage_private_memory",
-    "placements": [
-      {
-        "id": "any",
-        "route": "/capabilities?tab=crews",
-        "steps": [
-          {
-            "id": "any:select:crewmate_editor_open",
-            "kind": "select",
-            "location": "agents.crew-list",
-            "label_key": "pages.kiroCrewAgentsPage.agents",
-            "selection": "crewmate_editor_open",
-            "entity": "crewmate"
-          },
-          {
-            "id": "any:agents.section-place",
-            "location": "agents.section-place",
-            "label_key": "components.crewEditor.pane_workspace_memory",
-            "scope": "tab:agents.section-place"
-          },
-          {
-            "id": "any:agents.manage-memory",
-            "location": "agents.manage-memory",
-            "label_key": "pages.kiroCrewAgentsPage.manage_private_memory",
-            "requires": [
-              "crewmate_memory_manageable"
-            ]
           }
         ]
       }
@@ -456,7 +456,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
           {
             "id": "any:agents.section-model",
             "location": "agents.section-model",
-            "label_key": "pages.kiroCrewAgentsPage.model",
+            "label_key": "crewEditorNext.section_general",
             "scope": "tab:agents.section-model"
           },
           {
@@ -625,7 +625,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -656,7 +656,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -681,7 +681,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -706,7 +706,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -751,16 +751,17 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
   },
   "artifacts.new": {
     "version": 2,
-    "label_key": "pages.artifactsPage.new_artifact",
+    "label_key": "pages.artifactsPage.quick_doc",
     "placements": [
       {
-        "id": "any",
+        "id": "desktop",
         "route": "/artifacts",
+        "viewport": "desktop",
         "steps": [
           {
-            "id": "any:artifacts.new",
+            "id": "desktop:artifacts.new",
             "location": "artifacts.new",
-            "label_key": "pages.artifactsPage.new_artifact"
+            "label_key": "pages.artifactsPage.quick_doc"
           }
         ]
       }
@@ -776,9 +777,33 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "desktop",
         "steps": [
           {
+            "id": "desktop:artifacts.add-menu",
+            "location": "artifacts.add-menu",
+            "label_key": "pages.artifactsPage.more_ways_to_add_an_artifact",
+            "scope": "menu:artifacts.add-menu"
+          },
+          {
             "id": "desktop:artifacts.new-folder",
             "location": "artifacts.new-folder",
             "label_key": "pages.artifactsPage.new_folder"
+          }
+        ]
+      }
+    ]
+  },
+  "artifacts.new-mobile": {
+    "version": 2,
+    "label_key": "pages.artifactsPage.new_artifact",
+    "placements": [
+      {
+        "id": "mobile",
+        "route": "/artifacts",
+        "viewport": "mobile",
+        "steps": [
+          {
+            "id": "mobile:artifacts.new-mobile",
+            "location": "artifacts.new-mobile",
+            "label_key": "pages.artifactsPage.new_artifact"
           }
         ]
       }
@@ -790,7 +815,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:artifacts.starred",
@@ -807,7 +832,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/settings/imports",
+        "route": "/settings/general",
         "steps": [
           {
             "id": "any:backup.export",
@@ -824,7 +849,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/settings/imports",
+        "route": "/settings/general",
         "steps": [
           {
             "id": "any:backup.import-file",
@@ -1079,6 +1104,58 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "chat.side-panel.context": {
+    "version": 2,
+    "label_key": "pages.chat.sidePanel.menu_context",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/chat",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:chat.side-panel-open",
+            "location": "chat.side-panel-open",
+            "label_key": "pages.chatPage.open_activity_panel",
+            "when": "side_panel_closed",
+            "scope": "chat.side-panel",
+            "requires": [
+              "full_dashboard"
+            ]
+          },
+          {
+            "id": "desktop:chat.side-panel.add",
+            "location": "chat.side-panel.add",
+            "label_key": "pages.chat.sidePanel.open_side_panel_tab",
+            "scope": "menu:chat.side-panel.add"
+          },
+          {
+            "id": "desktop:chat.side-panel.context",
+            "location": "chat.side-panel.context",
+            "label_key": "pages.chat.sidePanel.menu_context"
+          }
+        ]
+      },
+      {
+        "id": "mobile",
+        "route": "/chat",
+        "viewport": "mobile",
+        "steps": [
+          {
+            "id": "mobile:chat.side-panel.add",
+            "location": "chat.side-panel.add",
+            "label_key": "pages.chat.sidePanel.open_side_panel_tab",
+            "scope": "menu:chat.side-panel.add"
+          },
+          {
+            "id": "mobile:chat.side-panel.context",
+            "location": "chat.side-panel.context",
+            "label_key": "pages.chat.sidePanel.menu_context"
+          }
+        ]
+      }
+    ]
+  },
   "composer.add-menu": {
     "version": 2,
     "label_key": "components.chatInput.add_files_options",
@@ -1128,7 +1205,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
   },
   "composer.add-menu.reference-file": {
     "version": 2,
-    "label_key": "components.chatInput.file",
+    "label_key": "components.chatInput.reference_a_file",
     "placements": [
       {
         "id": "desktop",
@@ -1173,7 +1250,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
           {
             "id": "desktop:composer.add-menu.reference-file",
             "location": "composer.add-menu.reference-file",
-            "label_key": "components.chatInput.file"
+            "label_key": "components.chatInput.reference_a_file"
           }
         ]
       }
@@ -1234,7 +1311,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
   },
   "composer.add-menu.skill": {
     "version": 2,
-    "label_key": "components.chatInput.skill",
+    "label_key": "components.chatInput.use_a_skill",
     "placements": [
       {
         "id": "desktop",
@@ -1279,7 +1356,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
           {
             "id": "desktop:composer.add-menu.skill",
             "location": "composer.add-menu.skill",
-            "label_key": "components.chatInput.skill"
+            "label_key": "components.chatInput.use_a_skill"
           }
         ]
       }
@@ -1727,18 +1804,41 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
-  "connections.mcp-servers-tab": {
+  "knowledge.add-source": {
     "version": 2,
-    "label_key": "pages.connectionsPage.mcp_servers",
+    "label_key": "pages.knowledge.sourcesList.add_source",
     "placements": [
       {
         "id": "any",
-        "route": "/capabilities?tab=mcp",
+        "route": "/capabilities?tab=knowledge",
         "steps": [
           {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers"
+            "id": "any:knowledge.sources-tab",
+            "location": "knowledge.sources-tab",
+            "label_key": "pages.knowledge.index.sources_tab",
+            "scope": "open:knowledge.sources-tab"
+          },
+          {
+            "id": "any:knowledge.add-source",
+            "location": "knowledge.add-source",
+            "label_key": "pages.knowledge.sourcesList.add_source"
+          }
+        ]
+      }
+    ]
+  },
+  "knowledge.sources-tab": {
+    "version": 2,
+    "label_key": "pages.knowledge.index.sources_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=knowledge",
+        "steps": [
+          {
+            "id": "any:knowledge.sources-tab",
+            "location": "knowledge.sources-tab",
+            "label_key": "pages.knowledge.index.sources_tab"
           }
         ]
       }
@@ -1750,13 +1850,13 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/capabilities?tab=mcp",
+        "route": "/capabilities?tab=mcp-servers",
         "steps": [
           {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers",
-            "scope": "open:connections.mcp-servers-tab"
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers",
+            "scope": "open:mcp.servers-view"
           },
           {
             "id": "any:mcp.add-server",
@@ -1773,18 +1873,69 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/capabilities?tab=mcp",
+        "route": "/capabilities?tab=mcp-servers",
         "steps": [
           {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers",
-            "scope": "open:connections.mcp-servers-tab"
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers",
+            "scope": "open:mcp.servers-view"
           },
           {
             "id": "any:mcp.probe",
             "location": "mcp.probe",
             "label_key": "pages.overview.mcpTab.probe_mcp_servers"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.servers-view": {
+    "version": 2,
+    "label_key": "pages.mcpPage.view_servers",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.share-switch": {
+    "version": 2,
+    "label_key": "pages.mcpManagement.share_switch_label",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.share-switch",
+            "location": "mcp.share-switch",
+            "label_key": "pages.mcpManagement.share_switch_label"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.sharing-view": {
+    "version": 2,
+    "label_key": "pages.mcpPage.view_sharing",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.sharing-view",
+            "location": "mcp.sharing-view",
+            "label_key": "pages.mcpPage.view_sharing"
           }
         ]
       }
@@ -1799,12 +1950,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "route": "/members",
         "viewport": "desktop",
         "steps": [
-          {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
           {
             "id": "desktop:members.switcher",
             "location": "members.switcher",
@@ -1834,12 +1979,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "mobile",
         "steps": [
           {
-            "id": "mobile:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "mobile:members.back",
             "location": "members.back",
             "label_key": "pages.membersPage.toggle_roster",
@@ -1858,6 +1997,74 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "members.add-menu.import": {
+    "version": 2,
+    "label_key": "pages.membersPage.import_from_file",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/members",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:members.switcher",
+            "location": "members.switcher",
+            "label_key": "pages.membersPage.switch_crewmate",
+            "scope": "menu:members.switcher"
+          },
+          {
+            "id": "desktop:members.switcher.show-roster",
+            "location": "members.switcher.show-roster",
+            "label_key": "pages.membersPage.roster_show",
+            "when": "crewmate_roster_folded",
+            "scope": "members.roster"
+          },
+          {
+            "id": "desktop:members.add-menu",
+            "location": "members.add-menu",
+            "label_key": "pages.membersPage.add_menu",
+            "scope": "menu:members.add-menu",
+            "requires": [
+              "has_crewmates"
+            ]
+          },
+          {
+            "id": "desktop:members.add-menu.import",
+            "location": "members.add-menu.import",
+            "label_key": "pages.membersPage.import_from_file"
+          }
+        ]
+      },
+      {
+        "id": "mobile",
+        "route": "/members",
+        "viewport": "mobile",
+        "steps": [
+          {
+            "id": "mobile:members.back",
+            "location": "members.back",
+            "label_key": "pages.membersPage.toggle_roster",
+            "when": "crewmate_chat_open_phone",
+            "scope": "members.roster-phone"
+          },
+          {
+            "id": "mobile:members.add-menu",
+            "location": "members.add-menu",
+            "label_key": "pages.membersPage.add_menu",
+            "scope": "menu:members.add-menu",
+            "requires": [
+              "has_crewmates"
+            ]
+          },
+          {
+            "id": "mobile:members.add-menu.import",
+            "location": "members.add-menu.import",
+            "label_key": "pages.membersPage.import_from_file"
+          }
+        ]
+      }
+    ]
+  },
   "members.add-menu.new": {
     "version": 2,
     "label_key": "pages.membersPage.add_member",
@@ -1867,12 +2074,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "route": "/members",
         "viewport": "desktop",
         "steps": [
-          {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
           {
             "id": "desktop:members.switcher",
             "location": "members.switcher",
@@ -1908,12 +2109,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "mobile",
         "steps": [
           {
-            "id": "mobile:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "mobile:members.back",
             "location": "members.back",
             "label_key": "pages.membersPage.toggle_roster",
@@ -1948,12 +2143,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "mobile",
         "steps": [
           {
-            "id": "mobile:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "mobile:select:crewmate_selected",
             "kind": "select",
             "location": "members.roster-list",
@@ -1970,6 +2159,69 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "members.dashboard-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.dashboard_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.details",
+            "location": "members.details",
+            "label_key": "pages.membersPage.panel_toggle",
+            "when": "crewmate_panel_closed",
+            "scope": "members.panel",
+            "requires": [
+              "crewmate_panel_not_docked"
+            ]
+          },
+          {
+            "id": "any:members.dashboard-tab",
+            "location": "members.dashboard-tab",
+            "label_key": "pages.membersPage.dashboard_tab"
+          }
+        ]
+      }
+    ]
+  },
+  "members.details": {
+    "version": 2,
+    "label_key": "pages.membersPage.panel_toggle",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.details",
+            "location": "members.details",
+            "label_key": "pages.membersPage.panel_toggle",
+            "requires": [
+              "crewmate_panel_not_docked"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "members.edit": {
     "version": 2,
     "label_key": "pages.membersPage.profile_card",
@@ -1978,12 +2230,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "id": "any",
         "route": "/members",
         "steps": [
-          {
-            "id": "any:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
           {
             "id": "any:select:crewmate_selected",
             "kind": "select",
@@ -2001,6 +2247,173 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "members.goals-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.profile_goals_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.goals-tab",
+            "location": "members.goals-tab",
+            "label_key": "pages.membersPage.profile_goals_tab"
+          }
+        ]
+      }
+    ]
+  },
+  "members.profile-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.profile_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.profile-tab",
+            "location": "members.profile-tab",
+            "label_key": "pages.membersPage.profile_tab"
+          }
+        ]
+      }
+    ]
+  },
+  "members.schedule-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.schedules_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.schedule-tab",
+            "location": "members.schedule-tab",
+            "label_key": "pages.membersPage.schedules_tab"
+          }
+        ]
+      }
+    ]
+  },
+  "members.sessions-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.profile_sessions_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.sessions-tab",
+            "location": "members.sessions-tab",
+            "label_key": "pages.membersPage.profile_sessions_tab"
+          }
+        ]
+      }
+    ]
+  },
+  "members.settings": {
+    "version": 2,
+    "label_key": "pages.membersPage.profile_settings",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.profile-tab",
+            "location": "members.profile-tab",
+            "label_key": "pages.membersPage.profile_tab",
+            "when": "crewmate_profile_tab_closed",
+            "scope": "members.profile-tab"
+          },
+          {
+            "id": "any:members.settings",
+            "location": "members.settings",
+            "label_key": "pages.membersPage.profile_settings"
+          }
+        ]
+      }
+    ]
+  },
   "members.switcher": {
     "version": 2,
     "label_key": "pages.membersPage.switch_crewmate",
@@ -2010,12 +2423,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "route": "/members",
         "viewport": "desktop",
         "steps": [
-          {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
           {
             "id": "desktop:select:crewmate_selected",
             "kind": "select",
@@ -2033,6 +2440,38 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "members.switcher.import": {
+    "version": 2,
+    "label_key": "pages.membersPage.import_from_file",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/members",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "desktop:members.switcher",
+            "location": "members.switcher",
+            "label_key": "pages.membersPage.switch_crewmate",
+            "scope": "menu:members.switcher"
+          },
+          {
+            "id": "desktop:members.switcher.import",
+            "location": "members.switcher.import",
+            "label_key": "pages.membersPage.import_from_file"
+          }
+        ]
+      }
+    ]
+  },
   "members.switcher.new": {
     "version": 2,
     "label_key": "pages.membersPage.add_member",
@@ -2042,12 +2481,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "route": "/members",
         "viewport": "desktop",
         "steps": [
-          {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
           {
             "id": "desktop:select:crewmate_selected",
             "kind": "select",
@@ -2081,12 +2514,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "desktop",
         "steps": [
           {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "desktop:select:crewmate_selected",
             "kind": "select",
             "location": "members.roster-list",
@@ -2119,12 +2546,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "desktop",
         "steps": [
           {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "desktop:select:crewmate_selected",
             "kind": "select",
             "location": "members.roster-list",
@@ -2151,12 +2572,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "desktop",
         "steps": [
           {
-            "id": "desktop:gate:preview_flag:mc-preview-crew",
-            "kind": "gate",
-            "gate": "preview_flag:mc-preview-crew",
-            "setting_id": "developer.crewmates"
-          },
-          {
             "id": "desktop:select:crewmate_selected",
             "kind": "select",
             "location": "members.roster-list",
@@ -2173,18 +2588,128 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
-  "overview.memory-details": {
+  "memory.audit-tab": {
     "version": 2,
-    "label_key": "pages.overviewPage.view_details",
+    "label_key": "memoryPage.tab_audit",
     "placements": [
       {
         "id": "any",
-        "route": "/settings/overview",
+        "route": "/settings/memory",
         "steps": [
           {
-            "id": "any:overview.memory-details",
-            "location": "overview.memory-details",
-            "label_key": "pages.overviewPage.view_details"
+            "id": "any:memory.audit-tab",
+            "location": "memory.audit-tab",
+            "label_key": "memoryPage.tab_audit"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.more-actions": {
+    "version": 2,
+    "label_key": "memoryPage.more_actions",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/settings/memory",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:memory.more-actions",
+            "location": "memory.more-actions",
+            "label_key": "memoryPage.more_actions"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.settings-tab": {
+    "version": 2,
+    "label_key": "memoryPage.tab_settings",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/settings/memory?store=default",
+        "steps": [
+          {
+            "id": "any:memory.settings-tab",
+            "location": "memory.settings-tab",
+            "label_key": "memoryPage.tab_settings"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.summarize-now": {
+    "version": 2,
+    "label_key": "pages.overview.memoryTab.summarize_now",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/settings/memory?store=default",
+        "steps": [
+          {
+            "id": "any:memory.settings-tab",
+            "location": "memory.settings-tab",
+            "label_key": "memoryPage.tab_settings",
+            "scope": "tab:memory.settings-tab"
+          },
+          {
+            "id": "any:memory.summarize-now",
+            "location": "memory.summarize-now",
+            "label_key": "pages.overview.memoryTab.summarize_now"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.test-recall": {
+    "version": 2,
+    "label_key": "memoryPage.test_recall",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/settings/memory",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:memory.more-actions",
+            "location": "memory.more-actions",
+            "label_key": "memoryPage.more_actions",
+            "scope": "menu:memory.more-actions"
+          },
+          {
+            "id": "desktop:memory.test-recall",
+            "location": "memory.test-recall",
+            "label_key": "memoryPage.test_recall"
+          }
+        ]
+      }
+    ]
+  },
+  "schedule.batch-actions": {
+    "version": 2,
+    "label_key": "pages.schedulePage.batchActions.actions_for_selected",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/schedule",
+        "steps": [
+          {
+            "id": "any:select:one_job_checked",
+            "kind": "select",
+            "location": "schedule.job-list",
+            "label_key": "pages.schedulePage.jobs_table",
+            "selection": "one_job_checked",
+            "entity": "tickjob",
+            "requires": [
+              "schedule_list_view"
+            ]
+          },
+          {
+            "id": "any:schedule.batch-actions",
+            "location": "schedule.batch-actions",
+            "label_key": "pages.schedulePage.batchActions.actions_for_selected"
           }
         ]
       }
@@ -2234,6 +2759,15 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
             "label_key": "pages.schedulePage.jobs_table",
             "selection": "one_job_checked",
             "entity": "tickjob",
+            "requires": [
+              "schedule_list_view"
+            ]
+          },
+          {
+            "id": "any:schedule.batch-actions",
+            "location": "schedule.batch-actions",
+            "label_key": "pages.schedulePage.batchActions.actions_for_selected",
+            "scope": "menu:schedule.batch-actions",
             "requires": [
               "schedule_list_view"
             ]
@@ -2955,7 +3489,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
   },
   "sessions.row-menu.rename": {
     "version": 2,
-    "label_key": "components.sessionActionsMenu.rename",
+    "label_key": "components.sessionActionsMenu.title_menu",
     "placements": [
       {
         "id": "desktop",
@@ -2993,7 +3527,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
           {
             "id": "desktop:sessions.row-menu.rename",
             "location": "sessions.row-menu.rename",
-            "label_key": "components.sessionActionsMenu.rename"
+            "label_key": "components.sessionActionsMenu.title_menu"
           }
         ]
       }
@@ -3039,57 +3573,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
             "requires": [
               "phone_connect_available"
             ]
-          }
-        ]
-      }
-    ]
-  },
-  "shell.developer": {
-    "version": 2,
-    "label_key": "app.developer",
-    "placements": [
-      {
-        "id": "desktop",
-        "route": null,
-        "viewport": "desktop",
-        "steps": [
-          {
-            "id": "desktop:gate:developer_mode",
-            "kind": "gate",
-            "gate": "developer_mode",
-            "setting_id": "developer.developer-mode"
-          },
-          {
-            "id": "desktop:shell.developer",
-            "location": "shell.developer",
-            "label_key": "app.developer"
-          }
-        ]
-      },
-      {
-        "id": "mobile",
-        "route": null,
-        "viewport": "mobile",
-        "steps": [
-          {
-            "id": "mobile:gate:developer_mode",
-            "kind": "gate",
-            "gate": "developer_mode",
-            "setting_id": "developer.developer-mode"
-          },
-          {
-            "id": "mobile:shell.mobile-menu",
-            "location": "shell.mobile-menu",
-            "label_key": "app.open_menu",
-            "scope": "menu:shell.mobile-menu",
-            "requires": [
-              "not_on_sessions_page"
-            ]
-          },
-          {
-            "id": "mobile:shell.developer",
-            "location": "shell.developer",
-            "label_key": "app.developer"
           }
         ]
       }

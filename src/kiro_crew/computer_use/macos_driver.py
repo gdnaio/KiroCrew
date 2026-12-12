@@ -7,10 +7,11 @@ chokepoint. This class only translates the ABC's method signatures into those
 calls and, critically, converts every failure into a :class:`DriverResult`.
 
 **No exception crosses this seam.** Each public method wraps its work in
-:func:`_guarded`. That is not defensive habit: the MCP loop dispatches tool calls
-on a worker thread, and an exception escaping into it takes the call down, while an
-un-caught ``ComputerUseUnsupported`` at import time would make the whole backend
-look broken rather than the one action.
+``_guarded``, the name this module gives :func:`backend.run_guarded`, the one guard
+every native driver shares. That is not defensive habit: the MCP loop dispatches
+tool calls on a worker thread, and an exception escaping into it takes the call
+down, while an un-caught ``ComputerUseUnsupported`` at import time would make the
+whole backend look broken rather than the one action.
 
 Two design notes that a reader will otherwise question:
 
@@ -38,13 +39,16 @@ Two design notes that a reader will otherwise question:
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Callable, Iterator
 
 from kiro_crew.computer_use import (
     apps_macos,
     capture_macos,
     cursor_motion,
+    disabled_target,
     keymap,
     launch_macos,
     macos_ffi,
@@ -52,8 +56,12 @@ from kiro_crew.computer_use import (
     permissions,
     snapshot_macos,
 )
-from kiro_crew.computer_use.backend import ComputerUseBackend, run_launch
+from kiro_crew.computer_use.backend import ComputerUseBackend
+from kiro_crew.computer_use.backend import run_guarded as _guarded
+from kiro_crew.computer_use.backend import run_launch
 from kiro_crew.computer_use.types import (
+    AX_ENABLED,
+    AX_ENABLED_GOVERNED_ACTIONS,
     AX_MENU_LADDER,
     AX_PRESS_ACTION,
     AX_PRESS_LADDER,
@@ -82,7 +90,6 @@ from kiro_crew.computer_use.types import (
     AppRef,
     BackendStatus,
     ClickRequest,
-    ComputerUseError,
     DragRequest,
     DriverResult,
     ElementRec,
@@ -120,6 +127,44 @@ _SCROLL_DELTAS: dict[str, tuple[int, int]] = {
 # rounded up to at least one page — asking to scroll and being told "ok" while
 # nothing moved is worse than over-scrolling by a fraction.
 _MIN_WHEEL_PAGES = 1
+# The scroll bar that moves along each direction's axis, and the subrole of its
+# page area: the track segment between the thumb and the end, which scrolls one
+# page per press like a click on the trough. TextEdit's scroll area refuses
+# AXScrollDownByPage with -25205 and ignores a pid-posted wheel event aimed at its
+# centre, while its vertical bar exposes both page areas as pressable buttons.
+_SCROLL_BAR_ATTRS: dict[str, str] = {
+    SCROLL_UP: "AXVerticalScrollBar",
+    SCROLL_DOWN: "AXVerticalScrollBar",
+    SCROLL_LEFT: "AXHorizontalScrollBar",
+    SCROLL_RIGHT: "AXHorizontalScrollBar",
+}
+_SCROLL_BAR_ORIENTATIONS: dict[str, str] = {
+    SCROLL_UP: "AXVerticalOrientation",
+    SCROLL_DOWN: "AXVerticalOrientation",
+    SCROLL_LEFT: "AXHorizontalOrientation",
+    SCROLL_RIGHT: "AXHorizontalOrientation",
+}
+_PAGE_AREA_SUBROLES: dict[str, str] = {
+    SCROLL_UP: "AXDecrementPage",
+    SCROLL_DOWN: "AXIncrementPage",
+    SCROLL_LEFT: "AXDecrementPage",
+    SCROLL_RIGHT: "AXIncrementPage",
+}
+_SCROLL_ENDS: dict[str, str] = {
+    SCROLL_UP: "top",
+    SCROLL_DOWN: "bottom",
+    SCROLL_LEFT: "left edge",
+    SCROLL_RIGHT: "right edge",
+}
+# How far up from the addressed element to look for its scroll bar: a model that
+# addresses the text area rather than the scroll area around it still scrolls.
+_SCROLL_BAR_SEARCH_HOPS = 3
+# A page-area press ANIMATES the scroll: on TextEdit the position still reads 1.0
+# right after the press, 0.85 after 50 ms and 0.0 after 250 ms. So each
+# press is followed by polling until the position has moved and then held still,
+# for at most _SCROLL_SETTLE_POLLS x _SCROLL_SETTLE_INTERVAL_SECS.
+_SCROLL_SETTLE_INTERVAL_SECS = 0.05
+_SCROLL_SETTLE_POLLS = 20
 
 _REASON_UNSUPPORTED_TARGET = "element advertises no {action} action and none succeeded"
 _REASON_NO_ELEMENT = "element {index} is no longer present in '{app}'"
@@ -166,6 +211,9 @@ class MacOSBackend(ComputerUseBackend):
     ApplicationServices will not load still constructs, and the first call returns
     a typed refusal instead of exploding at import time.
     """
+
+    #: Coordinate gestures are refused by an OS hit test (``_point_not_owned``).
+    confines_points_natively = True
 
     def __init__(self) -> None:
         # Cached because ``status()`` is called for every dashboard render and each
@@ -266,6 +314,8 @@ class MacOSBackend(ComputerUseBackend):
         app: AppRef,
         rec: "ElementRec | None",
         req: ClickRequest,
+        *,
+        budget: "SnapshotRequest | None" = None,
     ) -> DriverResult:
         """Dispatch one click onto the method *req* already resolved to.
 
@@ -279,7 +329,7 @@ class MacOSBackend(ComputerUseBackend):
 
         def run() -> DriverResult:
             if req.method == CLICK_METHOD_ACCESSIBILITY:
-                return self._click_accessibility(app, rec, req.button)
+                return self._click_accessibility(app, rec, req.button, budget=budget)
             if req.point is None:
                 return DriverResult(ok=False, text=ERR_POINT_REQUIRED.format(method=req.method))
             if req.method == CLICK_METHOD_APP_POST:
@@ -411,7 +461,12 @@ class MacOSBackend(ComputerUseBackend):
         return _guarded("drag", run)
 
     def _click_accessibility(
-        self, app: AppRef, rec: "ElementRec | None", button: str = MOUSE_BUTTON_LEFT
+        self,
+        app: AppRef,
+        rec: "ElementRec | None",
+        button: str = MOUSE_BUTTON_LEFT,
+        *,
+        budget: "SnapshotRequest | None",
     ) -> DriverResult:
         """Activate the addressed element through accessibility — no pointer at all.
 
@@ -430,11 +485,18 @@ class MacOSBackend(ComputerUseBackend):
 
         The winning action is NAMED in the result, so a model that sees ``AXOpen``
         learns what this element responds to instead of re-deriving it next turn.
+
+        A left click on a control that reports disabled right now is refused before
+        any verb is tried (see :func:`_refuses_while_disabled`), and the refusal
+        names the verb that would have gone first. When the last rung stops at a
+        disabled enclosing control, the click returns the same refusal, naming the
+        ``AXPress`` it held back. A right click is not refused, because
+        ``AXShowMenu`` does not operate the control.
         """
         if rec is None:
             return DriverResult(ok=False, text=REFUSAL_ACCESSIBILITY_NEEDS_INDEX)
         ladder = AX_MENU_LADDER if button == MOUSE_BUTTON_RIGHT else AX_PRESS_LADDER
-        with _addressed(app, rec) as element:
+        with _addressed(app, rec, budget) as element:
             if element is None:
                 return _missing_element(app, rec)
             # ``advertised`` is what the element SAYS it supports. Preferred over
@@ -442,6 +504,9 @@ class MacOSBackend(ComputerUseBackend):
             # round-trip — but an advertised action can still fail, so the result
             # code is what decides, not the advertisement.
             advertised = set(rec.actions or ())
+            first = _first_ladder_action(ladder, advertised)
+            if _refuses_while_disabled(element, first):
+                return disabled_target.refusal(app, rec, first)
             last_action, last_err = ladder[0], macos_ffi.AX_ERR_ACTION_UNSUPPORTED
             for action in ladder:
                 if advertised and action not in advertised:
@@ -479,15 +544,32 @@ class MacOSBackend(ComputerUseBackend):
                 macos_ffi.AX_ERR_ACTION_UNSUPPORTED,
                 macos_ffi.AX_ERR_ATTRIBUTE_UNSUPPORTED,
             ):
-                pressed = _ancestor_press(element, rec)
-                if pressed:
+                outcome = _ancestor_press(element, rec)
+                if outcome == _ANCESTOR_PRESSED:
                     return DriverResult(ok=True, text=_ancestor_pressed_text(rec.index), app=app)
+                if outcome == _ANCESTOR_DISABLED:
+                    # Not the generic failure: that reads as "wrong element" and
+                    # sends the model on to a parent or to coordinates, while the
+                    # control it meant is disabled and needs enabling first. Every
+                    # verb tried on the element itself was unsupported, so nothing
+                    # reached a control.
+                    return disabled_target.refusal(app, rec, AX_PRESS_ACTION)
         return _action_failed(app, rec, last_action, last_err)
 
-    def type_text(self, app: AppRef, rec: "ElementRec | None", text: str) -> DriverResult:
+    def type_text(
+        self,
+        app: AppRef,
+        rec: "ElementRec | None",
+        text: str,
+        *,
+        budget: "SnapshotRequest | None" = None,
+    ) -> DriverResult:
+        focused = False
+
         def run() -> DriverResult:
+            nonlocal focused
             if rec is not None:
-                with _addressed(app, rec) as element:
+                with _addressed(app, rec, budget) as element:
                     if element is None:
                         return _missing_element(app, rec)
                     # Focus the addressed element first, so the keystrokes land
@@ -503,6 +585,7 @@ class MacOSBackend(ComputerUseBackend):
                 # one case where "best effort" defeats the secure-field floor.
                 if focus_err != macos_ffi.AX_ERR_SUCCESS:
                     return _focus_failed(app, rec, focus_err)
+                focused = True
             # Unicode key events rather than a per-character keycode lookup: this
             # is layout-independent and can emit characters the US layout cannot
             # reach in one keystroke. Verified byte-identical round-trip.
@@ -512,10 +595,27 @@ class MacOSBackend(ComputerUseBackend):
                 ok=True, text=f"typed {len(text)} character(s) into {target}", app=app
             )
 
-        return _guarded("type_text", run)
+        result = _guarded("type_text", run)
+        # ``AXFocused`` in a background app moves only that app's own focus. In the
+        # frontmost app it moves the operator's caret, and nothing moves it back. Read
+        # after the post, so an app that came forward meanwhile counts, and for a
+        # refusal that came after the focus write as well as for a success. An
+        # unreadable answer stays ``None``, a possible take the service says as one.
+        return replace(result, took_focus=focused and apps_macos.is_frontmost(app.pid))
 
-    def press_key(self, app: AppRef, rec: "ElementRec | None", key: str) -> DriverResult:
+    def press_key(
+        self,
+        app: AppRef,
+        rec: "ElementRec | None",
+        key: str,
+        *,
+        budget: "SnapshotRequest | None" = None,
+    ) -> DriverResult:
+        focused = False
+        command = False
+
         def run() -> DriverResult:
+            nonlocal focused, command
             # ``parse_key`` raises KeyParseError (a ComputerUseError) for an
             # unknown key or modifier, which ``_guarded`` turns into a refusal.
             # Refusing loudly is right: silently dropping an unrecognised modifier
@@ -524,7 +624,7 @@ class MacOSBackend(ComputerUseBackend):
             if rec is not None:
                 # Focus the addressed element first, same as ``type_text``, and
                 # best-effort for the same reason.
-                with _addressed(app, rec) as element:
+                with _addressed(app, rec, budget) as element:
                     if element is None:
                         return _missing_element(app, rec)
                     focus_err = macos_ffi.ax_set_true(element, AX_FOCUSED)
@@ -533,14 +633,37 @@ class MacOSBackend(ComputerUseBackend):
                 # secure field the policy check just cleared us away from.
                 if focus_err != macos_ffi.AX_ERR_SUCCESS:
                     return _focus_failed(app, rec, focus_err)
-            macos_ffi.post_key(app.pid, keycode, flags)
+                focused = True
+            macos_ffi.post_key(app.pid, keycode, flags, name=key)
+            command = bool(flags & keymap.FLAG_COMMAND)
             return DriverResult(ok=True, text=f"sent {key}", app=app)
 
-        return _guarded("press_key", run)
+        result = _guarded("press_key", run)
+        # One probe answers both questions below, so a reply can never say the app is
+        # in the background and that the key took the user's focus. It is read after
+        # the post, as in ``type_text``, and a refusal after the focus write asks it
+        # too. A plain key with no element asks neither, so the app it just reached is
+        # not read while it may still be busy with that key.
+        frontmost = (command or focused) and apps_macos.is_frontmost(app.pid)
+        # macOS hands a Cmd shortcut to the frontmost app's menu bar and key window,
+        # so one posted to a background app may do nothing. The key is still sent,
+        # since some apps do act on it, and the reply says so, for an unreadable
+        # answer (``None``) too. ``command`` is set only once the key was posted, so a
+        # refusal never carries the caveat.
+        if command and not frontmost:
+            result = replace(result, text=result.text + _background_shortcut_note(app, frontmost))
+        return replace(result, took_focus=focused and frontmost)
 
-    def set_value(self, app: AppRef, rec: ElementRec, value: str) -> DriverResult:
+    def set_value(
+        self,
+        app: AppRef,
+        rec: ElementRec,
+        value: str,
+        *,
+        budget: "SnapshotRequest | None" = None,
+    ) -> DriverResult:
         def run() -> DriverResult:
-            with _addressed(app, rec) as element:
+            with _addressed(app, rec, budget) as element:
                 if element is None:
                     return _missing_element(app, rec)
                 err = macos_ffi.ax_set_str(element, AX_VALUE, value)
@@ -550,13 +673,21 @@ class MacOSBackend(ComputerUseBackend):
 
         return _guarded("set_value", run)
 
-    def scroll(self, app: AppRef, rec: ElementRec, direction: str, pages: float) -> DriverResult:
+    def scroll(
+        self,
+        app: AppRef,
+        rec: ElementRec,
+        direction: str,
+        pages: float,
+        *,
+        budget: "SnapshotRequest | None" = None,
+    ) -> DriverResult:
         def run() -> DriverResult:
             action = _SCROLL_ACTIONS.get(direction)
             if action is None:
                 return DriverResult(ok=False, text=f"unknown scroll direction '{direction}'")
             whole_pages = max(_MIN_WHEEL_PAGES, int(round(pages)))
-            with _addressed(app, rec) as element:
+            with _addressed(app, rec, budget) as element:
                 if element is None:
                     return _missing_element(app, rec)
                 # Try the AX action first — it is element-scoped. But NEVER trust
@@ -569,39 +700,78 @@ class MacOSBackend(ComputerUseBackend):
                     err = macos_ffi.ax_perform(element, action)
                     if err != macos_ffi.AX_ERR_SUCCESS:
                         break
-            if err == macos_ffi.AX_ERR_SUCCESS:
+                if err == macos_ffi.AX_ERR_SUCCESS:
+                    return DriverResult(
+                        ok=True,
+                        text=f"scrolled element {rec.index} {direction} {whole_pages} page(s)",
+                        app=app,
+                    )
+                paged = _scroll_by_page_area(app, rec, element, direction, whole_pages)
+                if paged is not None:
+                    return paged
+                # Read while the element is still live: the wheel fallback needs a
+                # point to aim at, and the element is released when this scope ends.
+                frame = macos_ffi.ax_frame(element)
+
+            # Last resort: a synthesized wheel event, posted to the target pid with
+            # the private event source and aimed at the element's centre. The app
+            # routes a wheel event to the view under its location, and an unaimed
+            # event carries the operator's pointer position, so it would land on
+            # whatever the pointer is over. With no on-screen frame there is nothing
+            # to aim at, so refuse instead of posting a scroll that cannot reach the
+            # element. Even aimed, an app may drop the event (TextEdit does while
+            # its window is not under the pointer), hence the unconfirmed wording.
+            if frame is None:
                 return DriverResult(
-                    ok=True,
-                    text=f"scrolled element {rec.index} {direction} {whole_pages} page(s)",
+                    ok=False,
+                    text=(
+                        f"could not scroll element {rec.index}: the accessibility action "
+                        f"was refused with error {err}, and the element has no on-screen "
+                        "position to aim a wheel event at. Try computer_press_key with "
+                        "pagedown or end on an element of that window."
+                    ),
                     app=app,
                 )
-
-            # Fall back to a synthesized wheel event, posted to the target pid with
-            # the private event source.
             # The wheel event is in LINE units — ``CGScrollEventUnit`` has only
             # ``Pixel`` and ``Line``, no page unit — so a requested PAGE has to be
             # expressed as a line count. Sending the raw page number scrolled one
             # single line and reported "scrolled 1 page(s)", which is the kind of
             # silent no-op that makes an agent loop.
+            left, top, width, height = frame
             delta_y, delta_x = _SCROLL_DELTAS[direction]
             lines = whole_pages * macos_ffi.CG_SCROLL_LINES_PER_PAGE
-            macos_ffi.post_scroll(app.pid, delta_y * lines, delta_x * lines)
+            macos_ffi.post_scroll(
+                app.pid, delta_y * lines, delta_x * lines, at=(left + width / 2, top + height / 2)
+            )
+            # Not "scrolled": nothing reports whether the app acted on the event, and
+            # a model told it scrolled will describe a view it never checked.
             return DriverResult(
                 ok=True,
                 text=(
-                    f"scrolled '{app.name}' {direction} {whole_pages} page(s) with a wheel "
-                    f"event (the accessibility action was refused with error {err})"
+                    f"sent a {direction} wheel scroll of {whole_pages} page(s) to element "
+                    f"{rec.index} of '{app.name}' (the accessibility action was refused "
+                    f"with error {err}). A wheel event is not confirmed: compare the "
+                    "refreshed tree to see whether the view moved."
                 ),
                 app=app,
             )
 
         return _guarded("scroll", run)
 
-    def perform_action(self, app: AppRef, rec: ElementRec, action: str) -> DriverResult:
+    def perform_action(
+        self,
+        app: AppRef,
+        rec: ElementRec,
+        action: str,
+        *,
+        budget: "SnapshotRequest | None" = None,
+    ) -> DriverResult:
         def run() -> DriverResult:
-            with _addressed(app, rec) as element:
+            with _addressed(app, rec, budget) as element:
                 if element is None:
                     return _missing_element(app, rec)
+                if _refuses_while_disabled(element, action):
+                    return disabled_target.refusal(app, rec, action)
                 err = macos_ffi.ax_perform(element, action)
             if err != macos_ffi.AX_ERR_SUCCESS:
                 return _action_failed(app, rec, action, err)
@@ -627,7 +797,9 @@ class MacOSBackend(ComputerUseBackend):
 
 
 @contextmanager
-def _addressed(app: AppRef, rec: ElementRec) -> "Iterator[object | None]":
+def _addressed(
+    app: AppRef, rec: ElementRec, budget: "SnapshotRequest | None"
+) -> "Iterator[object | None]":
     """Yield the live element at ``rec.index``, or ``None``; always releases it.
 
     Re-resolves on every call rather than caching a handle across tool calls: a
@@ -641,22 +813,30 @@ def _addressed(app: AppRef, rec: ElementRec) -> "Iterator[object | None]":
     ~400KB of permanent growth per walk. ``snapshot_macos.resolve_element`` owns
     that bookkeeping; this wrapper adds the identity check.
 
+    *budget* is the walk the model's snapshot used, so the lookup numbers the tree
+    the way the model was shown it (see ``snapshot_macos.resolve_element``).
+
     ``None`` is yielded when the index does not resolve OR when the control now
-    at that index is not the one the model addressed
-    (:func:`_same_identity`). The addressing walk uses the widest budgets rather
-    than the original request's, so the two numberings are not guaranteed
-    identical when the original walk was truncated — the identity check, not the
-    index alone, is what makes this safe. It is a second line of defence in any
-    case: the dispatch chokepoint already refuses on fingerprint drift.
+    at that index is not the one the model addressed (:func:`_same_identity`).
+    That check is a second line of defence: the dispatch chokepoint already
+    refused on fingerprint drift at the same budget, and the tree can still change
+    between that walk and this one. It cannot tell two identical controls apart,
+    which is why the numbering has to match in the first place.
     """
-    with snapshot_macos.resolve_element(app, rec) as (element, found):
+    with snapshot_macos.resolve_element(app, rec, budget) as (element, found):
         if element is None or found is None or not _same_identity(found, rec):
             yield None
             return
         yield element
 
 
-def _ancestor_press(element: object, rec: ElementRec) -> bool:
+#: What :func:`_ancestor_press` did: pressed an enclosing control, or stopped at one
+#: that reports disabled. ``None`` means it found nothing it could press.
+_ANCESTOR_PRESSED = "pressed"
+_ANCESTOR_DISABLED = "disabled"
+
+
+def _ancestor_press(element: object, rec: ElementRec) -> "str | None":
     """Press the nearest ancestor that plausibly IS the control *rec* names.
 
     The last rung of the click ladder, and the one that recovers web content. A
@@ -676,6 +856,13 @@ def _ancestor_press(element: object, rec: ElementRec) -> bool:
       body is orders of magnitude larger. Without the target's own frame there is
       nothing to compare against, so the fallback declines rather than guessing.
 
+    It also stops at any ancestor it climbs through that reports disabled
+    (:func:`_refuses_while_disabled`), including one with no frame that it would
+    otherwise climb past: that ancestor encloses the control the model meant, a press
+    on it would be ignored, and a press further up would act past it. That stop
+    returns :data:`_ANCESTOR_DISABLED`, which is distinct from ``None`` (nothing
+    pressable), so the caller can tell the model the control is disabled.
+
     Only ``AXPress`` is attempted, not the full ladder: ``AXOpen`` on a container
     can mean something quite different from activating the row inside it
     (open the folder vs. select the file), and this rung is already a heuristic —
@@ -684,36 +871,76 @@ def _ancestor_press(element: object, rec: ElementRec) -> bool:
     Every ancestor reference is released, including on the success path.
     """
     if rec.frame is None:
-        return False
+        return None
     target_area = _area(rec.frame)
     if target_area <= 0:
         # A zero-area target makes the ratio test meaningless (everything is
         # infinitely larger), so there is no way to bound the walk. Decline.
-        return False
+        return None
     current = element
     owned: list = []
     try:
         for _ in range(MAX_ANCESTOR_PRESS_HOPS):
             parent = macos_ffi.ax_parent(current)
             if parent is None:
-                return False
+                return None
             owned.append(parent)
             current = parent
             frame = macos_ffi.ax_frame(parent)
+            if frame is not None and _area(frame) > target_area * MAX_ANCESTOR_AREA_RATIO:
+                # Too big to be the control the model addressed, and every further
+                # ancestor is bigger still: stop, do not keep climbing.
+                return None
+            if _refuses_while_disabled(parent, AX_PRESS_ACTION):
+                # Checked on every ancestor the rung climbs through, framed or not:
+                # a disabled one encloses the control the model meant, so neither it
+                # nor a larger container further up is pressed.
+                return _ANCESTOR_DISABLED
             if frame is None:
                 # No geometry to judge by: keep climbing rather than pressing
                 # blind. A wrapper with no frame is common in web content and its
                 # own parent may well have one.
                 continue
-            if _area(frame) > target_area * MAX_ANCESTOR_AREA_RATIO:
-                # Too big to be the control the model addressed, and every further
-                # ancestor is bigger still — stop, do not keep climbing.
-                return False
             if macos_ffi.ax_perform(parent, AX_PRESS_ACTION) == macos_ffi.AX_ERR_SUCCESS:
-                return True
-        return False
+                return _ANCESTOR_PRESSED
+        return None
     finally:
         macos_ffi.release_all(owned)
+
+
+def _first_ladder_action(ladder: "tuple[str, ...]", advertised: "set[str]") -> str:
+    """The verb the click ladder sends first: the first one *advertised*, else the primary.
+
+    Mirrors the ladder's own order in :meth:`MacOSBackend._click_accessibility`, where
+    an empty advertisement, or one that lists no verb of the ladder, sends the primary
+    verb blind. The disabled refusal names this verb, so it says what was held back.
+    """
+    return next((a for a in ladder if not advertised or a in advertised), ladder[0])
+
+
+def _refuses_while_disabled(element: object, action: str) -> bool:
+    """True when *action* operates the control and the live *element* reports disabled.
+
+    Only the actions in :data:`AX_ENABLED_GOVERNED_ACTIONS` are refused: a disabled
+    control ignores those while AX answers success. Any other action is performed,
+    because the control's enabled state does not govern it (a disabled web button
+    still scrolls into view), and the membership test comes first so such an action
+    costs no extra AX read.
+    """
+    return action in AX_ENABLED_GOVERNED_ACTIONS and _reports_disabled(element)
+
+
+def _reports_disabled(element: object) -> bool:
+    """True only when the live *element* answers ``AXEnabled`` with an explicit false.
+
+    Read on the live element right before the action, never taken from
+    ``ElementRec.enabled``: the walk's value can be stale either way, and a stale false
+    would refuse a control that has since turned enabled. Missing and unreadable both
+    read as enabled, as the walk renders them. Many elements carry no ``AXEnabled``
+    (a window answers -25205), so refusing on anything but a false would refuse
+    controls that work.
+    """
+    return macos_ffi.ax_bool_opt(element, AX_ENABLED) is False
 
 
 def _area(frame: tuple[float, float, float, float]) -> float:
@@ -769,29 +996,6 @@ def _same_identity(found: ElementRec, expected: ElementRec) -> bool:
         and found.subrole == expected.subrole
         and found.title == expected.title
     )
-
-
-def _guarded(label: str, run: "Callable[[], DriverResult]") -> DriverResult:
-    """Run *run*, converting every failure into ``DriverResult(ok=False, ...)``.
-
-    ``ComputerUseError`` carries a message written for a model, so it is passed
-    through verbatim (without the ``Error: `` prefix — the dispatch layer adds that
-    exactly once). Anything else is logged with a traceback and reported
-    generically: an unexpected exception's ``str`` can carry internal paths, and a
-    model does not benefit from a stack-shaped message.
-
-    A ctypes SEGFAULT is of course NOT catchable here. That is what the
-    ``argtypes`` discipline and the bounds-guarded array reads in
-    :mod:`macos_ffi` exist to prevent — this function handles the failures that
-    *are* representable.
-    """
-    try:
-        return run()
-    except ComputerUseError as exc:
-        return DriverResult(ok=False, text=str(exc))
-    except Exception as exc:
-        logger.warning("computer-use %s failed: %s", label, exc, exc_info=True)
-        return DriverResult(ok=False, text=f"{label} failed unexpectedly ({type(exc).__name__})")
 
 
 def _pressed_text(index: int, action: str) -> str:
@@ -877,6 +1081,190 @@ def _click_text(req: ClickRequest, app: AppRef) -> str:
     return (
         f"{req.button} click{times} at ({point[0]:.0f}, {point[1]:.0f}) "
         f"in '{app.name}' ({req.method})"
+    )
+
+
+def _scroll_by_page_area(
+    app: AppRef, rec: ElementRec, element: object, direction: str, pages: int
+) -> "DriverResult | None":
+    """Scroll by pressing the scroll bar's page area, or ``None`` to fall through.
+
+    Pressing a page area is the accessibility form of clicking the scroll bar's
+    track, so it is scoped to this scroll bar and needs no pointer position. The
+    bar's own position (``AXValue``, 0.0 to 1.0) is read before and after, which
+    makes this the one scroll route whose result is CONFIRMED: an unchanged
+    position falls through to the wheel event instead of reporting success.
+    ``None`` means this route does not apply (no scroll bar, no page area, no press
+    accepted, or nothing moved).
+    """
+    bar = _scroll_bar_for(element, direction)
+    if bar is None:
+        return None
+    end = _SCROLL_ENDS[direction]
+    try:
+        if _reports_disabled(bar):
+            return DriverResult(
+                ok=False,
+                text=(
+                    f"element {rec.index} cannot scroll {direction}: its scroll bar is "
+                    "disabled, which means the content already fits."
+                ),
+                app=app,
+            )
+        before = _scroll_bar_position(bar)
+        if before is not None and _at_scroll_end(before, direction):
+            return DriverResult(
+                ok=True,
+                text=f"element {rec.index} is already at the {end}, so nothing moved.",
+                app=app,
+            )
+        area = _page_area(bar, direction)
+        if area is None:
+            return None
+        pressed = 0
+        position = before
+        try:
+            for _ in range(pages):
+                if macos_ffi.ax_perform(area, AX_PRESS_ACTION) != macos_ffi.AX_ERR_SUCCESS:
+                    break
+                previous = position
+                position = _settled_scroll_bar_position(bar, previous)
+                if position is None:
+                    # Unreadable after the press: it may have moved, so it counts,
+                    # and the reply says the move is unconfirmed.
+                    pressed += 1
+                    break
+                if position == previous:
+                    break
+                pressed += 1
+                if _at_scroll_end(position, direction):
+                    break
+        finally:
+            macos_ffi.release_all([area])
+    finally:
+        macos_ffi.release_all([bar])
+    if pressed == 0:
+        return None
+    if before is None or position is None:
+        return DriverResult(
+            ok=True,
+            text=(
+                f"pressed the {direction} page area of element {rec.index}'s scroll bar "
+                f"{pressed} time(s). The scroll bar reports no position, so compare the "
+                "refreshed tree to see whether the view moved."
+            ),
+            app=app,
+        )
+    if position == before:
+        return None
+    reached = f", reaching the {end}" if _at_scroll_end(position, direction) else ""
+    return DriverResult(
+        ok=True,
+        text=(
+            f"scrolled element {rec.index} {direction} {pressed} of {pages} page(s) with "
+            f"its scroll bar{reached} (scroll position {before:.0%} -> {position:.0%})."
+        ),
+        app=app,
+    )
+
+
+def _scroll_bar_for(element: object, direction: str) -> object:
+    """The scroll bar for *direction*'s axis as a RETAINED reference, or ``None``.
+
+    The addressed element itself when it is that scroll bar, otherwise the bar its
+    nearest scroll area (itself or up to :data:`_SCROLL_BAR_SEARCH_HOPS` ancestors)
+    names. The caller releases the result.
+    """
+    if macos_ffi.ax_str(element, "AXRole") == "AXScrollBar":
+        if macos_ffi.ax_str(element, "AXOrientation") == _SCROLL_BAR_ORIENTATIONS[direction]:
+            return macos_ffi.retain(element)
+        return None
+    attr = _SCROLL_BAR_ATTRS[direction]
+    current = macos_ffi.retain(element)
+    try:
+        for _ in range(_SCROLL_BAR_SEARCH_HOPS + 1):
+            with macos_ffi.ax_owned_attr(current, attr) as (value, err):
+                if (
+                    err == macos_ffi.AX_ERR_SUCCESS
+                    and value is not None
+                    and macos_ffi.cf_is(value, macos_ffi.type_ids().ax_element)
+                ):
+                    return macos_ffi.retain(value)
+            parent = macos_ffi.ax_parent(current)
+            macos_ffi.release_all([current])
+            current = parent
+            if current is None:
+                return None
+        return None
+    finally:
+        macos_ffi.release_all([current])
+
+
+def _scroll_bar_position(bar: object) -> "float | None":
+    """The scroll bar's position, 0.0 (start) to 1.0 (end), or ``None`` if unread."""
+    with macos_ffi.ax_owned_attr(bar, AX_VALUE) as (value, err):
+        if err != macos_ffi.AX_ERR_SUCCESS or value is None:
+            return None
+        return macos_ffi.cf_number_double(value)
+
+
+def _settled_scroll_bar_position(bar: object, previous: "float | None") -> "float | None":
+    """The bar's position once a press has finished moving it.
+
+    Polls until the position differs from *previous* and two reads agree, so an
+    animated scroll is read at its end rather than mid-flight or before it starts.
+    Returns *previous* unchanged when nothing moved within the poll budget, and
+    ``None`` when the position cannot be read.
+    """
+    last = _scroll_bar_position(bar)
+    moved = last is not None and last != previous
+    for _ in range(_SCROLL_SETTLE_POLLS):
+        time.sleep(_SCROLL_SETTLE_INTERVAL_SECS)
+        current = _scroll_bar_position(bar)
+        if current is None:
+            return last
+        if moved and current == last:
+            return current
+        moved = moved or current != previous
+        last = current
+    return last
+
+
+def _page_area(bar: object, direction: str) -> object:
+    """The bar's page area toward *direction* as a RETAINED reference, or ``None``."""
+    subrole = _PAGE_AREA_SUBROLES[direction]
+    parts = macos_ffi.ax_children(bar)
+    try:
+        for part in parts:
+            if macos_ffi.ax_str(part, "AXSubrole") == subrole:
+                return macos_ffi.retain(part)
+        return None
+    finally:
+        macos_ffi.release_all(parts)
+
+
+def _at_scroll_end(position: float, direction: str) -> bool:
+    """True when *position* is at the exact end *direction* scrolls toward."""
+    if direction in (SCROLL_DOWN, SCROLL_RIGHT):
+        return position == 1.0
+    return position == 0.0
+
+
+def _background_shortcut_note(app: AppRef, frontmost: "bool | None") -> str:
+    """Caveat for a Cmd shortcut posted to *app* while it is not frontmost.
+
+    An app that cannot be read as frontmost (``apps_macos.is_frontmost`` answers
+    ``None``) gets the caveat too, worded as a possibility: without it the reply would
+    claim a key landed when it may have been ignored, and stating it as fact would
+    contradict the possible focus take the same reply carries.
+    """
+    state = "may not be" if frontmost is None else "is not"
+    return (
+        f", but '{app.name}' {state} the frontmost app and macOS may ignore a Cmd "
+        "shortcut sent to a background app. Check the refreshed state before "
+        "relying on it; if nothing changed, use computer_click, computer_set_value "
+        "or computer_perform_action on an element instead, or ask the user to "
+        "bring the app to the front"
     )
 
 

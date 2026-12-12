@@ -6,20 +6,25 @@ import { useAppSelector } from '../../store'
 import { useRemoteCrewChat } from '../../hooks/usePreviewFlag'
 import { api } from '../../api/client'
 import { crewGroupsFor, useInstanceSessions } from '../../hooks/useInstanceSessions'
+import { slackRowHidden } from '../../lib/crewMode'
+import { fmtList } from '../../i18n/format'
 import { i18nT } from '../../i18n/t'
+import { isInstancesDisabledError } from '../../utils/instancesDisabled'
 import { useSelectInstance } from '../../hooks/useSelectInstance'
-import { useDebouncedSessionSearch } from './search'
+import { useDebouncedSessionSearchState } from './search'
 import type { Slot } from './types'
 import { sessionRowIdentity } from './rowIdentity'
 
 /** Every row this sidebar may show, and the federated Older Sessions search. */
-export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }: {
+export function useSessionSources({ historyFilter, slotTitleDigest, localSlots, searchScopeId = null }: {
   historyFilter: string
   slotTitleDigest: string
   localSlots: Slot[]
+  /** The sidebar search's folder scope, or null: the history search keeps to it too. */
+  searchScopeId?: string | null
 }) {
-  // The Older Sessions pane renders `history`, so `slotTitleDigest` (slots-derived) is a
-  // proxy: it moves for every rename reachable today, all of which start on a live row.
+  // The Older Sessions pane renders `history`, so the digest refreshes it for
+  // every live-row rename and, while scoped, for folder-subtree changes.
   // Federated when any remote instance holds a live connection: the endpoint
   // then also covers every connected instance's sessions (rows tagged with
   // instance_id/_name render a badge and activate that instance's pane).
@@ -33,9 +38,16 @@ export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }
   // so gating the render would gate the rows but not the wire. The SAME switch as
   // "New chat on crew": a chat started on a crew must have a group to return to.
   const instanceSessionsEnabled = useRemoteCrewChat()
-  const historySearchResults = useDebouncedSessionSearch(
-    historyFilter, s => s, slotTitleDigest, hasWarmInstances,
+  const { result: historySearch, failed: historySearchFailed } = useDebouncedSessionSearchState(
+    historyFilter, (rows, scan, semantic) => ({ rows, scan, semantic }), slotTitleDigest, hasWarmInstances, searchScopeId,
   )
+  // Both are fields of one state value, so each keeps its identity until the
+  // next response lands: no memo needed for downstream dependency arrays.
+  const historySearchResults = historySearch?.rows ?? null
+  // Set only when THIS machine's scan window left older sessions out of the search.
+  const historySearchScan = historySearch?.scan ?? null
+  // Set only while the meaning index behind the search is still being built.
+  const historySearchSemantic = historySearch?.semantic ?? null
   // Shared ['instances'] cache + shared select-and-maybe-reconnect semantics for
   // activating a remote row. THE ONLY `['instances']` observer in this component:
   // the merged-sessions hook takes this list as a parameter rather than opening a
@@ -94,6 +106,8 @@ export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }
   // different feature's decision to make.
   const remoteSessionsError = useMemo((): { title?: string, message: string } | null => {
     if (!instanceSessionsEnabled) return null
+    // The gateway's own "feature off" 403 is routine, not a failed read.
+    if (isInstancesDisabledError(instancesQuery.error)) return null
     const say =(sentence: string, detail?: string) => (detail
       ? { title: sentence, message: detail }
       : { message: sentence })
@@ -106,7 +120,7 @@ export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }
     if (instanceSessions.failed.length > 0) {
       return say(
         i18nT('pages.chatSidebar.sessions_from_instance_unavailable', {
-          names: instanceSessions.failed.join(', '),
+          names: fmtList(instanceSessions.failed, { style: 'narrow' }),
         }),
         instanceSessions.failure,
       )
@@ -143,8 +157,15 @@ export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }
       // of that listing can be older than the binding.
       const local = localSlots as Slot[]
       const seen = new Set(local.map(sessionRowIdentity))
+      // A peer's crew members STAY rows here. The local rule (`crewModeView`)
+      // leaves a crew member out because its root's Crew panel lists it; a peer's
+      // root opens in the crew window, which has no such panel, and the panel reads
+      // this gateway's slots and routes, so for a peer's crew member this list is
+      // the only way in. The rows keep their `crew_root` stamp for the marks. A
+      // peer's Slack conversation its own `slack.show_in_session_list` leaves out
+      // is left out here too, unless it waits on the person (`slackRowHidden`).
       const peers = (instanceSessions.rows as unknown as Slot[])
-        .filter(row => !seen.has(sessionRowIdentity(row)))
+        .filter(row => !seen.has(sessionRowIdentity(row)) && !slackRowHidden(row))
       return peers.length === 0 ? local : [...local, ...peers]
     },
     [localSlots, instanceSessions.rows],
@@ -169,7 +190,7 @@ export function useSessionSources({ historyFilter, slotTitleDigest, localSlots }
   // adopt (see `adoptPeerSession` in ChatSidebar).
   const { selectInstance } = useSelectInstance(instancesList)
   return {
-    historySearchResults, instancesList, instanceSessions, remoteSessionsError, allRows, allLiveSlots,
-    selectInstance, crewGroups,
+    historySearchResults, historySearchFailed, historySearchScan, historySearchSemantic, instancesList, instanceSessions, remoteSessionsError,
+    allRows, allLiveSlots, selectInstance, crewGroups,
   }
 }

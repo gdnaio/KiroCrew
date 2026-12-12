@@ -45,6 +45,32 @@ _PROVIDER_GRID = (
 )
 _PROVIDER_CARDS = "**GitHub**\n- Auth: OAuth app\n- Status: Gated"
 
+#: Thai "here", drawn in 2 columns: SARA II (combining class 0) and MAI EK sit
+#: above each consonant.
+_THAI_HERE = "\u0e17\u0e35\u0e48\u0e19\u0e35\u0e48"
+#: Thai "server", drawn in 8 columns: SARA I and THANTHAKHAT (class 0) sit above.
+_THAI_SERVER = "\u0e40\u0e0b\u0e34\u0e23\u0e4c\u0e1f\u0e40\u0e27\u0e2d\u0e23\u0e4c"
+
+#: A Thai status table whose first-column words draw in 2, 2, 8 and 2 columns.
+_THAI_TABLE = (
+    "| \u0e0a\u0e37\u0e48\u0e2d | \u0e2a\u0e16\u0e32\u0e19\u0e30 |\n"
+    "| --- | --- |\n"
+    f"| {_THAI_HERE} | \u0e14\u0e35 |\n"
+    f"| {_THAI_SERVER} | \u0e1b\u0e34\u0e14 |\n"
+    "| db | ok |"
+)
+_THAI_GRID = "\n".join(
+    [
+        "```",
+        "\u0e0a\u0e37\u0e48\u0e2d" + " " * 6 + " | \u0e2a\u0e16\u0e32\u0e19\u0e30",
+        "---------+------",
+        _THAI_HERE + " " * 6 + " | \u0e14\u0e35",
+        _THAI_SERVER + " | \u0e1b\u0e34\u0e14",
+        "db" + " " * 6 + " | ok",
+        "```",
+    ]
+)
+
 
 def _auto(text: str, *, final: bool = True) -> str:
     return render_tables(text, policy=TABLE_POLICY_AUTO, final=final)
@@ -74,6 +100,24 @@ class TestDisplayWidth:
         # 2 -- padding by len() would push the rest of the row one space right.
         assert display_width("e\u0301") == 1
         assert display_width("cafe\u0301") == display_width("cafe") == 4
+
+    @pytest.mark.parametrize(
+        ("text", "columns"),
+        [
+            (_THAI_HERE, 2),
+            (_THAI_SERVER, 8),
+            ("\u0928\u092e\u0938\u094d\u0924\u0947", 4),  # Hindi: VOWEL SIGN E is class 0
+            ("1\ufe0f\u20e3", 2),  # keycap: COMBINING ENCLOSING KEYCAP is class 0
+        ],
+    )
+    def test_nonspacing_and_enclosing_marks_of_class_zero_occupy_no_column(
+        self, text: str, columns: int
+    ) -> None:
+        assert display_width(text) == columns
+
+    def test_the_emoji_presentation_selector_keeps_its_column(self) -> None:
+        # VS-16 turns the one-column WARNING SIGN into a two-column emoji.
+        assert display_width("\u26a0\ufe0f") == 2
 
     def test_wide_east_asian_characters_occupy_two_columns(self) -> None:
         assert display_width("\u4f60\u597d") == 4  # two W ideographs
@@ -242,6 +286,12 @@ class TestGrid:
         assert lines[3].index("|") == lines[4].index("|") - 2
         assert display_width(lines[3]) == display_width(lines[4])
 
+    @pytest.mark.parametrize("policy", [TABLE_POLICY_GRID, TABLE_POLICY_AUTO])
+    def test_thai_marks_are_padded_as_no_column(self, policy: str) -> None:
+        # Counting each class-0 mark as a column pads the Thai rows short, so
+        # their "|" would land left of the rule line's "+".
+        assert render_tables(_THAI_TABLE, policy=policy) == _THAI_GRID
+
     def test_a_header_only_table_still_renders_its_header(self) -> None:
         # No body row means there is no card to make, and dropping the run
         # would lose the only content it carries.
@@ -277,6 +327,12 @@ class TestAutoThreshold:
         head, cell = "\u4f60" * 11, "\u597d" * 11
         table = f"| {head} | {'B' * 19} |\n| --- | --- |\n| {cell} | {'b' * 19} |"
         assert not _auto(table).startswith("```")
+
+    def test_thai_marks_do_not_count_toward_the_boundary(self) -> None:
+        # Ten Thai "here" draw in 20 columns, so this grid is exactly 42 wide.
+        here = _THAI_HERE * 10
+        table = f"| {here} | {'B' * 19} |\n| --- | --- |\n| {here} | {'b' * 19} |"
+        assert _auto(table).startswith("```\n")
 
 
 class TestNonTablesAreUntouched:
@@ -467,6 +523,37 @@ class TestEscapedPipesAndInlineCode:
         # later cell into it.
         table = "| Expr | Meaning |\n| --- | --- |\n| `a | either |"
         assert render_tables(table, policy=TABLE_POLICY_CARDS) == "**`a**\n- Meaning: either"
+
+    def test_backticks_in_separate_body_cells_keep_their_columns(self) -> None:
+        # Pairing the two lone backticks across the boundary would fuse the
+        # first two cells and shift "x" under the wrong header.
+        table = "| A | B | C |\n| --- | --- | --- |\n| ` | ` | x |"
+        assert render_tables(table, policy=TABLE_POLICY_CARDS) == "**`**\n- B: `\n- C: x"
+        # A short row keeps the same reading: padding fills the missing cell.
+        short = "| A | B | C | D |\n| --- | --- | --- | --- |\n| ` | ` | x |"
+        assert render_tables(short, policy=TABLE_POLICY_CARDS) == "**`**\n- B: `\n- C: x"
+
+    def test_a_short_row_keeps_a_pipe_inside_its_code_span(self) -> None:
+        table = "| A | B | C |\n| --- | --- | --- |\n| `a|b` | c |"
+        assert render_tables(table, policy=TABLE_POLICY_CARDS) == "**`a|b`**\n- B: c"
+
+    def test_a_pipe_only_code_span_stays_one_cell(self) -> None:
+        table = "| Op | Meaning |\n| --- | --- |\n| `|` | bitwise or |\n| `||` | logical or |"
+        assert render_tables(table, policy=TABLE_POLICY_CARDS) == (
+            "**`|`**\n- Meaning: bitwise or\n\n**`||`**\n- Meaning: logical or"
+        )
+
+    def test_a_padded_code_span_with_text_between_pipes_stays_one_cell(self) -> None:
+        table = "| Regex | Meaning |\n| --- | --- |\n| ` |foo| ` | space or foo |"
+        assert render_tables(table, policy=TABLE_POLICY_CARDS) == (
+            "**` |foo| `**\n- Meaning: space or foo"
+        )
+
+    def test_a_backslash_inside_code_closes_on_its_own_backtick(self) -> None:
+        # A backslash is literal inside a code span. Reading it as an escape
+        # pairs the opener with the NEXT span and fuses the cells between.
+        table = "| A | B |\n| --- | --- |\n| `C:\\` | `a|b` |"
+        assert render_tables(table, policy=TABLE_POLICY_CARDS) == "**`C:\\`**\n- B: `a|b`"
 
 
 class TestWhitespaceOutsideRunsIsPreserved:

@@ -30,6 +30,10 @@ from kiro_crew import _facade_mirror, mcp_core
 
 pytestmark = pytest.mark.xdist_group(name="tree_scan_mcp_core_facade")
 
+#: Checks ``test_facade_shared_checks.py`` runs against this module's helpers; each is
+#: the same for every facade, so it is written once there and parametrized per module.
+SHARED_FACADE_CHECKS = ("known_seams",)
+
 FACADE = "kiro_crew.mcp_core"
 PARTS_DIR = Path(mcp_core.__file__).resolve().parent / "mcp_core_parts"
 
@@ -47,7 +51,6 @@ _KNOWN_SEAMS = frozenset(
         "require_strict_session_key",
         "_vet_memory_writes_governance",
         "_do_select_crew",
-        "_crew_machine_markers",
         "_API",
         "_API_UNIX_SOCKET",
         "_REFUSED_RETRY_BACKOFFS",
@@ -101,7 +104,7 @@ def _test_tree_files() -> list[Path]:
         rel = path.relative_to(root).as_posix()
         if rel == "conftest.py" or rel.startswith("test/"):
             found.append(path)
-        elif rel.startswith("src/kiro_crew/apps/builtins/") and (
+        elif rel.startswith(("src/kiro_crew/apps/builtins/", "src/kiro_crew/crew_image/")) and (
             "/tests/" in rel or path.name.startswith("test_") or path.name == "conftest.py"
         ):
             found.append(path)
@@ -144,11 +147,6 @@ def test_the_spelling_table_reads_the_handler_bindings() -> None:
     """The handlers bind the facade at module level; a patch through that binding is a
     patch of the facade, so the scan must spell it."""
     assert "kiro_crew.mcp_tools.control.mcp_core" in _spellings()
-
-
-def test_the_patch_scan_finds_every_known_seam() -> None:
-    """Non-vacuity: a scan that finds nothing would pass the reach test over nothing."""
-    assert sorted(_KNOWN_SEAMS - _corpus_patched_names()) == []
 
 
 def test_a_facade_patch_of_every_scanned_name_reaches_every_module_holding_it() -> None:

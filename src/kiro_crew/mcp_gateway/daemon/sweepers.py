@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Optional
 from kiro_crew.mcp_gateway import backend_record, hazards, lifecycle_log
 from kiro_crew.mcp_gateway.daemon import logger
 from kiro_crew.mcp_gateway.pool import BackendPool
+from kiro_crew.metrics.provider import recheck_consent
 
 if TYPE_CHECKING:
     from kiro_crew.mcp_gateway import gatewayd as facade
@@ -38,10 +39,12 @@ async def _idle_sweeper(
     idle_timeout_secs: int,
     interval: float,
     stop_event: asyncio.Event,
+    keep_alive_servers: frozenset[str] = frozenset(),
 ) -> None:
     """Periodically drop idle backends from ``pool`` until ``stop_event``
     is set. One sweep per ``interval`` seconds; sweeps themselves are
-    non-blocking.
+    non-blocking. Backends of ``keep_alive_servers`` are never dropped for
+    being idle (``mcp_gateway.keep_alive_servers``).
     """
     try:
         while not stop_event.is_set():
@@ -51,11 +54,44 @@ async def _idle_sweeper(
             except asyncio.TimeoutError:
                 pass
             try:
-                evicted = await pool.evict_idle(idle_timeout_secs)
+                evicted = await pool.evict_idle(
+                    idle_timeout_secs, keep_alive_servers=keep_alive_servers
+                )
                 if evicted:
                     logger.debug("idle sweep evicted %d backends", evicted)
             except Exception:  # pragma: no cover — defensive
                 logger.exception("idle sweep failed; continuing")
+    except asyncio.CancelledError:
+        pass
+
+
+async def _telemetry_consent_sweeper(interval: float, stop_event: asyncio.Event) -> None:
+    """Re-read telemetry consent once per ``interval`` so a change is applied.
+
+    The recorder re-reads ``telemetry.enabled`` only from inside
+    ``get_recorder()``, and in this daemon that is otherwise called only when a
+    backend is acquired. The observable gauges keep exporting from the reader's
+    own thread, so an idle daemon would never notice a withdrawal.
+
+    Each tick FORCES a recheck (``recheck_consent``) rather than calling
+    ``get_recorder()``: that one rechecks only once a full window has passed
+    since the worker's last stamp, which lands after the tick that started the
+    read, so a tick per window would re-read only every other tick. A forced
+    tick bounds a withdrawal at ``interval`` plus the read; gatewayd ticks at
+    half the provider's window. The read and any rebuild run on the provider's
+    worker thread, never on the loop.
+    """
+    try:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                recheck_consent()
+            except Exception:  # telemetry must never break the daemon
+                logger.debug("telemetry consent recheck failed", exc_info=True)
     except asyncio.CancelledError:
         pass
 
@@ -95,43 +131,46 @@ _OWNER_LIVENESS_MISSES = 2
 
 async def _owner_liveness_sweeper(
     owner_pid: int,
+    baseline: Optional[str],
+    owner_gone: bool,
     interval: float,
     stop_event: asyncio.Event,
 ) -> None:
     """Self-exit when the gateway that spawned this daemon is gone.
 
-    ``owner_pid`` is the PID the launcher passed on argv. Its start time is
-    read ONCE at arm time and compared on every probe: a PID number is
-    recycled by the kernel, so ``pid_exists`` alone would let a daemon keep
-    running for whatever unrelated process later took its owner's number.
+    ``owner_pid`` is the PID the launcher passed on argv. ``baseline`` is its
+    start time, which ``run_gatewayd`` reads ONCE before the bind, and every
+    probe compares against it: a PID number is recycled by the kernel, so
+    ``pid_exists`` alone would let a daemon keep running for whatever
+    unrelated process later took its owner's number. ``owner_gone`` is read
+    only when ``baseline`` is None: ``run_gatewayd`` sets it, also before the
+    bind, when ``pid_exists`` found no owner.
 
     Fail-safe rules mirror :func:`_socket_liveness_sweeper`: a start time that
-    is unreadable *while the owner still exists* disables the check (nothing to
-    compare against, and refusing to serve would be worse than serving one
-    generation too long); an owner that is conclusively **gone** at arm time
-    takes the graceful drain path immediately, because "unreadable" then means
-    gone rather than unknown; a probe that cannot read the start time is
+    was unreadable *while the owner still existed* disables the check (nothing
+    to compare against, and refusing to serve would be worse than serving one
+    generation too long); an owner that was conclusively **gone** before the
+    bind takes the graceful drain path immediately, because "unreadable" then
+    means gone rather than unknown; a probe that cannot read the start time is
     inconclusive and neither counts nor resets;
     :data:`_OWNER_LIVENESS_MISSES` consecutive conclusive misses set
     ``stop_event``, which is the graceful drain path.
     """
-    baseline = await asyncio.to_thread(facade._process_start_time, owner_pid)
     if baseline is None:
         # No baseline has two causes that need OPPOSITE answers, and treating
-        # them alike is what let a daemon outlive its owner. The listening
-        # socket is bound and advertised before this task first runs, so on a
-        # contended host the owner can die inside the gap between the bind and
-        # this read. Disabling the check there retired the only mechanism that
-        # would ever have ended this daemon, so it served an owner that no
-        # longer existed until something killed it from outside.
-        # ``pid_exists`` separates the two: it reports False only on
-        # ProcessLookupError, and True when the process exists but cannot be
-        # signalled -- so False here is a conclusion, not a read failure.
-        if not await asyncio.to_thread(facade._pid_exists, owner_pid):
+        # them alike is what let a daemon outlive its owner. The owner can be
+        # gone before the bind, and the daemon then binds and serves anyway.
+        # Disabling the check there retired the only mechanism that would ever
+        # have ended this daemon, so it served an owner that had already exited
+        # until something killed it from outside. Both answers come from reads
+        # made before the bind: a ``pid_exists`` read here could land after a
+        # caller was served, saw a live owner die and sent an orphan stand-down,
+        # and would stop the daemon under that caller.
+        if owner_gone:
             logger.warning(
-                "gatewayd: owning gateway pid %d was already gone when the "
-                "owner-liveness check armed; this daemon serves no live gateway "
-                "-- initiating graceful self-shutdown",
+                "gatewayd: owning gateway pid %d was already gone before the bind; "
+                "this daemon serves no live gateway -- initiating graceful "
+                "self-shutdown",
                 owner_pid,
             )
             stop_event.set()

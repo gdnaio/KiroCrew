@@ -22,6 +22,21 @@ if TYPE_CHECKING:
 #: The dispatcher's one logger, named for the facade module operators filter on.
 logger = logging.getLogger("kiro_crew.telegram.transport_dispatch")
 
+#: How many answered ``[OPTIONS:]`` keyboards are remembered. Past it the oldest
+#: SETTLED claims (their keyboard removal landed) are dropped; a claim whose
+#: buttons may still be on screen is kept, so the cap bounds memory, not correctness.
+_ANSWERED_OPTIONS_MAX = 50
+
+
+def _evict_settled_options(answered: dict[str, bool]) -> None:
+    """Trim *answered* to the cap, oldest first, dropping only settled claims."""
+    for claim, settled in list(answered.items()):
+        if len(answered) <= _ANSWERED_OPTIONS_MAX:
+            return
+        if settled:
+            del answered[claim]
+
+
 #: A legacy button carries no proof of which session authored its model-written
 #: label, so applying it to the current session would be a cross-session injection.
 _UNTAGGED_OPTIONS_REFUSAL = (
@@ -142,8 +157,24 @@ async def on_callback(self: TelegramDispatcher, cb: "TelegramCallback") -> None:
         body = data[2:]
         rest, _, flag = body.rpartition(":")
         rid, _, nonce = rest.rpartition(":")
-        trust = flag == "t"
         approved = flag in ("1", "t")
+        # A Trust press under a policy that denies ``trust`` approves this one tool
+        # only; the reply then says "Approved", not "Trusted".
+        from kiro_crew.messaging.session_trust import trust_permitted
+
+        trust = flag == "t" and trust_permitted()
+        if (approved or trust) and not self._is_owner(cb.user_id):
+            # Only the owner approves a tool. Anyone else's Approve or Trust is
+            # read as Deny, so the request ends now and nothing is granted.
+            facade.sel().log_api_access(
+                caller=str(cb.user_id) or "unknown",
+                operation="telegram.tool_decision",
+                outcome="denied",
+                source="telegram",
+                resources=f"chat={cb.chat_id}",
+                error="not_owner",
+            )
+            approved = trust = False
         session_key = self._callback_session_key(
             route,
             cb.chat_id,
@@ -165,14 +196,29 @@ async def on_callback(self: TelegramDispatcher, cb: "TelegramCallback") -> None:
             # about is covered by the grant the press just made — resolving
             # first would approve this one by the button and then let the NEXT
             # tool race the write.
-            facade.add_trusted_session(session_key, self.sessions)
-            facade.sel().log_api_access(
-                caller=str(cb.user_id) or "unknown",
-                operation="telegram.trust_session",
-                outcome="allowed",
-                source="telegram",
-                resources=f"session={session_key}",
-            )
+            # ``strict``: the reply below says "Trusted", so a grant whose policy
+            # write failed is rolled back and reported, not left half-made.
+            try:
+                facade.add_trusted_session(session_key, self.sessions, strict=True)
+            except Exception as exc:
+                trust = False
+                logger.warning("telegram Trust grant failed: %s", type(exc).__name__)
+                facade.sel().log_api_access(
+                    caller=str(cb.user_id) or "unknown",
+                    operation="telegram.trust_session",
+                    outcome="error",
+                    source="telegram",
+                    resources=f"session={session_key}",
+                    error="grant_failed",
+                )
+            else:
+                facade.sel().log_api_access(
+                    caller=str(cb.user_id) or "unknown",
+                    operation="telegram.trust_session",
+                    outcome="allowed",
+                    source="telegram",
+                    resources=f"session={session_key}",
+                )
         elif trust:
             # Audited as a refusal rather than dropped: an operator pressing
             # Trust and getting nothing needs the reason to be findable.
@@ -266,13 +312,22 @@ async def on_callback(self: TelegramDispatcher, cb: "TelegramCallback") -> None:
                 store_route_preference=picker.store_route_preference,
             )
         else:
-            outcome = await self._apply_agent(picker.route, value)
+            # The Default row's stored label names the default when the picker
+            # opened; a reset applies the live one, so only a named agent keeps it.
+            outcome = await self._apply_agent(picker.route, value, label if value else "")
+        # An agent button's label can be a crew's display name, so the audit
+        # records the exact spec id it resolved to instead, and a reset the live
+        # default it applied.
+        if prefix == "g:":
+            audited = value or f"Default ({self._configured_agent()})"
+        else:
+            audited = label
         facade.sel().log_api_access(
             caller=str(cb.user_id) or "unknown",
             operation=operation,
             outcome="allowed",
             source="telegram",
-            resources=f"{resource}={label}",
+            resources=f"{resource}={audited}",
         )
         # One edit carries both the result text and the retired keyboard, so
         # the buttons never outlive the choice they represent.
@@ -288,12 +343,23 @@ async def on_callback(self: TelegramDispatcher, cb: "TelegramCallback") -> None:
         parts = data.split(":", 2)
         origin_tag = parts[2] if len(parts) == 3 else ""
         choice_text = cb.label
+        # A keyboard answers once. The button stays live until the removal below
+        # lands, so a double tap is two callbacks for one message; the claim is
+        # taken with no await between the check and the write, after the gates
+        # above, so a press they refuse never uses it up. The once-only claim
+        # and the settled-only eviction are Slack's ``claim_options_answer`` rule.
+        claim = f"{cb.chat_id}:{cb.message_id}"
+        if claim in self._answered_options:
+            return
+        self._answered_options[claim] = False
+        _evict_settled_options(self._answered_options)
         # Retire the keyboard but KEEP the original answer text intact --
         # tapping an option must not overwrite the answer bubble. The choice
         # is handled as a fresh turn whose reply arrives as a NEW message.
-        await self.client.edit_message_reply_markup(
+        if await self.client.edit_message_reply_markup(
             cb.chat_id, cb.message_id, {"inline_keyboard": []}
-        )
+        ):
+            self._answered_options[claim] = True
         if not origin_tag:
             # A button created before provenance existed cannot prove which
             # session its model-authored text belongs to. Never infer that

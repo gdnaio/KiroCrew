@@ -97,8 +97,20 @@ LINEAGE_META_KEY: Final = "schema_lineage"
 STORE_NAME_META_KEY: Final = "store_name"
 
 # Private stores are provisioned explicitly. This format has no upgrade path:
-# opening validates the identity and schema without changing either.
+# opening validates the identity and schema without changing either, except that it
+# adds MEMBER_FTS_PATH_INDEX_SQL once to a store made before it.
 MEMBER_DATABASE_FORMAT: Final = 1
+
+#: ``path`` is UNINDEXED, so ``DELETE FROM memory_fts WHERE path=?`` reads the whole
+#: table. FTS5 stores a standard table's text in ``memory_fts_content(id, c0, c1)``
+#: (``c0`` is ``path``) through ordinary SQL, so an index there is kept by SQLite on
+#: every write, an older build's included, and a delete becomes a lookup:
+#: ``DELETE FROM memory_fts WHERE rowid IN (SELECT id FROM memory_fts_content WHERE c0=?)``.
+#: Additive and format-neutral: an older build opens, reads and writes a store that has it.
+#: Not part of MEMBER_SCHEMA_SQL, which ``memory_stores`` replays as tables only.
+MEMBER_FTS_PATH_INDEX_SQL: Final = (
+    "CREATE INDEX IF NOT EXISTS memory_fts_path ON memory_fts_content(c0)"
+)
 MEMBER_SCHEMA_SQL: Final = """
 CREATE TABLE member_database (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -281,6 +293,8 @@ CREATE VIEW IF NOT EXISTS episodic_memories AS
       FROM memory_items WHERE kind = '{KIND_EPISODE}';
 {MEMORY_EVENTS_SQL}{MEMORY_META_SQL}"""
 
+# Like ``vector_memory_lifecycle._MIGRATIONS``: every step runs inside the store's
+# one setup transaction and must not commit (no ``executescript`` either).
 MIGRATIONS_CREW: Final[list[tuple[int, str, "Callable[[sqlite3.Connection], None] | None"]]] = [
     (CREW_SCHEMA_VERSION, CREW_SCHEMA_SQL, None),
 ]
@@ -805,6 +819,26 @@ def facet_count_query(
         f"GROUP BY {column} ORDER BY total DESC, value ASC LIMIT ?"
     )
     return sql, (*params, groups)
+
+
+def execute_script(db: sqlite3.Connection, sql: str) -> None:
+    """Run every statement of *sql* inside the caller's open transaction.
+
+    ``Connection.executescript`` COMMITs a pending transaction before it runs,
+    so it cannot be one step of a larger one. Statements end where SQLite's own
+    tokenizer says they do (:func:`sqlite3.complete_statement`), so a ``;``
+    inside a literal, a comment or a trigger body does not split a statement.
+    """
+    pending = ""
+    for piece in sql.split(";"):
+        pending += piece + ";"
+        if sqlite3.complete_statement(pending):
+            if pending.strip(" \t\r\n;"):
+                db.execute(pending)
+            pending = ""
+    tail = pending[:-1]  # the ";" appended after the last piece
+    if tail.strip():
+        db.execute(tail)
 
 
 def detect_lineage(db: sqlite3.Connection) -> str | None:

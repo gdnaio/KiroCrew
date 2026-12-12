@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -25,6 +26,10 @@ from kiro_crew.knowledge.store_parts.item_ownership import _DOC_STATE_TABLES
 
 if TYPE_CHECKING:
     from kiro_crew.knowledge.store import KnowledgeStore
+
+# IN-list chunk size for deleting a source's items. Kept under the oldest
+# SQLite's SQLITE_MAX_VARIABLE_NUMBER of 999 so no statement trips the limit.
+_DELETE_IN_CHUNK = 900
 
 
 def find_doc_by_content_hash(
@@ -55,6 +60,14 @@ def find_doc_by_content_hash(
     return dict(row) if row else None
 
 
+def _now_stamp() -> str:
+    """Local time with its offset, so the stamp names one instant even in a repeated hour.
+
+    The first ten characters stay the local calendar day the added-day filters read.
+    """
+    return datetime.now(timezone.utc).astimezone().isoformat()
+
+
 def add_item(
     self: KnowledgeStore,
     title,
@@ -67,15 +80,26 @@ def add_item(
     embedding=None,
     namespace="default",
     content_hash=None,
+    extraction_failed=False,
 ) -> str:
+    """Insert one chunk; ``extraction_failed`` stamps ``extraction_failed_at``.
+
+    The stamp is written by this INSERT and by nothing after it, so it never
+    moves ``updated_at``: a marked row still has ``created_at == updated_at``,
+    which is how the edit guard (``delete_group_unless_edited``) tells it was
+    never edited.
+    """
     item_id = str(uuid4())
-    now = datetime.now().isoformat()
+    now = _now_stamp()
     tags_json = json.dumps(tags or [])
     self.db.execute("BEGIN IMMEDIATE")
     try:
+        # Inside the write transaction, so the type read and the insert
+        # are one unit under the same lock.
+        self._refuse_live_source(source_id)
         self.db.execute(
-            "INSERT INTO items (id, title, content, item_type, source_id, chunk_index, namespace, summary, tags, embedding, content_hash, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO items (id, title, content, item_type, source_id, chunk_index, namespace, summary, tags, embedding, content_hash, extraction_failed_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 item_id,
                 title,
@@ -88,6 +112,7 @@ def add_item(
                 tags_json,
                 embedding,
                 content_hash,
+                now if extraction_failed else None,
                 now,
                 now,
             ),
@@ -131,7 +156,7 @@ _ITEM_COLUMNS = {
 def update_item(self: KnowledgeStore, item_id, **fields):
     if not fields:
         return
-    fields["updated_at"] = datetime.now().isoformat()
+    fields["updated_at"] = _now_stamp()
     safe = {k: v for k, v in fields.items() if k in self._ITEM_COLUMNS}
     if not safe:
         return
@@ -192,7 +217,7 @@ def delete_item(self: KnowledgeStore, item_id):
     except Exception:
         self.db.execute("ROLLBACK")
         raise
-    self._load_graph()
+    self.mark_graph_stale()
 
 
 def delete_items_batch(
@@ -217,7 +242,7 @@ def delete_items_batch(
     except Exception:
         self.db.execute("ROLLBACK")
         raise
-    self._load_graph()
+    self.mark_graph_stale()
 
 
 def delete_items_batch_in_txn(
@@ -234,7 +259,7 @@ def delete_items_batch_in_txn(
     """
     for item_id in item_ids:
         if owner_source_id:
-            others = self.sources_holding_item(item_id, exclude_source_id=owner_source_id)
+            others = self._reassignment_candidates(item_id, owner_source_id)
             if others:
                 self.reassign_item_source(item_id, others[0])
                 self._adopt_reassigned_item(item_id, others[0])
@@ -245,6 +270,120 @@ def delete_items_batch_in_txn(
                 continue
         self._delete_item_cascade(item_id)
     self._prune_orphan_entities()
+
+
+def items_updated_at(self: KnowledgeStore, item_ids: list[str]) -> dict[str, str]:
+    """``updated_at`` of each of *item_ids* still stored, in their order."""
+    stamps: dict[str, str] = {}
+    for item_id in item_ids:
+        row = self.db.execute("SELECT updated_at FROM items WHERE id = ?", (item_id,)).fetchone()
+        if row:
+            stamps[item_id] = row["updated_at"]
+    return stamps
+
+
+def _old_group_holds_nothing_more(
+    db, old_ids: list[str], new_ids: list[str], owner_source_id: str
+) -> bool:
+    """Whether the new group is the old group's chunks again and the old one adds nothing.
+
+    True only when *owner_source_id* stores every item of both groups, no item of
+    either was ever edited or archived, no old item holds any extraction (a
+    summary or an entity mention), and the groups match chunk for chunk: the same
+    number of chunks, each with the same ``chunk_index``, ``content``, ``tags``
+    and ``content_hash``. The title is left out: the extraction a re-read exists
+    for writes it.
+
+    Everything else answers False and the old group is handed over, never
+    destroyed: a new item that is gone, an old one another read already handed to
+    another source, one the user edited before this read, and a group chunked
+    differently, whose chunks need not hold all the old ones did even under one
+    ``content_hash`` (the chunker strips the text between two chunks and drops
+    what lies past its cap).
+    """
+
+    def chunks(item_ids: list[str], old: bool) -> list[tuple] | None:
+        rows = []
+        for item_id in item_ids:
+            row = db.execute(
+                "SELECT i.source_id, i.chunk_index, i.content, i.tags, i.content_hash, "
+                "i.created_at <> i.updated_at AS edited, (COALESCE(i.summary, '') <> '' "
+                "OR EXISTS (SELECT 1 FROM mentions m WHERE m.item_id = i.id)) AS extracted "
+                "FROM items i WHERE i.id = ?",
+                (item_id,),
+            ).fetchone()
+            if row is None or row["source_id"] != owner_source_id or not row["content_hash"]:
+                return None
+            if row["edited"] or (old and row["extracted"]):
+                return None
+            rows.append(tuple(row)[1:5])
+        return sorted(rows, key=lambda chunk: chunk[0] or 0)
+
+    old_chunks = chunks(old_ids, True)
+    return bool(old_chunks) and old_chunks == chunks(new_ids, False)
+
+
+def delete_group_unless_edited(
+    self: KnowledgeStore,
+    old_stamps: dict[str, str],
+    new_item_ids: list[str],
+    owner_source_id: str,
+    in_txn: Callable[[list[str]], None] | None = None,
+) -> tuple[list[str], bool]:
+    """Replace a document's old group with *new_item_ids*, unless an old item was edited.
+
+    *old_stamps* is :meth:`items_updated_at` of the old group, read before the new
+    group was written. ``update_item`` is the only writer that moves ``updated_at``
+    after insert, so a changed stamp is an edit or archive made in between: then the
+    old group is kept and the new one leaves this source. A duplicate gate that
+    attached another source to part of the new group claimed the whole document, so
+    that source is given every new item and inherits them; an unclaimed new group is
+    destroyed. When the new group is the old one's chunks again, unedited, and the
+    old items hold nothing more (never edited, no extraction, still this source's),
+    another source's claim on the old group moves to the new one and the old group
+    is destroyed: handing it over would leave two copies of one text, and dedup
+    keeps a copy by file time, not by which one was extracted.
+    The re-read and the delete share one write lock, so no edit lands
+    between them. *in_txn* receives that group inside the same transaction, so a
+    caller's ownership write commits with the replace; it must not commit, and a
+    raise rolls both back. Returns the group that now holds the document and whether
+    it is the old one.
+    """
+    self.db.execute("BEGIN IMMEDIATE")
+    try:
+        current = self.items_updated_at(list(old_stamps))
+        kept = any(stamp != old_stamps[item_id] for item_id, stamp in current.items())
+        if kept:
+            claimants = {
+                other
+                for item_id in new_item_ids
+                for other in self._reassignment_candidates(item_id, owner_source_id)
+            }
+            for claimant in sorted(claimants):
+                for item_id in new_item_ids:
+                    self.add_source_location_in_txn(item_id, claimant)
+            self.delete_items_batch_in_txn(new_item_ids, owner_source_id)
+        elif _old_group_holds_nothing_more(self.db, list(current), new_item_ids, owner_source_id):
+            claimants = {
+                other
+                for item_id in current
+                for other in self._reassignment_candidates(item_id, owner_source_id)
+            }
+            for claimant in sorted(claimants):
+                for item_id in new_item_ids:
+                    self.add_source_location_in_txn(item_id, claimant)
+            self.delete_items_batch_in_txn(list(old_stamps))
+        else:
+            self.delete_items_batch_in_txn(list(old_stamps), owner_source_id)
+        group = list(current) if kept else list(new_item_ids)
+        if in_txn is not None:
+            in_txn(group)
+        self.db.execute("COMMIT")
+    except BaseException:
+        self.db.execute("ROLLBACK")
+        raise
+    self.reload_graph()
+    return group, kept
 
 
 def delete_source_cascade(self: KnowledgeStore, source_id):
@@ -269,7 +408,7 @@ def delete_source_cascade(self: KnowledgeStore, source_id):
         ]
         doomed: list[str] = []
         for item_id in owned:
-            others = self.sources_holding_item(item_id, exclude_source_id=source_id)
+            others = self._reassignment_candidates(item_id, source_id)
             if others:
                 self.reassign_item_source(item_id, others[0])
                 # Same obligation as the item-level path: a recipient must never
@@ -285,23 +424,24 @@ def delete_source_cascade(self: KnowledgeStore, source_id):
         # item survived under a new owner or is about to be deleted.
         self.db.execute("DELETE FROM source_locations WHERE source_id = ?", (source_id,))
 
-        if doomed:
-            q = ",".join("?" for _ in doomed)
+        for start in range(0, len(doomed), _DELETE_IN_CHUNK):
+            chunk = doomed[start : start + _DELETE_IN_CHUNK]
+            q = ",".join("?" for _ in chunk)
             # FTS is external-content, so the old column values must be handed to
             # the 'delete' command BEFORE the rows go -- and only for the rows going.
             for row in self.db.execute(
                 f"SELECT rowid, title, content, tags FROM items WHERE id IN ({q})",  # noqa: S608
-                doomed,
+                chunk,
             ).fetchall():
                 self._fts_unindex(row["rowid"], row["title"], row["content"], row["tags"])
             self.db.execute(
-                f"DELETE FROM source_locations WHERE item_id IN ({q})", doomed
+                f"DELETE FROM source_locations WHERE item_id IN ({q})", chunk
             )  # noqa: S608
-            self.db.execute(f"DELETE FROM mentions WHERE item_id IN ({q})", doomed)  # noqa: S608
+            self.db.execute(f"DELETE FROM mentions WHERE item_id IN ({q})", chunk)  # noqa: S608
             self.db.execute(
-                f"DELETE FROM entity_relations WHERE source_item_id IN ({q})", doomed
+                f"DELETE FROM entity_relations WHERE source_item_id IN ({q})", chunk
             )  # noqa: S608
-            self.db.execute(f"DELETE FROM items WHERE id IN ({q})", doomed)  # noqa: S608
+            self.db.execute(f"DELETE FROM items WHERE id IN ({q})", chunk)  # noqa: S608
 
         # Documents that deferred to this source need their marker cleared, or the
         # collapse outlives its reason and they stay stranded. But HOW they are
@@ -366,4 +506,4 @@ def delete_source_cascade(self: KnowledgeStore, source_id):
     except Exception:
         self.db.execute("ROLLBACK")
         raise
-    self._load_graph()
+    self.mark_graph_stale()

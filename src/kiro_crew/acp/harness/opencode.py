@@ -17,13 +17,16 @@ refused before its process starts.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
+import re
 import subprocess as subprocess_mod
 from typing import Any, Collection
 
-from kiro_crew import acp_tool_gate
+import kiro_crew.agent_sdk.project_config_gate as project_config_gate
+from kiro_crew import acp_tool_gate, platform_compat
 from kiro_crew.acp import launch as launch_mod
 from kiro_crew.acp.harness.base import ProcessAdapter, ProcessSession, SpawnContext, SpawnPlan
 from kiro_crew.acp.harness_tool_names import (
@@ -33,7 +36,9 @@ from kiro_crew.acp.harness_tool_names import (
 )
 from kiro_crew.acp.transport_errors import AcpToolGateUnroutable
 from kiro_crew.agent_sdk.backends import ACP_BACKEND_OPENCODE, launch_for
+from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT
 from kiro_crew.sandbox import scrub_agent_subprocess_env, wrap_argv, wrap_argv_async
+from kiro_crew.terminal_safe import safe_terminal_line
 
 # The client's logger name: these lines have always been filed under it.
 logger = logging.getLogger("kiro_crew.acp.client")
@@ -59,6 +64,24 @@ OPENCODE_INSTALL_COMMAND = _OPENCODE_LAUNCH.install_command
 # way the ACP server itself resolves it. Reading it back is what separates this
 # harness's routing from a declared-but-unverified seed.
 _OPENCODE_CONFIG_READBACK_ARGS = ("debug", "config")
+# The flag that prints the resolved binary's own version. Every launch reads it
+# back fresh and refuses a major outside ``_OPENCODE_TESTED_MAJOR`` BEFORE the
+# read-back runs: the read-back's parser and the session spawn are measured only
+# against that major, and a PATH refresh onto another line must refuse rather
+# than let an unmeasured binary decide how the permission gate reads.
+_OPENCODE_VERSION_ARGS = ("--version",)
+# The major line the whole launch has been measured against: the real-adapter
+# lane installs opencode-ai from a manifest pinned inside this major and drives
+# the spawn, the permission read-back and the MCP mount against it. The 2.x line
+# reworks the plugin API, the server API and the config file layout, and none of
+# that has been measured here -- so until those measurements are re-run against
+# a 2.x binary, the launch refuses one. Widen it only after re-measuring. It
+# lives beside the probe's argv -- the only code that reads it -- the way the pi
+# harness keeps its minimum version in its own module.
+_OPENCODE_TESTED_MAJOR = 1
+# The version child is bounded like the read-back: a binary that hangs on the
+# flag must refuse the launch, not stall the gateway loop that awaited it.
+_OPENCODE_VERSION_TIMEOUT_S = 15.0
 # Bounded so a wedged harness cannot hold the spawn open: the read-back is a
 # short-lived child, measured at ~2.3s on a loaded dev desktop.
 _OPENCODE_READBACK_TIMEOUT_S = 30.0
@@ -70,6 +93,13 @@ _OPENCODE_READBACK_TIMEOUT_S = 30.0
 # writes each deny rule as ``{"*": "deny"}``.
 _OPENCODE_MASKED_VALUE = "***"
 
+# opencode's own sub-agent tool, which the seed always denies. opencode 1.x never
+# forwards a CHILD session's permission requests over ACP, so while every tool asks,
+# a sub-agent's first tool call waits forever and the chat hangs. A deny
+# removes the tool from the model's tool list (measured on 1.18.18, 1.19.1 and
+# 1.19.5). v2 forwards the child's requests, so the v2 move drops this deny.
+_OPENCODE_TASK_TOOL = "task"
+
 
 def _opencode_readback_remedy() -> str:
     """What an operator does when the harness's config cannot be read back at all."""
@@ -77,6 +107,168 @@ def _opencode_readback_remedy() -> str:
         f"Run '{OPENCODE_BIN} {' '.join(_OPENCODE_CONFIG_READBACK_ARGS)}' in the "
         "session's working directory to see what fails, and reinstall with "
         f"'{OPENCODE_INSTALL_COMMAND}' if the command itself is broken."
+    )
+
+
+def _opencode_version_remedy() -> str:
+    """What an operator does when the resolved binary is not the tested major."""
+    return (
+        f"Install a tested release with '{OPENCODE_INSTALL_COMMAND}', or set "
+        f"{_OPENCODE_LAUNCH.bin_env_var} to a binary of major "
+        f"{_OPENCODE_TESTED_MAJOR}."
+    )
+
+
+#: The first dotted version pair in a harness banner. The banner's exact wording is
+#: the binary's to choose, so the scan looks for the number rather than anchoring the
+#: line: "1.19.0", "opencode 2.0.27" and a build-prefixed string all carry the major
+#: this gate reads.
+_VERSION_SHAPE = re.compile(r"(?:^|\D)(\d+)\.\d+")
+
+
+def _parse_opencode_major(version_output: str) -> int | None:
+    """The major version *version_output* carries, or ``None`` when none is readable.
+
+    An empty output, a banner with no dotted pair, and any other unreadable shape
+    answer ``None`` -- the caller treats unreadable as outside the tested range, so
+    the gate's failure direction is closed.
+    """
+    match = _VERSION_SHAPE.search(version_output or "")
+    return int(match.group(1)) if match else None
+
+
+#: The npm package ``OPENCODE_INSTALL_COMMAND`` installs, whose manifest names the release.
+_OPENCODE_NPM_PACKAGE = "opencode-ai"
+#: The release the install row names as missing beside a wrong-major one.
+OPENCODE_TESTED_RELEASE = f"{_OPENCODE_TESTED_MAJOR}.x"
+
+
+def opencode_wrong_major_version(opencode_bin: str) -> str:
+    """The release an npm install *opencode_bin* runs when its major is not the tested one.
+
+    ``""`` when it is the tested major or its release cannot be read. Read from
+    ``opencode-ai``'s own ``package.json``, never by running the binary: the install
+    row is polled by the dashboard. A build with no manifest (the opencode.ai/install
+    script's binary) answers ``""``, and the launch's version gate still decides.
+    Blocking (small file reads).
+    """
+    version = launch_mod._node_adapter_manifest_version([opencode_bin], _OPENCODE_NPM_PACKAGE)
+    major = _parse_opencode_major(version) if version else None
+    return version if major is not None and major != _OPENCODE_TESTED_MAJOR else ""
+
+
+#: Deliberately NO cache on this answer. The binary resolution next door caches per
+#: gateway life, and a verdict cached the same way -- keyed on the resolved path --
+#: would keep reporting the OLD major after an in-place upgrade put a new binary
+#: behind the same path: the gate would then wave through the very launch this
+#: check exists to refuse. The read-back below already starts one short-lived child
+#: per session; the probe is the same order of cost, paid for an answer that is
+#: always current.
+
+
+def _opencode_reported_major(session: ProcessSession, argv: list[str]) -> int | None:
+    """Run the sandbox-wrapped version child and answer the major it reports.
+
+    Blocking -- it spawns a short-lived child -- so callers run it off the loop,
+    like the routing read-back. The environment is built the same way the
+    read-back's is (the session's overlay and credential repair, then the scrub,
+    then the PATH augmentation), because this is the same foreign binary at the
+    same trust level; it carries no config seed, since the version has nothing to
+    do with any session's routing.
+
+    ``None`` covers every failure -- the child would not run, exited non-zero, or
+    printed no readable version -- so the caller's refusal closes the gate on an
+    answer it could not read rather than opening it.
+    """
+    # The session's own credential repair and PATH augmentation, owned by the client
+    # and read there at call time, so the probe's environment is built by the same
+    # bindings as the read-back's and the spawn's.
+    from kiro_crew.acp.client import _resolve_spawn_env, augmented_path
+
+    env = scrub_agent_subprocess_env(
+        _resolve_spawn_env(
+            {**os.environ, **session._agent_env_for_spawn(), **session._extra_env},
+            kiro_api_key=False,
+        )
+    )
+    env["PATH"] = augmented_path(env.get("PATH", ""))
+    try:
+        # In its own process group, so a timeout ends everything the probe started.
+        completed = platform_compat.run_killing_tree_on_timeout(
+            argv,
+            cwd=session._spawn_work_dir,
+            env=env,
+            start_new_session=platform_compat.IS_POSIX,
+            creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_OPENCODE_VERSION_TIMEOUT_S,
+        )
+    except (OSError, subprocess_mod.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return _parse_opencode_major(completed.stdout)
+
+
+async def _opencode_version_refusal(
+    session: ProcessSession,
+    opencode_bin: str,
+    *,
+    sandbox_mode: str,
+    hidden: tuple[str, ...],
+    expose: tuple[str, ...],
+) -> tuple[str, str]:
+    """Refuse a resolved binary whose major is not the one this launch was measured
+    against.
+
+    Everything the launch does below this check -- the read-back that establishes
+    the asking posture, and the session spawn that trusts it -- is measured only
+    against ``_OPENCODE_TESTED_MAJOR``. A PATH refresh onto another line would
+    otherwise move the session onto it silently: the read-back may parse shapes it
+    was never tested against or refuse a session that is fine, and neither failure
+    names the upgrade that caused it.
+
+    Returns ``("", "")`` when the binary is in range, else the reason and the
+    remedy. Every launch probes fresh -- see the no-cache note at
+    ``_opencode_reported_major`` -- and the probe child is wrapped in the same
+    sandbox with the same mask as the read-back -- same binary, same trust level --
+    and runs off the loop like it.
+    """
+    tested = _OPENCODE_TESTED_MAJOR
+    version_argv, cleanup = await launch_mod.wrap_harness_child(
+        wrap_argv_async,
+        ACP_BACKEND_OPENCODE,
+        [opencode_bin, *_OPENCODE_VERSION_ARGS],
+        mode=sandbox_mode,
+        strip_python_env=True,
+        extra_hidden_dirs=hidden,
+        extra_expose_files=expose,
+        _prepare=wrap_argv,
+    )
+    try:
+        major = await asyncio.to_thread(_opencode_reported_major, session, version_argv)
+    finally:
+        # The same contract as the read-back's artifact: wrap_argv leaves a
+        # launcher file the child consumes at exec, reclaimed as soon as the
+        # child has exited -- refusal paths included.
+        if cleanup:
+            await asyncio.to_thread(launch_mod._unlink_readback_launcher, cleanup)
+    if major == tested:
+        return "", ""
+    if major is None:
+        return (
+            "the resolved binary did not report a readable version, so the launch "
+            f"cannot establish it is the tested major {tested}",
+            _opencode_version_remedy(),
+        )
+    return (
+        f"the resolved binary reports major {major}, and this launch has only been "
+        f"tested against major {tested}: the permission read-back and the ACP spawn "
+        "have never run against that line",
+        _opencode_version_remedy(),
     )
 
 
@@ -234,6 +426,8 @@ def _glob_fullmatch(value: str, pattern: str) -> bool:
 def _opencode_wildcard_match(value: str, pattern: str) -> bool:
     """The harness's own wildcard test, transcribed from opencode 1.18.30.
 
+    The pin the Real Adapter Contract lane runs is in ``test/real_adapters/package.json``.
+
     Both sides have ``\\`` turned into ``/``; in the pattern, ``*`` matches any run
     and ``?`` any one character, everything else is literal, and a trailing `` *``
     also matches nothing after the space. Anchored at both ends.
@@ -340,7 +534,8 @@ def _opencode_seeded_deny_rules(config_content: str, setting_key: str) -> tuple[
     """The deny rules Crew wrote into *config_content*, in seed order.
 
     Read back out of the seed itself rather than handed in separately, so the
-    read-back judges exactly what the harness was given.
+    read-back judges exactly what the harness was given. The builtin
+    :data:`_OPENCODE_TASK_TOOL` deny is among them, last.
     """
     try:
         seed = json.loads(config_content)
@@ -360,7 +555,10 @@ def _opencode_routing_config(backend: str, deny_rules: Collection[str] = ()) -> 
     """The inline harness config that makes this session ask, as one env value.
 
     *deny_rules* are the tool ids the session's projection asks the harness itself to
-    deny (``SessionProjection.harness_deny_rules``).
+    deny (``SessionProjection.harness_deny_rules``). The asking value is always
+    written as a rule map, ``{"*": "ask", <each rule>: {"*": "deny"}, "task": {"*":
+    "deny"}}``: opencode's own ``task`` tool is denied on every session
+    (:data:`_OPENCODE_TASK_TOOL`).
 
     MERGED over an ambient value rather than replacing it: an operator who set
     the variable themselves keeps every key they chose, and only the permission
@@ -391,20 +589,57 @@ def _opencode_routing_config(backend: str, deny_rules: Collection[str] = ()) -> 
                     _ENV_OPENCODE_CONFIG_CONTENT,
                 )
     rules = tuple(deny_rules)
-    if rules and value == "ask":
+    if value == "ask":
         # Each switched-off tool AFTER the "*", because the harness lets the last
         # matching rule win; the read-back checks that order survived the merge.
         # The map form, not the bare string the harness reads the same way, because
         # ``debug config`` masks a string under a sensitive-looking key and the
         # read-back could then never see the deny in force.
-        merged[setting_key] = {"*": value, **{rule: {"*": "deny"} for rule in rules}}
+        merged[setting_key] = {
+            "*": value,
+            **{rule: {"*": "deny"} for rule in rules},
+            _OPENCODE_TASK_TOOL: {"*": "deny"},
+        }
     else:
         merged[setting_key] = value
     return json.dumps(merged)
 
 
+def _seed_with_held_instructions(config_content: str, work_dir: str) -> str:
+    """Add the held repo's ``AGENTS.md`` / ``CLAUDE.md`` to the seed's ``instructions``.
+
+    When the project-config layer is held, the flag also stops opencode discovering the
+    project's own ``AGENTS.md`` (and its ``CLAUDE.md`` fallback), so a held session would
+    lose the repo's guidance. Re-supply those files as ABSOLUTE ``instructions`` entries:
+    opencode loads an absolute instruction path even with ``OPENCODE_DISABLE_PROJECT_CONFIG``
+    set, and an instruction file is markdown the model reads, never code, so this restores
+    the guidance without re-enabling the plugins or MCP servers the hold removed. Merged
+    after any the operator's own config carries, de-duplicated.
+    """
+    files = project_config_gate.project_instruction_files(work_dir, ACP_BACKEND_OPENCODE)
+    if not files:
+        return config_content
+    try:
+        parsed = json.loads(config_content)
+    except ValueError:
+        return config_content
+    if not isinstance(parsed, dict):
+        return config_content
+    existing = parsed.get("instructions")
+    merged: list[str] = list(existing) if isinstance(existing, list) else []
+    for path in files:
+        if path not in merged:
+            merged.append(path)
+    parsed["instructions"] = merged
+    return json.dumps(parsed)
+
+
 def _verify_opencode_routing(
-    session: ProcessSession, backend: str, argv: list[str], config_content: str
+    session: ProcessSession,
+    backend: str,
+    argv: list[str],
+    config_content: str,
+    disable_project_config: bool = True,
 ) -> tuple[str, str]:
     """Read the harness's OWN resolved permission back, and report any issue.
 
@@ -437,9 +672,9 @@ def _verify_opencode_routing(
     before the masked session spawn. The caller wraps because it is the async
     side and has the resolved mask in hand.
 
-    Records the config's rewritten MCP server names on *session*, where the
-    turn-time hook matcher reads them. Blocking (spawns a short-lived child);
-    callers run it off the loop.
+    Records the config's rewritten MCP server names in the session's read-back
+    (``_harness_read_back``), where the turn-time hook matcher reads them.
+    Blocking (spawns a short-lived child); callers run it off the loop.
     """
     # The session's own credential repair and PATH augmentation, owned by the client
     # and read there at call time, so the read-back's environment is built by the
@@ -467,11 +702,20 @@ def _verify_opencode_routing(
     )
     env["PATH"] = augmented_path(env.get("PATH", ""))
     env[_ENV_OPENCODE_CONFIG_CONTENT] = config_content
+    # The read-back must see what the SESSION will see: with the project config layer
+    # held, its own config resolution would otherwise RUN the project's plugins and
+    # resolve its MCP servers -- the very execution the hold exists to stop -- a moment
+    # before the held spawn that will not. So the flag rides the read-back child too.
+    if disable_project_config:
+        env[project_config_gate.ENV_OPENCODE_DISABLE_PROJECT_CONFIG] = "1"
     try:
-        completed = subprocess_mod.run(
+        # In its own process group, so a timeout ends everything the probe started.
+        completed = platform_compat.run_killing_tree_on_timeout(
             argv,
             cwd=session._spawn_work_dir,
             env=env,
+            start_new_session=platform_compat.IS_POSIX,
+            creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -510,18 +754,19 @@ def _verify_opencode_routing(
     config_servers, servers_issue = _opencode_config_mcp_server_names(resolved)
     if servers_issue:
         return servers_issue, _opencode_config_mcp_servers_remedy()
-    session._opencode_config_mcp_servers = config_servers
+    read_back = session._harness_read_back()
+    read_back.config_mcp_servers = config_servers
+    configured_model = resolved.get("model")
+    read_back.config_model = configured_model.strip() if isinstance(configured_model, str) else ""
     seeded_denies = _opencode_seeded_deny_rules(config_content, setting_key)
     # Which of Crew's deny rules the harness's own resolution keeps in force. A rule
     # that lost is normally not a refusal: the projection withholds its server.
-    session._opencode_denies_unenforced = _opencode_unenforced_denies(
-        resolved, setting_key, seeded_denies
-    )
+    read_back.denies_unenforced = _opencode_unenforced_denies(resolved, setting_key, seeded_denies)
     # ...unless opencode mounts that server from its OWN config too. Withholding the
     # array element does not reach that mount, so the switched-off tool would stay
     # callable there: refuse the session instead.
     lost = frozenset(getattr(session, "_session_harness_deny_rules", ()) or ()) - (
-        frozenset(seeded_denies) - session._opencode_denies_unenforced
+        frozenset(seeded_denies) - read_back.denies_unenforced
     )
     native = _opencode_native_servers_holding(resolved, lost)
     # A server the projection could not keep narrowed at all (a tool id the harness
@@ -531,16 +776,24 @@ def _verify_opencode_routing(
     mounts: set[str] = {str(n) for n in raw_mounts} if isinstance(raw_mounts, dict) else set()
     # Kept so a later re-projection on this spawn is checked against the same native
     # mounts (see refuse_native_mount_of_unhonoured).
-    session._opencode_native_mounts = frozenset(mounts)
+    read_back.native_mounts = frozenset(mounts)
     unhonoured: frozenset[str] = getattr(session, "_session_mcp_unhonoured", frozenset())
     native = sorted(set(native) | (mounts & unhonoured))
     if native:
         return _native_mount_refusal(session, native)
     top_level = resolved.get(setting_key)
     if seeded_denies and isinstance(top_level, dict):
-        # Crew's own deny rules are judged above, so the routing check sees the value
-        # the operator's sources and the seed's "*" leave behind.
-        top_level = {k: v for k, v in top_level.items() if k not in seeded_denies}
+        # Crew's own MCP deny rules are judged above, so the routing check sees the
+        # value the operator's sources and the seed's "*" leave behind. The builtin
+        # task deny is stripped only when the top-level rules put it in force: no
+        # server can be withheld for a builtin, so a task rule that does not hold is
+        # judged like the operator's own.
+        strip = set(seeded_denies) - {_OPENCODE_TASK_TOOL}
+        if _OPENCODE_TASK_TOOL in seeded_denies and _opencode_denied_in(
+            _OPENCODE_TASK_TOOL, _opencode_rules(top_level)
+        ):
+            strip.add(_OPENCODE_TASK_TOOL)
+        top_level = {k: v for k, v in top_level.items() if k not in strip}
     observed = _opencode_uniform_permission(top_level)
     issue = acp_tool_gate.seeded_setting_issue(backend, session._scrub_observed(observed))
     if issue:
@@ -559,11 +812,37 @@ def _verify_opencode_routing(
                 f"agent {session._scrub_observed(agent_name)!r} overrides it: {issue}",
                 _opencode_routing_remedy(backend, raw),
             )
+    if _OPENCODE_TASK_TOOL in read_back.denies_unenforced:
+        logger.warning(
+            "opencode: its own %r tool is still offered on this session, because a %r "
+            "key or an agent permission override in the opencode config outranks Kiro "
+            "Crew's deny of it; on opencode 1.x a sub-agent it starts can hang the chat. "
+            "Remove the %r key or the agent override from the opencode config to hide it.",
+            _OPENCODE_TASK_TOOL,
+            _OPENCODE_TASK_TOOL,
+            _OPENCODE_TASK_TOOL,
+        )
     return "", ""
 
 
+def _opencode_task_drives_refusal(backend: str, raw: object) -> bool:
+    """Whether a resolved permission map is refused only because of its ``task`` key.
+
+    The key is still there only when Crew's deny of :data:`_OPENCODE_TASK_TOOL` is not
+    in force, and then the map without it either passes the routing check or names
+    nothing else.
+    """
+    if not isinstance(raw, dict) or _OPENCODE_TASK_TOOL not in raw:
+        return False
+    rest = {k: v for k, v in raw.items() if k != _OPENCODE_TASK_TOOL}
+    return not rest or not acp_tool_gate.seeded_setting_issue(
+        backend, _opencode_uniform_permission(rest)
+    )
+
+
 def _opencode_routing_remedy(backend: str, raw: object) -> str:
-    """The gate's remedy, or the redaction's when *raw* holds a masked rule."""
+    """The gate's remedy, the redaction's when *raw* holds a masked rule, or the
+    ``task`` key's when that key alone keeps Crew's deny of it from holding."""
     masked = raw == _OPENCODE_MASKED_VALUE or (
         isinstance(raw, dict)
         and any(
@@ -572,6 +851,16 @@ def _opencode_routing_remedy(backend: str, raw: object) -> str:
             for value in raw.values()
         )
     )
+    if not masked and _opencode_task_drives_refusal(backend, raw):
+        # The gate's own remedy would print the clean seed's shape and send the
+        # operator looking for a higher-precedence source, the wrong direction.
+        return (
+            f"Kiro Crew denies opencode's own {_OPENCODE_TASK_TOOL!r} tool on the opencode "
+            f"1.x line, and a {_OPENCODE_TASK_TOOL!r} key in the opencode config (any "
+            "source: the global or project opencode.json, a legacy 'tools' entry, "
+            f"OPENCODE_PERMISSION) keeps that deny from holding. Remove the "
+            f"{_OPENCODE_TASK_TOOL!r} key and start a new session."
+        )
     if not masked:
         return acp_tool_gate.remediation_for(backend)
     return (
@@ -606,10 +895,31 @@ def settle_opencode_denies(session: ProcessSession, config_content: str) -> froz
     """
     setting_key = acp_tool_gate.permission_setting_for(ACP_BACKEND_OPENCODE)[0]
     seeded = frozenset(_opencode_seeded_deny_rules(config_content or "", setting_key))
-    unenforced: frozenset[str] = getattr(session, "_opencode_denies_unenforced", frozenset())
-    session._opencode_denies_in_force = seeded - unenforced
+    read_back = session._harness_read_back()
+    unenforced: frozenset[str] = read_back.denies_unenforced
+    read_back.denies_in_force = seeded - unenforced
     asked = frozenset(getattr(session, "_session_harness_deny_rules", ()) or ())
-    return asked - session._opencode_denies_in_force
+    return asked - read_back.denies_in_force
+
+
+def _opencode_config_servers_off(config_content: str, names: Collection[str]) -> str:
+    """*config_content* with every server in *names* switched off.
+
+    opencode reads ``{"enabled": false}`` under a server's name as that server off,
+    merged over the same name in its user and project config; an entry the
+    operator's own inline config gives is kept whole beside it. The servers Crew puts
+    on ``session/new`` are added apart from this map, so they still start.
+    """
+    if not names:
+        return config_content
+    merged = json.loads(config_content)
+    servers = merged.setdefault("mcp", {})
+    for name in names:
+        entry = servers.get(name)
+        servers[name] = (
+            {**entry, "enabled": False} if isinstance(entry, dict) else {"enabled": False}
+        )
+    return json.dumps(merged)
 
 
 def refuse_native_mount_of_unhonoured(session: ProcessSession) -> None:
@@ -619,10 +929,8 @@ def refuse_native_mount_of_unhonoured(session: ProcessSession) -> None:
     own config, so a narrowed server there would keep its switched-off tool. The
     native mounts are the ones the read-back resolved for this spawn.
     """
-    native = sorted(
-        getattr(session, "_opencode_native_mounts", frozenset())
-        & getattr(session, "_session_mcp_unhonoured", frozenset())
-    )
+    mounts: frozenset[str] = session._harness_read_back().native_mounts
+    native = sorted(mounts & getattr(session, "_session_mcp_unhonoured", frozenset()))
     if not native:
         return
     issue, remedy = _native_mount_refusal(session, native)
@@ -632,19 +940,84 @@ def refuse_native_mount_of_unhonoured(session: ProcessSession) -> None:
         raise AcpToolGateUnroutable(str(exc)) from None
 
 
+async def _wrapped_opencode_read_back(
+    session: ProcessSession,
+    opencode_bin: str,
+    config_content: str,
+    sandbox_mode: str,
+    hidden: tuple[str, ...],
+    expose: tuple[str, ...],
+    disable_project_config: bool = True,
+) -> tuple[str, str]:
+    """:func:`_verify_opencode_routing` on *config_content*, off the loop, in the spawn's sandbox.
+
+    Wrapped in the SAME sandbox, with the SAME credential mask, as the session spawn.
+    The read-back runs the harness's own binary, and this harness resolves its
+    configuration by reading the work dir -- which can load a project's plugins -- so
+    an unwrapped read-back would hand a third-party binary the credential homes the
+    mask denies it, moments before the masked spawn. *disable_project_config* rides the
+    read-back child so it resolves exactly the layers the held spawn will (the project
+    config and plugins held, or loaded for an approved folder).
+    """
+    readback_argv, readback_cleanup = await launch_mod.wrap_harness_child(
+        wrap_argv_async,
+        ACP_BACKEND_OPENCODE,
+        [opencode_bin, *_OPENCODE_CONFIG_READBACK_ARGS],
+        mode=sandbox_mode,
+        strip_python_env=True,
+        extra_hidden_dirs=hidden,
+        extra_expose_files=expose,
+        _prepare=wrap_argv,
+    )
+    try:
+        return await asyncio.to_thread(
+            _verify_opencode_routing,
+            session,
+            ACP_BACKEND_OPENCODE,
+            readback_argv,
+            config_content,
+            disable_project_config,
+        )
+    finally:
+        # wrap_argv leaves a launcher/profile file the child consumes at exec.
+        # This child has exited by now, so the file is removed here rather than
+        # leaking one per session start for the gateway's life (the same
+        # contract the spawn's own artifact keeps, which this must not touch).
+        if readback_cleanup:
+            await asyncio.to_thread(launch_mod._unlink_readback_launcher, readback_cleanup)
+
+
 class OpencodeLaunch(ProcessAdapter):
     """OpenCode: a self-served binary whose asking posture is seeded and read back."""
 
     backend = ACP_BACKEND_OPENCODE
 
     def __init__(self) -> None:
-        # The routing seed the read-back verified, carried to the child's environment.
+        super().__init__()
+        # The routing seed the read-back verified, carried to the child's environment
+        # (for a Bot's own chat, a conductor or a sub-agent, with opencode's own servers off).
         self._config_content = ""
+        # Whether the project-directory config layer is held this session (default on
+        # until the owner turns the folder on for opencode); decided in resolve_spawn.
+        self._disable_project_config = True
 
     async def resolve_spawn(self, ctx: SpawnContext) -> SpawnPlan:
-        """Resolve the binary, warm the session's MCP array, then establish the routing."""
+        """Refuse or mask first, then resolve the binary, warm MCP, establish the routing."""
         session = ctx.session
         assert session is not None, "opencode is launched for one session"
+        # The refuse-then-mask preflight, keyed on the routing question rather than
+        # on this harness's identity: it is ENFORCED, so the OS credential mask is
+        # the compensating control for the passive reads ACP v1 cannot make it ask
+        # about, and several wrap_argv paths return without applying it.
+        #
+        # FIRST, before the binary lookup and the read-back below: on a host where
+        # the mask cannot be applied the session is refused anyway, so refusing here
+        # means the operator is not told to install a binary this host cannot run,
+        # and no foreign binary starts at all.
+        hidden = await launch_mod._run_preflight_bounded(
+            launch_mod._sandbox_preflight, self.backend, ctx.sandbox_mode
+        )
+        expose = acp_tool_gate.adapter_expose_files(self.backend, hidden)
         opencode_bin, argv, spawn_label, stderr_label = await launch_mod.resolve_self_served_launch(
             self.backend
         )
@@ -658,19 +1031,34 @@ class OpencodeLaunch(ProcessAdapter):
         # and then read back out of the harness itself below, so a session that
         # cannot establish the asking posture is refused rather than run.
         await session._prepare_session_mcp()
-        # The refuse-then-mask preflight, keyed on the routing question rather than
-        # on this harness's identity: it is ENFORCED, so the OS credential mask is
-        # the compensating control for the passive reads ACP v1 cannot make it ask
-        # about, and several wrap_argv paths return without applying it.
-        #
-        # FIRST, before the read-back below: that read-back runs a child of this
-        # harness, and on a host where the mask cannot be applied the session is
-        # refused anyway -- so refusing here means no foreign binary starts at all,
-        # rather than one starting and then being told the session is off.
-        hidden = await launch_mod._run_preflight_bounded(
-            launch_mod._sandbox_preflight, self.backend, ctx.sandbox_mode
+        # The version gate, BEFORE the read-back: every child below this line is
+        # this harness's own binary doing work only its tested major's shapes are
+        # measured against. A binary outside that line is refused here, so the
+        # read-back it was never measured against never runs.
+        version_issue, version_remedy = await _opencode_version_refusal(
+            session,
+            opencode_bin,
+            sandbox_mode=ctx.sandbox_mode,
+            hidden=hidden,
+            expose=expose,
         )
-        expose = acp_tool_gate.adapter_expose_files(self.backend, hidden)
+        if version_issue:
+            # Raised DIRECTLY as the ACP-layer type rather than through
+            # ``enforce_runtime_routing``: that wrapper frames every reason as
+            # "tool calls would not reach Kiro Crew's security gate", which this
+            # gate has not measured -- no routing read-back ran, only
+            # ``--version``. The refusal says what happened: the binary is
+            # outside the tested major, and everything below was never measured
+            # against it. Same type, so ``ensure_ready`` still catches it and the
+            # failed spawn's cleanup runs the same way with it. User-worded and
+            # non-transient, like Copilot CLI's version refusal, so every chat
+            # surface shows the reason and the remedy instead of its generic
+            # retry text: a respawn probes the same binary and refuses again.
+            raise AcpToolGateUnroutable(
+                f"{self.backend} launch refused: {version_issue}. {version_remedy}",
+                transient=False,
+                user_worded=True,
+            ) from None
         # The routing seed, and the READ-BACK that is what this harness's Routing
         # member promises. OFF-LOOP: the read-back spawns a short-lived child, and a
         # synchronous spawn on the gateway loop is the stall this path guards
@@ -678,35 +1066,66 @@ class OpencodeLaunch(ProcessAdapter):
         self._config_content = _opencode_routing_config(
             self.backend, getattr(session, "_session_harness_deny_rules", ())
         )
-        # Wrapped in the SAME sandbox, with the SAME credential mask, as the session
-        # spawn. The read-back runs the harness's own binary, and this harness
-        # resolves its configuration by reading the work dir -- which can load a
-        # project's plugins -- so an unwrapped read-back would hand a third-party
-        # binary the credential homes the mask denies it, moments before the masked
-        # spawn.
-        readback_argv, readback_cleanup = await wrap_argv_async(
-            [opencode_bin, *_OPENCODE_CONFIG_READBACK_ARGS],
-            mode=ctx.sandbox_mode,
-            strip_python_env=True,
-            extra_hidden_dirs=hidden,
-            extra_expose_files=expose,
-            _prepare=wrap_argv,
+        # Hold the checkout's own project config (its ``opencode.json(c)`` /
+        # ``.opencode`` plugins and MCP servers) when the folder HAS such config the
+        # owner has not turned on, bound to its current bytes. A folder with no project
+        # config is NOT held: the flag also skips the harness's own AGENTS.md discovery,
+        # so setting it where there is nothing to hold would drop the repo's
+        # instructions (review 5 §4). OFF-LOOP: it reads the work dir.
+        self._disable_project_config = await asyncio.to_thread(
+            project_config_gate.project_config_held,
+            session._spawn_work_dir,
+            self.backend,
         )
-        try:
-            routing_issue, routing_remedy = await asyncio.to_thread(
-                _verify_opencode_routing,
-                session,
+        if self._disable_project_config:
+            # A held folder whose config would RUN code (.opencode/plugin(s)/tool(s)) is
+            # NOT started until the owner's yes. The env flag cannot stop opencode
+            # discovering an on-disk plugin (verified against the real 1.19.6 binary), and
+            # a sandbox mask over the code dirs hid the repo's OWN tracked files from the
+            # agent's git (a `git add -A` then committed their deletion) -- so there is no
+            # mask. Raising here refuses the spawn on every surface: the dashboard shows
+            # the project-config card and says the chat starts after Turn on, and cron /
+            # channel / task runs fail fast with this message. OFF-LOOP: it reads disk.
+            if await asyncio.to_thread(
+                project_config_gate.project_config_requires_consent_to_spawn,
+                session._spawn_work_dir,
                 self.backend,
-                readback_argv,
-                self._config_content,
+            ):
+                held = await asyncio.to_thread(
+                    project_config_gate.folder_hold, session._spawn_work_dir, self.backend
+                )
+                raise project_config_gate.ProjectConfigConsentRequired(
+                    held.folder if held is not None else str(session._spawn_work_dir),
+                    self.backend,
+                    work_dir=str(session._spawn_work_dir),
+                )
+            # A config-only held folder (opencode.json / MCP, no code dir): the flag holds
+            # that layer and the session starts. The flag also stops opencode reading the
+            # repo's own AGENTS.md / CLAUDE.md; re-supply them as absolute instructions so
+            # the guidance survives the hold.
+            self._config_content = await asyncio.to_thread(
+                _seed_with_held_instructions, self._config_content, session._spawn_work_dir
             )
-        finally:
-            # wrap_argv leaves a launcher/profile file the child consumes at exec.
-            # This child has exited by now, so the file is removed here rather than
-            # leaking one per session start for the gateway's life (the same
-            # contract the spawn's own artifact keeps, which this must not touch).
-            if readback_cleanup:
-                await asyncio.to_thread(launch_mod._unlink_readback_launcher, readback_cleanup)
+            held = await asyncio.to_thread(
+                project_config_gate.folder_hold, session._spawn_work_dir, self.backend
+            )
+            if held is not None:
+                logger.warning(
+                    "opencode: this folder's own project config (%s) is off this session "
+                    "and not loaded; turn it on from the dashboard's project-config card "
+                    "for %s",
+                    safe_terminal_line(held.named_paths()),
+                    safe_terminal_line(held.folder),
+                )
+        routing_issue, routing_remedy = await _wrapped_opencode_read_back(
+            session,
+            opencode_bin,
+            self._config_content,
+            ctx.sandbox_mode,
+            hidden,
+            expose,
+            self._disable_project_config,
+        )
         if routing_issue:
             # Refused before the first prompt: this harness asks per tool call only
             # while the setting holds, so a session that cannot establish it is a
@@ -742,19 +1161,60 @@ class OpencodeLaunch(ProcessAdapter):
             # The re-projection re-reads the spec, so it can narrow a server the
             # read-back never judged. Hold the result to the same native mounts.
             refuse_native_mount_of_unhonoured(session)
+        from kiro_crew.template_mcp_additions import INSTALLER_MERGED_TEMPLATES
+
+        subagent = str(getattr(session, "_session_key", None) or "").startswith("subagent:")
+        if subagent or ctx.agent in (MATE_CONDUCTOR_AGENT, *INSTALLER_MERGED_TEMPLATES):
+            # A Bot's own chat and a conductor run only Crew's servers, and a spawn_run
+            # sub-agent those its spec's tools allowlist grants, all riding the
+            # session/new array, so none of the servers opencode's own config mounts.
+            # Read back like the seed: if it does not load (a bare {"enabled": false}
+            # entry is not in every 1.x release's schema), the verified seed stays.
+            servers_off = _opencode_config_servers_off(
+                self._config_content, session._harness_read_back().native_mounts
+            )
+            if servers_off != self._config_content:
+                off_issue, _remedy = await _wrapped_opencode_read_back(
+                    session,
+                    opencode_bin,
+                    servers_off,
+                    ctx.sandbox_mode,
+                    hidden,
+                    expose,
+                    self._disable_project_config,
+                )
+                if off_issue:
+                    logger.warning(
+                        "opencode: the switch-off of the MCP servers in its own config did "
+                        "not read back for a %s %s (%s), so they start beside Kiro Crew's "
+                        "this session; updating opencode (%s) may let it load.",
+                        ctx.agent,
+                        "sub-agent" if subagent else "chat",
+                        off_issue,
+                        OPENCODE_INSTALL_COMMAND,
+                    )
+                else:
+                    self._config_content = servers_off
         return SpawnPlan(
             argv=argv,
             spawn_label=spawn_label,
             stderr_label=stderr_label,
             extra_hidden_dirs=hidden,
             extra_expose_files=expose,
+            wrap_child=functools.partial(launch_mod.wrap_harness_session, self.backend),
         )
 
     def apply_spawn_env(self, env: dict[str, str], *, spawned_binary: str | None = None) -> None:
         """Apply the seed the read-back verified, unconditionally.
 
         The merge in :func:`_opencode_routing_config` already preserved every key the
-        operator set, and this value is the one the host gate depends on.
+        operator set, and this value is the one the host gate depends on. A Bot's own
+        chat, a conductor or a sub-agent also carries the servers opencode's own config
+        mounts switched off when that edit read back too; its permission value is the
+        verified one. The project-config hold rides here too, the same value the
+        read-back verified against, so the spawn loads exactly the layers that child did.
         """
         if self._config_content:
             env[_ENV_OPENCODE_CONFIG_CONTENT] = self._config_content
+        if self._disable_project_config:
+            env[project_config_gate.ENV_OPENCODE_DISABLE_PROJECT_CONFIG] = "1"

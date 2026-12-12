@@ -1,14 +1,16 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
-import { columnLetter, detectFileType, HtmlViewer, JsonlViewer, OfficeViewer, SheetViewer } from '../components/FileRenderers'
+import { columnLetter, CsvViewer, detectFileType, HtmlViewer, JsonlViewer, JsonViewer, OfficeViewer, SheetViewer } from '../components/FileRenderers'
+import { installInitialResizeObserver } from './initialResizeObserver'
 import { consumeChatHandoff, installSoftNavigate, __resetNavSeamForTests } from '../utils/errorReport'
 
 // `useCanOpenFile` reads both of these, and it is the gate deciding whether the
 // Open button exists at all. Drive them explicitly: on the test host they would
 // otherwise resolve from a live /api/branding call.
-const brandingEnv = vi.hoisted(() => ({ directLocal: true }))
+const brandingEnv = vi.hoisted(() => ({ directLocal: true, desktopLauncher: true }))
 const platformEnv = vi.hoisted(() => ({ value: 'other' as 'other' | 'darwin' | 'windows' }))
 
 // Every test in this file starts on a local session with a non-Windows
@@ -16,16 +18,31 @@ const platformEnv = vi.hoisted(() => ({ value: 'other' as 'other' | 'darwin' | '
 // session or a Windows gateway sets that in its own body.
 beforeEach(() => {
   brandingEnv.directLocal = true
+  brandingEnv.desktopLauncher = true
   platformEnv.value = 'other'
 })
 
 vi.mock('../hooks/useBranding', () => ({
-  useBranding: () => ({ botName: 'Test', avatar: '', directLocal: brandingEnv.directLocal }),
+  useBranding: () => ({
+    botName: 'Test', avatar: '',
+    directLocal: brandingEnv.directLocal,
+    desktopLauncher: brandingEnv.desktopLauncher,
+  }),
 }))
 
 vi.mock('../hooks/useGatewayPlatform', () => ({
   useGatewayPlatform: () => platformEnv.value,
 }))
+
+// The browser renderer (@silurus/ooxml: WASM + canvas) cannot run in jsdom.
+// Each test that reaches it sets what it answers; the default throws, which is
+// the "browser cannot draw this deck" fallback every other deck test relies on.
+const deckRender = vi.hoisted(() => ({ impl: null as null | ((bytes: ArrayBuffer, legacy: boolean) => Promise<unknown>) }))
+vi.mock('../components/officeDeckRender', () => ({
+  renderDeckInBrowser: (bytes: ArrayBuffer, legacy: boolean) =>
+    deckRender.impl ? deckRender.impl(bytes, legacy) : Promise.reject(new Error('no canvas in jsdom')),
+}))
+beforeEach(() => { deckRender.impl = null })
 
 // Only `revealPath` is stubbed: the other viewers in this file talk to the
 // server through `fetch`, so a partial mock keeps their paths real.
@@ -43,6 +60,8 @@ vi.mock('../utils/clipboard', () => ({
 import { api } from '../api/client'
 import { copyToClipboard } from '../utils/clipboard'
 import { ApiError } from '../api/apiError'
+import { i18nT } from '../i18n/t'
+import { i18next } from '../i18n/all'
 
 describe('detectFileType', () => {
   it('returns jsonl for .jsonl files', () => {
@@ -83,6 +102,29 @@ describe('detectFileType', () => {
     // reclassified as 'office' or the download-only card would replace the
     // working inline preview.
     expect(detectFileType('paper.pdf')).toBe('pdf')
+  })
+})
+
+describe('viewer count notices', () => {
+  it('groups the CSV row total in the truncation notice', () => {
+    const csv = ['name', ...Array.from({ length: 1234 }, (_, i) => `r${i}`)].join('\n')
+    render(<CsvViewer content={csv} filePath="/ws/data.csv" />)
+    expect(screen.getByText('Showing 500 of 1,234 rows')).toBeInTheDocument()
+  })
+
+  it('groups the JSONL line count and the remaining count', () => {
+    const lines = Array.from({ length: 1500 }, (_, i) => JSON.stringify({ i }))
+    render(<JsonlViewer content={lines.join('\n')} />)
+    expect(screen.getByText('1,500 lines')).toBeInTheDocument()
+    expect(screen.getByText(/\(1,400 remaining\)/)).toBeInTheDocument()
+  })
+
+  it('groups the raw content length of unparseable JSON in the active language', async () => {
+    // Restored even when the test times out, which skips a `finally`.
+    onTestFinished(async () => { await i18next.changeLanguage('en') })
+    await i18next.changeLanguage('de')
+    render(<JsonViewer content={'{' + 'x'.repeat(12344)} />)
+    expect(screen.getByText('Rohinhalt wird angezeigt (12.345 Zeichen, davon die ersten 2.000)')).toBeInTheDocument()
   })
 })
 
@@ -258,6 +300,59 @@ describe('OfficeViewer', () => {
     expect(screen.queryByTestId('office-slides')).toBeNull()
   })
 
+  it('draws a .ppt in the browser first and never asks the gateway to render it', async () => {
+    const legacyFlags: boolean[] = []
+    deckRender.impl = async (_bytes, legacy) => {
+      legacyFlags.push(legacy)
+      return {
+        count: 2, truncated: false,
+        slides: [1, 2].map(n => ({ n, width: 1280, height: 720, blob: new Blob([`png-${n}`], { type: 'image/png' }) })),
+      }
+    }
+    const made: string[] = []
+    const revoked: string[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => { const u = `blob:test/${made.length + 1}`; made.push(u); return u })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(u => { revoked.push(u) })
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/file-office-deck')) {
+        return Promise.resolve({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) } as unknown as Response)
+      }
+      return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}) } as unknown as Response)
+    }) as unknown as typeof fetch
+    const view = renderWithQuery(<OfficeViewer filePath="/home/user/decks/old.ppt" />)
+    // Awaits the deck fetch, the lazy import of officeDeckRender, the query
+    // publishing its result and the object-URL effect: past the 1 s default on
+    // a loaded worker, so the deadline is explicit.
+    await waitFor(() => {
+      expect(screen.getByRole('img', { name: 'Slide 1 of 2' })).toHaveAttribute('src', 'blob:test/1')
+    }, { timeout: 10_000 })
+    expect(legacyFlags).toEqual([true])
+    const calls = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => String(c[0]))
+    expect(calls.some(u => u.includes('/api/file-office-slides'))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Next slide' }))
+    expect(screen.getByRole('img', { name: 'Slide 2 of 2' })).toHaveAttribute('src', 'blob:test/2')
+    // The object URLs live as long as the pager: closing it releases them.
+    view.unmount()
+    expect(revoked).toEqual(expect.arrayContaining(made))
+  })
+
+  it('shows the redacted outline when the gateway refuses the deck bytes', async () => {
+    deckRender.impl = () => { throw new Error('must not draw a refused deck') }
+    stubByUrl({
+      '/api/file-office-deck': { ok: false, status: 403, body: { code: 'content_redacted' } },
+      '/api/file-office-preview': { body: { text: 'redacted', truncated: false, slides: [{ index: 1, text: '[REDACTED]' }] } },
+    })
+    renderWithQuery(<OfficeViewer filePath="/home/user/decks/leaky.pptx" />)
+    // Awaits the deck fetch, its refusal, the query result and the outline fetch.
+    await waitFor(() => {
+      expect(screen.getByTestId('office-slides-degrade')).toHaveTextContent(/credential/i)
+    }, { timeout: 10_000 })
+    const calls = (globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => String(c[0]))
+    expect(calls.some(u => u.includes('/api/file-office-slides'))).toBe(false)
+    expect(screen.queryByTestId('office-slides')).toBeNull()
+  })
+
   it('renders a .pptx as pictures with a pager when the host rendered it', async () => {
     stubByUrl({
       '/api/file-office-slides': {
@@ -301,6 +396,62 @@ describe('OfficeViewer', () => {
     expect(screen.getByRole('img', { name: 'Slide 2 of 3' })).toBeInTheDocument()
     // The card's actions stay reachable beneath the pager.
     expect(screen.getByText('Download original')).toBeInTheDocument()
+  })
+
+  it('keeps keyboard focus on the slide pager when Previous or Next goes disabled', async () => {
+    stubByUrl({
+      '/api/file-office-slides': {
+        body: {
+          status: 'ready', digest: 'd'.repeat(64), count: 2, truncated: false,
+          slides: [{ n: 1, width: 1280, height: 720 }, { n: 2, width: 1280, height: 720 }],
+        },
+      },
+    })
+    renderWithQuery(<OfficeViewer filePath="/home/user/decks/roadmap.pptx" />)
+    await waitFor(() => {
+      expect(screen.getByTestId('office-slides')).toBeInTheDocument()
+    })
+    const next = screen.getByRole('button', { name: 'Next slide' })
+    const prev = screen.getByRole('button', { name: 'Previous slide' })
+    // Next onto the last slide disables Next, so focus moves to Previous.
+    act(() => { next.focus() })
+    fireEvent.click(next)
+    expect(next).toBeDisabled()
+    await waitFor(() => expect(document.activeElement).toBe(prev))
+    // The arrow key back onto the first slide disables Previous, so focus moves to Next.
+    fireEvent.keyDown(prev, { key: 'ArrowLeft' })
+    expect(prev).toBeDisabled()
+    await waitFor(() => expect(document.activeElement).toBe(next))
+    // A key pressed on a thumbnail pages without moving focus off it.
+    const thumb = screen.getByRole('option', { name: 'Slide 1 of 2' })
+    act(() => { thumb.focus() })
+    fireEvent.keyDown(thumb, { key: 'End' })
+    expect(next).toBeDisabled()
+    expect(document.activeElement).toBe(thumb)
+  })
+
+  it('moves no focus later for a slide key that turned no slide', async () => {
+    stubByUrl({
+      '/api/file-office-slides': {
+        body: {
+          status: 'ready', digest: 'd'.repeat(64), count: 2, truncated: false,
+          slides: [{ n: 1, width: 1280, height: 720 }, { n: 2, width: 1280, height: 720 }],
+        },
+      },
+    })
+    renderWithQuery(<OfficeViewer filePath="/home/user/decks/roadmap.pptx" />)
+    await waitFor(() => {
+      expect(screen.getByTestId('office-slides')).toBeInTheDocument()
+    })
+    const next = screen.getByRole('button', { name: 'Next slide' })
+    // Home on the first slide turns no slide.
+    act(() => { next.focus() })
+    fireEvent.keyDown(next, { key: 'Home' })
+    // Focus leaves the pager, then the pager re-renders for another reason.
+    act(() => { next.blur() })
+    fireEvent.error(screen.getByRole('img', { name: 'Slide 1 of 2' }))
+    expect(screen.getByTestId('office-slide-load-error')).toBeInTheDocument()
+    expect(document.activeElement).toBe(document.body)
   })
 
   it('keeps a failed Open on the compact card in its own row above the two file actions', async () => {
@@ -499,7 +650,7 @@ describe('OfficeViewer', () => {
   it('extracts the basename from a Windows path with backslash separators', async () => {
     // Kiro Crew ships native on Windows where filePath arrives as
     // C:\Users\...\report.docx. A `/`-only split would surface the whole
-    // path — split on BOTH separators to match MarkdownRenderer/VectorMemoryCard.
+    // path — split on BOTH separators to match MarkdownRenderer.
     stubPreview({}, false, 415)  // force fallback so the download card is visible
     renderWithQuery(<OfficeViewer filePath="C:\\Users\\harpreet\\Documents\\report.docx" />)
     await waitFor(() => {
@@ -557,15 +708,30 @@ describe('OfficeViewer', () => {
       await waitFor(() => expect(copy).toHaveBeenCalledWith('/srv/agent/report.doc'))
     })
 
-    it('acknowledges the degrade inline so the button is not a dead click', async () => {
-      // Same host as above: the open silently became a clipboard copy. Without
-      // the swap the primary control looks like it did nothing at all.
+    it('says the path was copied instead, rather than relabelling Open', async () => {
+      // Same host as above: the open became a clipboard copy. The card says so
+      // in its notice; the button keeps naming the action it offers, since a
+      // button reading "Path copied" looks like the copy is what it does.
       stubPreview({}, false, 415)
       revealPath.mockResolvedValue({ ok: true, copy: '/srv/agent/report.doc' })
       renderWithQuery(<OfficeViewer filePath="/srv/agent/report.doc" />)
       fireEvent.click(await screen.findByRole('button', { name: /open with default app/i }))
-      // The shared useCopyAck swap, the same wording the file-path menu shows.
-      await screen.findByRole('button', { name: /path copied/i })
+      const notice = await screen.findByTestId('office-card-open-error')
+      expect(notice).toHaveTextContent(i18nT('components.filePathMenu.reveal_copied_instead'))
+      expect(screen.getByRole('button', { name: /open with default app/i })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /path copied/i })).not.toBeInTheDocument()
+    })
+
+    it('hides Open on a direct-local session whose gateway host has no desktop launcher', async () => {
+      // The headless host a browser behind an `ssh -L` tunnel reaches: it reads
+      // as direct-local, but `/api/reveal` can only answer a clipboard copy
+      // there, so Download is the action, as on a remote session.
+      brandingEnv.desktopLauncher = false
+      stubPreview({}, false, 415)
+      renderWithQuery(<OfficeViewer filePath="/srv/agent/report.doc" />)
+      const download = await screen.findByRole('link', { name: /report\.doc/i })
+      expect(download.className).toContain('bg-accent')
+      expect(screen.queryByRole('button', { name: /open with default app/i })).not.toBeInTheDocument()
     })
 
     it('leads the hint with Open when Open is the action', async () => {
@@ -670,10 +836,22 @@ describe('SheetViewer', () => {
   it('switches sheets via the sheet buttons and shows the truncation notice', async () => {
     stubFetch(async () => ({ ok: true, json: async () => payload }))
     render(<SheetViewer filePath="/ws/outbox/model.xlsx" />)
-    const tab = await screen.findByRole('button', { name: 'Assumptions' })
+    const tab = await screen.findByRole('radio', { name: 'Assumptions' })
     fireEvent.click(tab)
     expect(await screen.findByText('WACC')).toBeInTheDocument()
     expect(screen.getByText(/Showing first 1 rows/)).toBeInTheDocument()
+  })
+
+  it('groups the row and sheet counts in the truncation notice', async () => {
+    const big = {
+      sheets: [{ name: 'Log', rows: Array.from({ length: 1000 }, (_, i) => [i]), truncated_rows: true, truncated_cols: false }],
+      total_sheets: 1200,
+      truncated_sheets: true,
+    }
+    stubFetch(async () => ({ ok: true, json: async () => big }))
+    render(<SheetViewer filePath="/ws/outbox/log.xlsx" />)
+    expect(await screen.findByText(/Showing first 1,000 rows/)).toBeInTheDocument()
+    expect(screen.getByText(/Showing 1 of 1,200 sheets/)).toBeInTheDocument()
   })
 
   it('explains formula cells in the footer when the sheet contains any', async () => {
@@ -874,6 +1052,49 @@ describe('OfficeViewer structured blocks', () => {
     renderWithQuery(<OfficeViewer filePath="/home/user/docs/narrow.docx" />)
     await waitFor(() => expect(screen.getByText('Region')).toBeInTheDocument())
     expect(screen.queryByTestId('office-table-cols-truncated')).toBeNull()
+  })
+
+  /** `hidden` px of table beyond the right edge of a 320px scroller. jsdom does
+   *  no layout, so the geometry the scroller reads is stubbed. */
+  function stubTableGeometry(hidden: number) {
+    const proto = window.HTMLElement.prototype
+    vi.spyOn(proto, 'clientWidth', 'get').mockReturnValue(320)
+    vi.spyOn(proto, 'scrollWidth', 'get').mockReturnValue(320 + hidden)
+    vi.spyOn(proto, 'scrollLeft', 'get').mockReturnValue(0)
+  }
+
+  const WIDE_TABLE = { type: 'table', rows: [['Region', 'Owner', 'Total'], ['EU', 'Platform team', '12']] }
+
+  it('makes a clipped document table, whose cells hold nothing focusable, a named Tab stop', async () => {
+    // Cells are plain text, so without its own stop the scroller is unnamed,
+    // or skipped by an engine that does not focus scrollers itself.
+    stubTableGeometry(240)
+    stubByFormat([WIDE_TABLE], null)
+    // The scroller's edges are first measured on the observer's first delivery.
+    installInitialResizeObserver()
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    renderWithQuery(<OfficeViewer filePath="/home/user/docs/wide.docx" />)
+    const region = await screen.findByRole('region', { name: 'Table' })
+    expect(region).toHaveAttribute('tabindex', '0')
+    expect(region.querySelector('table')).not.toBeNull()
+    // The real key path: one Tab from the stop before the table -- the
+    // document's own scroll region, which scrolls only vertically -- lands on it.
+    const user = userEvent.setup()
+    screen.getByRole('region', { name: 'wide.docx' }).focus()
+    await user.tab()
+    expect(region).toHaveFocus()
+  })
+
+  it('leaves a document table that fits out of the Tab order', async () => {
+    stubTableGeometry(0)
+    stubByFormat([WIDE_TABLE], null)
+    const { container } = renderWithQuery(<OfficeViewer filePath="/home/user/docs/wide.docx" />)
+    await waitFor(() => expect(screen.getByText('Region')).toBeInTheDocument())
+    const scroller = container.querySelector('table')!.parentElement!
+    expect(scroller).not.toHaveAttribute('tabindex')
+    expect(scroller).not.toHaveAttribute('role')
+    expect(scroller).not.toHaveAttribute('aria-label')
+    expect(screen.queryByRole('region', { name: 'Table' })).toBeNull()
   })
 
   it('skips a block type this build does not know', async () => {

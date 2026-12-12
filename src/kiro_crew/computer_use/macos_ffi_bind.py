@@ -91,8 +91,9 @@ K_AX_VALUE_CG_SIZE = 2
 
 # ── Accessibility error codes ──
 AX_ERR_SUCCESS = 0
-# kAXErrorCannotComplete. Electron/Chromium apps answer this to EVERY attribute
-# read until ``AXManualAccessibility`` is set. Not a fatal error — a retry signal.
+# kAXErrorCannotComplete. Electron apps (and once, a cold-started Chrome) answer
+# this to EVERY attribute read until ``AXManualAccessibility`` is set. Not a fatal
+# error — a retry signal.
 AX_ERR_CANNOT_COMPLETE = -25204
 # kAXErrorActionUnsupported. Returned by an element that ADVERTISED the action:
 # a real ``AXScrollArea`` listed ``AXScrollDownByPage`` and then refused it. The
@@ -111,9 +112,11 @@ AX_ERR_ACTION_UNSUPPORTED = -25206
 AX_ERR_ATTRIBUTE_UNSUPPORTED = -25205
 AX_ERR_NO_VALUE = -25212
 
-# The Electron/Chromium accessibility opt-in, plus its bounded wait. Measured:
-# Obsidian exposed a 13-node stub before the opt-in and 574 nodes after it;
-# Chrome went from a hard ``-25204`` to 1,431 nodes.
+# The Electron accessibility opt-in, plus its bounded wait. Measured: Obsidian
+# exposed a 13-node stub before the opt-in and 574 nodes after it; a cold-started
+# Chrome went from a hard ``-25204`` to 1,431 nodes. A running Chrome that answers
+# with its browser UI but no page needs ``AXEnhancedUserInterface`` instead
+# (``snapshot_macos``).
 AX_MANUAL_ACCESSIBILITY = "AXManualAccessibility"
 ELECTRON_OPT_IN_WAIT_SECS = 2.0
 ELECTRON_OPT_IN_POLL_SECS = 0.25
@@ -392,6 +395,11 @@ _FN_SPECS: tuple[tuple[str, str, Any, list[Any]], ...] = (
     (LIB_CG, "CGEventSetIntegerValueField", _VOID, [c_void_p, c_uint32, c_int64]),
     (LIB_CG, "CGEventSetFlags", _VOID, [c_void_p, c_uint64]),
     (LIB_CG, "CGEventPostToPid", _VOID, [c_int32, c_void_p]),
+    # Where a posted wheel event lands. A new wheel event carries the operator's
+    # pointer position, so without this a scroll aimed at a background window goes
+    # to whatever the pointer is over and the target app drops it. ``CGPoint``
+    # by value, for the same AArch64 reason as CGEventCreateMouseEvent below.
+    (LIB_CG, "CGEventSetLocation", _VOID, [c_void_p, CGPoint]),
     # ── CoreGraphics: mouse-event synthesis ──
     # ``CGPoint`` BY VALUE. Declaring the location as two bare doubles
     # mis-marshals the whole call under the AArch64 calling convention — the
@@ -422,7 +430,10 @@ _FN_SPECS: tuple[tuple[str, str, Any, list[Any]], ...] = (
 
 # Symbols that are bound if present and simply absent otherwise. Same
 # ``argtypes``-mandatory discipline; the only difference is that a missing symbol
-# is not a failure.
+# is not a failure. A private-but-stable lookup lives only here: its row, and the
+# accessor its caller reads the bound function through (:func:`ax_get_window_function`).
+# ``test_computer_use_skylight.py`` pins each private symbol, and each name here that
+# holds one, to this file.
 #
 # ``_AXUIElementGetWindow`` is the only way to learn which CoreGraphics window an
 # ``AXUIElement`` corresponds to, and correlating the two is a correctness
@@ -435,8 +446,9 @@ _FN_SPECS: tuple[tuple[str, str, Any, list[Any]], ...] = (
 # and every accessibility client uses it); it is optional here so a future macOS
 # that removes it degrades to the title/AXMain fallback in ``snapshot_macos``
 # rather than breaking the feature.
+_SYM_AX_GET_WINDOW = "_AXUIElementGetWindow"
 _OPTIONAL_FN_SPECS: tuple[tuple[str, str, Any, list[Any]], ...] = (
-    (LIB_AX, "_AXUIElementGetWindow", c_int32, [c_void_p, POINTER(c_uint32)]),
+    (LIB_AX, _SYM_AX_GET_WINDOW, c_int32, [c_void_p, POINTER(c_uint32)]),
 )
 
 
@@ -599,6 +611,16 @@ def _frameworks() -> Libs:
 def frameworks() -> Libs:
     """Public accessor for the bound framework bundle (see :func:`_frameworks`)."""
     return _frameworks()
+
+
+def ax_get_window_function() -> Any:
+    """``_AXUIElementGetWindow`` as the bind pass declared it, or ``None`` without it.
+
+    Read here, beside its optional row, so the private symbol's name and its ABI stay
+    in this one file. ``None`` is the documented fallback: a macOS that drops the
+    symbol makes the caller match windows by title and ``AXMain`` instead.
+    """
+    return getattr(_frameworks().ax, _SYM_AX_GET_WINDOW, None)
 
 
 def type_ids() -> TypeIds:

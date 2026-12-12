@@ -9,13 +9,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from named_cases_helpers import named_cases
 
 from kiro_crew import ui_index
 
 
-@pytest.fixture(autouse=True)
-def _fresh_cache(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.fixture(autouse=True, scope="module")
+def _fresh_cache() -> None:
+    # Once per module: the cache is keyed on the index file's path, mtime and size,
+    # so a stale entry from another file is re-read anyway, and nothing here writes
+    # to a loaded index. Clearing it per test re-parsed the index for every case.
     ui_index._cache.update(key=None, index=None)
+
+
+@pytest.fixture(autouse=True)
+def _no_auto_tier(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # The committed tiers only, whatever dashboard build this checkout has:
     # the build-time auto tier is pinned in test_find_ui_auto.py.
     _floor_monkeypatch.setattr(ui_index, "AUTO_INDEX_PATH", tmp_path / "no-auto-tier.json")
@@ -68,6 +76,34 @@ def test_composer_newcomer_questions_find_their_control(query: str, lang: str, t
     d = ui_index.find_ui(query, lang)
     assert d["status"] == "ok", d
     assert d["results"][0]["id"] == target, [r["id"] for r in d["results"]]
+
+
+@pytest.mark.parametrize(
+    ("query", "lang"),
+    [
+        ("AWS profile", "en"),
+        ("which AWS profile does a chat use", "en"),
+        ("AWS profile for this project", "en"),
+        ("这个项目用哪个 AWS profile", "zh-CN"),
+    ],
+)
+def test_aws_profile_questions_find_the_project_picker_row(query: str, lang: str) -> None:
+    d = ui_index.find_ui(query, lang)
+    assert d["status"] == "ok", d
+    hit = d["results"][0]
+    assert hit["id"] == "composer.project-aws-profile", [r["id"] for r in d["results"]]
+    (p,) = hit["placements"]
+    assert p["route"] == "/chat"
+    assert _reqs(p) == ["session_open", EXPAND, "project_aws_profile_shown"]
+    # The row's own text is the folder and profile name, so the answer is a
+    # description that names the picker and the docs section.
+    if lang == "en":
+        assert "label" not in hit
+        assert "project picker" in hit["description"]
+        assert "pick a profile from your AWS config" not in hit["description"]
+        assert "only in the computer's AWS config are not listed" in hit["description"]
+        assert "registered in the AWS Control app" in hit["description"]
+        assert "An AWS profile per project" in hit["description"]
 
 
 @pytest.mark.parametrize(("query", "lang"), [("how do I attach a file", "en"), ("附件", "zh-CN")])
@@ -136,21 +172,21 @@ def test_menu_items_walk_through_the_add_menu_in_both_languages() -> None:
             "slash commands",
             "en",
             "composer.add-menu.slash",
-            ["Sessions", "Add files & options", "Command"],
+            ["Sessions", "Add files & options", "Slash command"],
             ["desktop", "mouse_input", "session_open", EXPAND],
         ),
         (
             "use a skill",
             "en",
             "composer.add-menu.skill",
-            ["Sessions", "Add files & options", "Skill"],
+            ["Sessions", "Add files & options", "Use a skill"],
             ["desktop", "mouse_input", "session_open", EXPAND],
         ),
         (
             "reference a file",
             "en",
             "composer.add-menu.reference-file",
-            ["Sessions", "Add files & options", "File"],
+            ["Sessions", "Add files & options", "Reference a file"],
             ["desktop", "mouse_input", "session_open", EXPAND],
         ),
         (
@@ -196,13 +232,47 @@ def test_uploading_a_file_still_answers_artifacts_first() -> None:
 @pytest.mark.parametrize(
     ("query", "lang"),
     [
-        ("send a letter", "en"),
-        ("take a break", "en"),
-        ("where are my keys", "en"),
-        ("chat about dinner", "en"),
-        ("寄一封信", "zh-CN"),
-        ("休息一下", "zh-CN"),
+        *named_cases(
+            "test_unrelated_questions_are_no_match",
+            ("query", "lang"),
+            [
+                ("send a letter", "en"),
+                ("take a break", "en"),
+                ("where are my keys", "en"),
+                ("chat about dinner", "en"),
+                ("寄一封信", "zh-CN"),
+                ("休息一下", "zh-CN"),
+            ],
+        ),
+        *named_cases(
+            "test_unrelated_and_vague_questions_stay_no_match",
+            ("query", "lang"),
+            [
+                ("help", "en"),
+                ("stop", "en"),
+                ("帮助", "zh-CN"),
+                ("停止", "zh-CN"),
+                ("where are my keys", "en"),
+                ("chat about dinner", "en"),
+                ("how do I uninstall my refrigerator", "en"),
+                ("我的钥匙在哪", "zh-CN"),
+                ("晚饭吃什么", "zh-CN"),
+                ("xqzv blorp flim", "en"),
+                ("zzzz", "zh-CN"),
+            ],
+        ),
+        *named_cases(
+            "test_unrelated_phrasings_are_no_match",
+            ("query", "lang"),
+            [
+                ("notify my boss", "en"),
+                ("report my taxes", "en"),
+                ("where are my keys", "en"),
+                ("chat about dinner", "en"),
+                ("给老板发通知", "zh-CN"),
+            ],
+        ),
     ],
 )
-def test_unrelated_questions_are_no_match(query: str, lang: str) -> None:
+def test_an_unrelated_question_is_no_match(query: str, lang: str) -> None:
     assert ui_index.find_ui(query, lang)["status"] == "no_match", query

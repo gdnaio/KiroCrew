@@ -34,8 +34,8 @@ from kiro_crew.apps.builtins.dev_fleet import (
     runtime,
     worktree_ops,
 )
+from kiro_crew.testing.wait import async_wait_until
 
-# ==========================================================================
 # Untracked-discard contract: _dirty_split classification, the refusal
 # payload builders, and the late-executed `git clean` discard path.
 #
@@ -43,7 +43,6 @@ from kiro_crew.apps.builtins.dev_fleet import (
 # no real subprocess. `_git` is driven by a per-subcommand fake so a test can
 # say "status -uno is clean, ls-files lists two files" without parsing argv by
 # position.
-# ==========================================================================
 
 
 def _git_by_subcommand(mapping, default=""):
@@ -495,11 +494,11 @@ async def test_prune_run_discard_only_name_reaches_remove_and_skips_recheck(monk
     ):
         r = await worktree_ops._prune_run([], discard_paths={"wt-scratch": ["note.txt"]})
         assert r == {"ok": True, "total": 1}
-        for _ in range(500):
-            if not worktree_ops._PRUNE_STATE["running"]:
-                break
-            # flake-ok: pre-existing yield-poll, bounded at 500 turns, for the background prune to finish, moved verbatim; tracked for a de-flake pass
-            await asyncio.sleep(0)
+        await async_wait_until(
+            lambda: not worktree_ops._PRUNE_STATE["running"],
+            timeout=30,
+            describe=lambda: "the background prune to finish",
+        )
 
     assert worktree_ops._PRUNE_STATE["running"] is False
     # _prunable IS now consulted for a discard-only name...
@@ -663,11 +662,11 @@ async def test_discard_override_respects_overridable_codes(monkeypatch, code, sh
     ):
         r = await worktree_ops._prune_run([], discard_paths={"wt-x": ["note.txt"]})
         assert r == {"ok": True, "total": 1}
-        for _ in range(500):
-            if not worktree_ops._PRUNE_STATE["running"]:
-                break
-            # flake-ok: pre-existing yield-poll, bounded at 500 turns, for the background prune to finish, moved verbatim; tracked for a de-flake pass
-            await asyncio.sleep(0)
+        await async_wait_until(
+            lambda: not worktree_ops._PRUNE_STATE["running"],
+            timeout=30,
+            describe=lambda: "the background prune to finish",
+        )
 
     if should_reach_remove:
         assert remove_kwargs == [{"name": "wt-x", "force": False, "discard": ["note.txt"]}]
@@ -678,7 +677,6 @@ async def test_discard_override_respects_overridable_codes(monkeypatch, code, sh
         assert results["error"] == f"not prunable: {code}"
 
 
-# ---------------------------------------------------------------------------
 # CONSENT-BY-PATH-LIST invariants (the reshaped discard API)
 #
 # A discard is honoured only when the caller submits the EXACT set it was
@@ -687,7 +685,6 @@ async def test_discard_override_respects_overridable_codes(monkeypatch, code, sh
 # rendering cannot identify one file, so a rewritten name is refused), and
 # set(submitted) == set(fresh). The `git clean` pathspec then names those raw
 # paths, each spelled `:(literal)` so no filename is read as pathspec magic.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1264,7 +1261,7 @@ async def test_lease_refusal_after_the_discard_says_the_files_are_gone(monkeypat
 async def test_partial_discard_failure_reports_the_files_already_deleted(monkeypatch, tmp_path):
     """The per-file helper can delete N-1 approved files and then fail on the Nth.
     That refusal is not a no-op and must say how many are already gone."""
-    (tmp_path / "keep.txt").write_text("x")  # the one the helper "failed" on
+    (tmp_path / "keep.txt").write_text("x", encoding="utf-8")  # the one the helper "failed" on
 
     ran = {"v": False}
 

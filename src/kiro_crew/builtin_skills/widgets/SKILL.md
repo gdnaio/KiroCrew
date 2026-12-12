@@ -1,7 +1,7 @@
 ---
 name: widgets
 description: Render rich HTML inline via `<mcwidget>` tags with theme-aware styling. Load when emitting an mcwidget so the iframe inherits the dashboard theme instead of clashing with light / dark / custom palettes.
-triggers: mcwidget, widget iframe, chart, table, visual, dashboard, render widget
+triggers: mcwidget, widget iframe, chart, visual, dashboard, render widget
 ---
 
 # Inline widgets (`<mcwidget>`)
@@ -23,12 +23,31 @@ Rules below.
 - **Use** when styled HTML genuinely helps comprehension — Chart.js graphs,
   color-coded comparison tables, status cards, before/after previews, small
   interactive probes.
-- **Don't use** for content markdown already handles well — plain prose,
-  bullet lists, fenced code, simple tables. Widget iframes cost more to render
-  and add more context than markdown; default to markdown.
-- **Save to file** for anything large. `<mcwidget>` bodies fit comfortably
-  up to a few KB; beyond that, write an HTML file and return the absolute
-  path so the dashboard shows a thumbnail / link instead.
+- **Skip it** when markdown already says it: plain prose, a bullet list,
+  code, a simple table.
+- **Save to file** past about 50 KB: write an HTML file and return its
+  absolute path so the dashboard shows a thumbnail / link instead.
+
+## Make it look designed
+
+These hold in any style; the look itself is the user's or yours.
+
+- **One subject.** Decide what the reader sees first and make it the
+  largest, strongest thing. Detail is smaller and quieter around it.
+- **One spacing scale** (4, 8, 12, 16, 24, 32 px). Related things sit closer
+  than unrelated ones; the subject gets room.
+- **Three or four type sizes**: title, body, label, maybe one big number.
+  Size and weight show rank.
+- **A grid.** Parts share edges and centres; equal things get equal size and
+  gaps.
+- **Readable in every state.** Every word reads in light and dark, dimmed
+  states too: dim with `var(--muted)` or a quieter fill, not text opacity
+  below 0.6.
+- **Labels beside, never on.** A label sits in clear space next to what it
+  names, never on a line, an arrow or another label.
+- **Colour has a job.** `var(--accent)` marks what matters now and status
+  colours mean status; everything else stays neutral.
+- **Right before rich.** Nothing clips at 390 px wide.
 
 ## Theme-aware styling (critical)
 
@@ -72,6 +91,17 @@ With Tailwind, use arbitrary values: `bg-[var(--card)]`,
 `text-[var(--card-fg)]`, `border-[var(--border)]`. Avoid `bg-gray-900`,
 `text-white`, `bg-white`, etc — they clash the moment the user switches
 themes.
+
+Only the names in these two tables reach the sandboxed frame; a parent
+theme override cannot add more. Two common names are aliased for you:
+`--surface` resolves to `--card` and `--surface-secondary` to
+`--bg-elevated`. Any other name (`--surface-raised`, `--panel`, ...) is
+undefined inside the frame, so `var(--panel, #1e1e1e)` always paints its
+dark literal and is unreadable on a light theme.
+
+The frame marks the active scheme as `data-mode="light"` or `data-mode="dark"`
+on `<body>`; Tailwind `dark:` utilities read it. The body carries no class, so
+a widget's own `.light` or `.dark` rule styles only the widget's own elements.
 
 ### The theme contract
 
@@ -125,6 +155,7 @@ renders in the same themed iframe:
 The opening tag takes two attributes: `title=` and `slug=`. A `slug=` binds the
 impression to an artifact that already exists and suppresses registration; omit
 it for new content.
+Put `<mcwidget>` on its own line after a blank line, never glued to a closing ``` fence.
 
 ## Every widget is already an artifact
 

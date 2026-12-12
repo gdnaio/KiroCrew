@@ -127,8 +127,8 @@ export const LOCATIONS = {
       requires: [{ kind: 'condition', id: 'screen_capture_available' }],
     }],
   },
-  // The "+" menu's Sketch row. The phone pencil and the tablet "More actions"
-  // item are other hosts (ChatInput), not marked here.
+  // The "+" menu's Sketch row. The touch "More actions" item on the main
+  // chat is another host (ChatInput), not marked here.
   'composer.add-menu.sketch': {
     kind: 'menu-item',
     label: { from: 'text', key: 'components.chatInput.sketch' },
@@ -138,22 +138,21 @@ export const LOCATIONS = {
     },
     placements: [{ surface: 'chat', parent: 'composer.add-menu', entry: 'menu' }],
   },
-  // Visible text is "Command" (plus a description line); the title is
-  // "Slash commands".
+  // Visible text is "Slash command"; the title is "Slash commands".
   'composer.add-menu.slash': {
     kind: 'menu-item',
     label: { from: 'text', key: 'components.chatInput.command' },
     aliasKeys: ['components.chatInput.slash_commands'],
     terms: {
-      en: ['slash command', 'chat commands', 'quick commands', 'commands menu'],
+      en: ['chat commands', 'quick commands', 'commands menu'],
       'zh-CN': ['斜杠', '快捷命令', '命令菜单', '聊天命令'],
     },
     placements: [{ surface: 'chat', parent: 'composer.add-menu', entry: 'menu' }],
   },
   'composer.add-menu.reference-file': {
     kind: 'menu-item',
-    label: { from: 'text', key: 'components.chatInput.file' },
-    aliasKeys: ['components.chatInput.reference_a_file'],
+    label: { from: 'text', key: 'components.chatInput.reference_a_file' },
+    aliasKeys: ['components.chatInput.file'],
     terms: {
       en: ['mention a file', 'point the agent at a file', 'let the agent read a file', 'at mention a file'],
       'zh-CN': ['提及文件', '引用一个文件', '让代理读取文件'],
@@ -162,8 +161,8 @@ export const LOCATIONS = {
   },
   'composer.add-menu.skill': {
     kind: 'menu-item',
-    label: { from: 'text', key: 'components.chatInput.skill' },
-    aliasKeys: ['components.chatInput.use_a_skill'],
+    label: { from: 'text', key: 'components.chatInput.use_a_skill' },
+    aliasKeys: ['components.chatInput.skill'],
     terms: {
       en: ['apply a skill', 'run a skill', 'pick a skill', 'choose a skill'],
       'zh-CN': ['用技能', '选择技能', '应用技能', '调用技能'],
@@ -262,6 +261,27 @@ export const LOCATIONS = {
     placements: [{
       surface: 'chat', parent: 'composer.automation', entry: 'content',
       requires: [SESSION_OPEN, EXPANDED, { kind: 'condition', id: 'monitor_running' }],
+    }],
+  },
+  // The AWS profile row at the foot of the project picker (ProjectAwsProfileSection),
+  // which the folder button under the message box opens. Its text names the
+  // chat's folder and the bound profile, so the index carries a description.
+  // The folder button's own name is the folder, so it cannot be a quotable
+  // parent step; the condition says how to open the picker instead.
+  'composer.project-aws-profile': {
+    kind: 'button',
+    label: { from: 'description', key: 'uiLocations.description.composer_project_aws_profile' },
+    terms: {
+      en: [
+        'aws profile', 'which aws profile does a chat use', 'aws profile for this project',
+        'aws profile for this chat', 'set an aws profile', 'change the aws profile', 'pick an aws profile',
+        'which aws account', 'aws account for this project', 'aws credentials for a chat',
+      ],
+      'zh-CN': ['AWS 配置文件', 'AWS profile', '这个项目用哪个 AWS profile', '聊天用哪个 AWS 账号', '设置 AWS profile', '切换 AWS 账号'],
+    },
+    placements: [{
+      surface: 'chat', parent: 'page.chat', entry: 'toolbar',
+      requires: [SESSION_OPEN, EXPANDED, { kind: 'condition', id: 'project_aws_profile_shown' }],
     }],
   },
   'composer.approval-mode': {

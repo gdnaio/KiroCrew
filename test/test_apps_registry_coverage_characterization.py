@@ -16,10 +16,9 @@ from apps_registry_coverage_helpers import _explicit_registry_execution_admissio
 from apps_registry_coverage_helpers import cache_dir_fixture  # noqa: F401
 
 from kiro_crew.apps import registry
+from kiro_crew.testing.wait import finished
 
-# ---------------------------------------------------------------------------
 # Characterization: behaviour a structural move of this module must not change
-# ---------------------------------------------------------------------------
 #
 # Each case below pins a value the registry derives from where its code lives
 # (``__file__``), a byte-exact cache identity, a fixed classification, or a
@@ -50,9 +49,8 @@ class TestCacheFilenamesAreFrozen:
     _ROOT = Path("/registry-cache")
 
     @pytest.fixture(autouse=True)
-    # nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- the class's own cache-root pin, moved verbatim; no test in the class calls monkeypatch.undo()
-    def _root(self, monkeypatch):
-        monkeypatch.setattr(registry, "_manifest_cache_dir", lambda: self._ROOT)
+    def _root(self, _floor_monkeypatch):
+        _floor_monkeypatch.setattr(registry, "_manifest_cache_dir", lambda: self._ROOT)
 
     def test_a_manifest_file_is_keyed_by_the_full_normalized_coordinates(self):
         entry = {
@@ -232,7 +230,10 @@ class TestTimeoutsAreReadWhereTheyAreUsed:
         monkeypatch.setattr(registry, "_KILL_GRACE_PERIOD", 0)
         proc = _NeverExits()
         # Bounded well below the real 5 s grace, so an inert patch fails here.
-        await asyncio.wait_for(registry._kill_process_group(proc), timeout=2)
+        await asyncio.wait_for(
+            registry._kill_process_group(proc),
+            timeout=2,  # flake-ok: the 2 s bound IS the assertion; an inert _KILL_GRACE_PERIOD patch waits the real 5 s grace
+        )
         assert reaped == [proc]
 
     @pytest.mark.asyncio
@@ -253,7 +254,11 @@ class TestTimeoutsAreReadWhereTheyAreUsed:
             return list(argv), None
 
         async def _spawn(*argv, **kwargs):
-            if argv[:2] == ("git", "init"):
+            if (
+                argv
+                and os.path.basename(argv[0]).lower() in ("git", "git.exe")
+                and argv[1:2] == ("init",)
+            ):
                 dest.mkdir(parents=True)
             if "fetch" in argv:
                 return _NeverExits()
@@ -273,7 +278,8 @@ class TestTimeoutsAreReadWhereTheyAreUsed:
         monkeypatch.setattr(registry, "_kill_process_group", _kill)
         monkeypatch.setattr(registry, "_CLONE_TIMEOUT", 0.01)
         log: list[str] = []
-        result = await asyncio.wait_for(
+        # Bounded well below the real 60 s clone timeout, so an inert patch fails here.
+        result = await finished(
             registry._git_fetch_branch(
                 "https://github.com/acme/demo-app.git",
                 "main",
@@ -282,9 +288,17 @@ class TestTimeoutsAreReadWhereTheyAreUsed:
                 clone_env={},
                 sandbox_mode="strict",
             ),
-            timeout=5,
+            "fetch cut off by the clone timeout",
+            timeout=5,  # flake-ok: the 5 s bound IS the assertion; an inert _CLONE_TIMEOUT patch waits the real 60 s
         )
-        assert result == {"ok": False, "name": "demo-app", "error": "git fetch failed (exit 124)"}
+        assert result == {
+            "ok": False,
+            "name": "demo-app",
+            "error": (
+                "git fetch failed (exit 124): timed out; "
+                "check your network and proxy settings (HTTPS_PROXY, NO_PROXY)"
+            ),
+        }
         assert len(killed) == 1 and isinstance(killed[0], _NeverExits)
         assert "timed out" in log
         assert not dest.exists(), "a destination this call created is discarded on failure"
@@ -410,8 +424,11 @@ class TestGitFetchAndPullFailClosed:
 
         async def _spawn(*argv, **kwargs):
             spawned.append(tuple(argv))
+            # argv[0] is the validated ABSOLUTE git, so match on its basename.
+            name = os.path.splitext(os.path.basename(argv[0]))[0] if argv else ""
+            norm = (name, *argv[1:]) if argv else argv
             for prefix, make in plan:
-                if argv[: len(prefix)] == prefix:
+                if norm[: len(prefix)] == prefix:
                     return make(argv, kwargs)
             return self._Proc()
 
@@ -467,11 +484,14 @@ class TestGitFetchAndPullFailClosed:
             sandbox_mode="strict",
         )
         assert result == {"ok": False, "name": "demo-app", "error": "git fetch failed (exit 1)"}
-        assert not any(argv[:2] == ("git", "init") for argv in spawned)
+        assert not any(
+            a and os.path.basename(a[0]).lower() in ("git", "git.exe") and a[1:2] == ("init",)
+            for a in spawned
+        )
         assert (dest / "keep.txt").read_text(encoding="utf-8") == "user state"
 
     @pytest.mark.asyncio
-    async def test_a_failed_pull_refuses_to_install_what_the_checkout_holds(
+    async def test_a_failed_reclone_refuses_to_install_what_the_checkout_held(
         self, tmp_path, monkeypatch
     ):
         dest = tmp_path / "slot" / "demo-app"
@@ -484,24 +504,23 @@ class TestGitFetchAndPullFailClosed:
         monkeypatch.setattr(registry, "is_clone_host_trusted", lambda target: True)
         monkeypatch.setattr(registry, "_clone_origin_url", _origin)
         monkeypatch.setattr(registry, "_read_clone_branch", lambda path: "main")
+
+        # A reused checkout updates by moving it aside and cloning the checked URL
+        # afresh (never a `pull` or a local fetch). A failing clone fails the update
+        # closed and puts the old checkout back in place.
         spawned = self._spawns(
             monkeypatch,
-            [(("git", "-c"), lambda a, k: self._Proc(returncode=1, output=b"no"))],
+            [(("git",), lambda a, k: self._Proc(returncode=1, output=b"no"))],
         )
         log: list[str] = []
         result = await registry._git_clone_or_pull(url, "main", dest, log)
-        assert result == {
-            "ok": False,
-            "error": "git pull failed (exit 1); not installing stale code",
-        }
-        # The hooks/fsmonitor neutralizer is spliced in right after ``git``.
-        hooks = ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
-        assert spawned == [("git", *hooks, "pull", "--ff-only", url, "main")]
-        assert log[-1] == "git pull failed (exit 1) — aborting"
-        assert (dest / ".git").is_dir(), "a failed pull leaves the checkout in place"
+        assert result["ok"] is False
+        assert "clone failed" in result["error"]
+        assert not any("pull" in argv for argv in spawned), spawned
+        assert (dest / ".git").is_dir(), "a failed update leaves the checkout in place"
 
     @pytest.mark.asyncio
-    async def test_a_pull_that_outlives_its_budget_is_killed_and_refused(
+    async def test_a_clone_that_outlives_its_budget_is_killed_and_refused(
         self, tmp_path, monkeypatch
     ):
         dest = tmp_path / "slot" / "demo-app"
@@ -533,6 +552,8 @@ class TestGitFetchAndPullFailClosed:
         monkeypatch.setattr(registry.asyncio, "wait_for", _no_wait)
         log: list[str] = []
         result = await registry._git_clone_or_pull(url, "main", dest, log)
-        assert result == {"ok": False, "error": "git pull timed out; not installing stale code"}
+        # A git step that outlives its timeout is killed through the patched seam
+        # and the update is refused closed rather than installing stale code.
+        assert result["ok"] is False
+        assert "timed out" in result["error"]
         assert len(killed) == 1
-        assert log[-1] == "git pull timed out — aborting"

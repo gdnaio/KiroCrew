@@ -7,6 +7,7 @@ the upstream-remote resolution the sync and the verdicts share.
 
 from __future__ import annotations
 
+import sys
 import textwrap
 import threading
 from contextlib import ExitStack
@@ -19,12 +20,16 @@ from dev_fleet_app_helpers import _reset_make_live_committed_latch  # noqa: F401
 from dev_fleet_app_helpers import _reset_shutdown_admission_state  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _sweep_staged_sync_tempdirs  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _venv_maps_to_the_synced_checkout  # noqa: F401 - fixture
+from redaction_structured_cases import github_classic
 
 import kiro_crew.apps.builtins.dev_fleet.server as mod
+from kiro_crew import gateway_lock
 from kiro_crew.apps.builtins.dev_fleet import fleet_state as fleet_state_mod
 from kiro_crew.apps.builtins.dev_fleet import repository as repository_mod
 from kiro_crew.apps.builtins.dev_fleet import runtime as runtime_mod
 from kiro_crew.apps.builtins.dev_fleet import worktree_ops as worktree_ops_mod
+
+_KEY = github_classic(seed=21)  # a token the credential plan redacts
 
 
 # --- worktree porcelain parsing ---
@@ -216,8 +221,16 @@ async def test_git_ahead_returns_none_on_failure():
 
 # --- prunable verdict ---
 @pytest.mark.asyncio
-async def test_prunable_merged_clean():
-    """PR merged + clean -> ok:true WITHOUT requiring ahead==0 (squash-safe)."""
+@pytest.mark.parametrize(
+    "ahead, head",
+    [
+        pytest.param(3, "a" * 40, id="clean"),
+        # a squash merge leaves git cherry non-empty (ahead>0)
+        pytest.param(5, "b" * 40, id="squash_sim"),
+    ],
+)
+async def test_prunable_merged(ahead, head):
+    """PR merged + clean -> ok:true whatever the ahead count (squash-safe)."""
     import kiro_crew.apps.builtins.dev_fleet.server as mod
 
     with (
@@ -227,42 +240,13 @@ async def test_prunable_merged_clean():
             new_callable=AsyncMock,
             return_value={"state": "MERGED"},
         ),
-        patch.object(repository_mod, "_own_commits_count", new_callable=AsyncMock, return_value=3),
+        patch.object(
+            repository_mod, "_own_commits_count", new_callable=AsyncMock, return_value=ahead
+        ),
         patch.object(repository_mod, "_real_dirty", new_callable=AsyncMock, return_value=False),
-        patch.object(repository_mod, "_git", new_callable=AsyncMock, return_value="a" * 40),
+        patch.object(repository_mod, "_git", new_callable=AsyncMock, return_value=head),
         patch.object(
-            fleet_state_mod, "_fetch_pr_head_oid", new_callable=AsyncMock, return_value="a" * 40
-        ),
-        patch.object(
-            repository_mod, "_upstream_remote", new_callable=AsyncMock, return_value="origin"
-        ),
-    ):
-        v = await mod._prunable("/fake/path", "feat-branch")
-    assert v["ok"] is True
-    assert v["code"] == "merged"
-
-
-@pytest.mark.asyncio
-async def test_prunable_merged_squash_sim():
-    """Squash merge sim: git cherry non-empty (ahead>0) but PR merged -> candidate.
-
-    This is the core bug fix: old code would see ahead>0 and reject with
-    'merged_new_commits'. New code does NOT check ahead at all.
-    """
-    import kiro_crew.apps.builtins.dev_fleet.server as mod
-
-    with (
-        patch.object(
-            fleet_state_mod,
-            "_pr_status_cached",
-            new_callable=AsyncMock,
-            return_value={"state": "MERGED"},
-        ),
-        patch.object(repository_mod, "_own_commits_count", new_callable=AsyncMock, return_value=5),
-        patch.object(repository_mod, "_real_dirty", new_callable=AsyncMock, return_value=False),
-        patch.object(repository_mod, "_git", new_callable=AsyncMock, return_value="b" * 40),
-        patch.object(
-            fleet_state_mod, "_fetch_pr_head_oid", new_callable=AsyncMock, return_value="b" * 40
+            fleet_state_mod, "_fetch_pr_head_oid", new_callable=AsyncMock, return_value=head
         ),
         patch.object(
             repository_mod, "_upstream_remote", new_callable=AsyncMock, return_value="origin"
@@ -623,6 +607,29 @@ async def test_remove_leaves_a_non_orphan_home_alone(tmp_path):
     assert result["ok"] is True
     reclaim.assert_not_called()
     assert result["reclaimed_pod_home"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only systemd judges a HOME by its use")
+@pytest.mark.asyncio
+async def test_remove_refuses_while_a_gateway_outside_the_unit_serves_the_home(tmp_path):
+    """No unit runs the pod, so ``orphan_homes`` leaves out the HOME a gateway still
+    holds. That gateway may serve from this checkout, so the checkout stays."""
+    home = tmp_path / "feat-x"
+    home.mkdir()
+    reclaim = MagicMock(return_value=("reclaimed", ""))
+    with ExitStack() as stack:
+        for cm in _remove_stubs(
+            tmp_path,
+            active=patch.object(runtime_mod.rt, "active_names", return_value=set()),
+            reclaim=patch.object(worktree_ops_mod, "_reclaim_pod_locked", reclaim),
+        ):
+            stack.enter_context(cm)
+        with gateway_lock.GatewayLock(home):  # stands in for a gateway run outside the unit
+            result = await mod._worktree_remove("feat-x", force=False)
+
+    assert result["ok"] is False
+    assert "HOME of pod 'feat-x' is still in use" in result["error"]
+    reclaim.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1017,7 +1024,7 @@ def test_reclaim_reports_a_teardown_that_left_the_home_behind(tmp_path):
 
 def test_reclaim_redacts_the_teardown_stderr(tmp_path):
     """Teardown stderr can carry a secret from the pod's own output."""
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _KEY
     cp = SimpleNamespace(returncode=1, stdout="", stderr=f"stop failed: {secret}")
 
     with (
@@ -1048,28 +1055,20 @@ def test_reclaim_falls_back_to_the_return_code_when_stderr_is_empty(tmp_path):
 
 # --- _upstream_remote fallback + override ---
 @pytest.mark.asyncio
-async def test_upstream_remote_fallback_to_origin():
+@pytest.mark.parametrize(
+    "cmd_result, remote",
+    [
+        pytest.param((1, "", "not configured"), "origin", id="fallback_to_origin"),
+        pytest.param((0, "kirocrew\n", ""), "kirocrew", id="reads_config"),
+    ],
+)
+async def test_upstream_remote(cmd_result, remote):
     import kiro_crew.apps.builtins.dev_fleet.server as mod
 
     repository_mod._UPSTREAM_REMOTE = None
-    with patch.object(
-        runtime_mod, "_run_cmd", new_callable=AsyncMock, return_value=(1, "", "not configured")
-    ):
+    with patch.object(runtime_mod, "_run_cmd", new_callable=AsyncMock, return_value=cmd_result):
         result = await mod._upstream_remote()
-    assert result == "origin"
-    repository_mod._UPSTREAM_REMOTE = None
-
-
-@pytest.mark.asyncio
-async def test_upstream_remote_reads_config():
-    import kiro_crew.apps.builtins.dev_fleet.server as mod
-
-    repository_mod._UPSTREAM_REMOTE = None
-    with patch.object(
-        runtime_mod, "_run_cmd", new_callable=AsyncMock, return_value=(0, "kirocrew\n", "")
-    ):
-        result = await mod._upstream_remote()
-    assert result == "kirocrew"
+    assert result == remote
     repository_mod._UPSTREAM_REMOTE = None
 
 

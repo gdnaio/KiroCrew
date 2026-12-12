@@ -14,8 +14,8 @@ For each race the tests:
   1. Verify the production fix blocks the race (the fix is present → refuse).
   2. Prove the test FAILS without the fix by temporarily undoing the guard and
      re-running the key assertion (the fix is absent → the race proceeds
-     undetected).  Each test uses a ``_verify_fails_without_fix`` helper to
-     keep the proof deterministic and self-contained.
+     undetected).  Each ``*__fails_without_fix`` test keeps that proof
+     deterministic and self-contained.
 
 All infrastructure is injected: no real git, no subprocess, no network.
 """
@@ -31,9 +31,7 @@ import pytest
 
 from kiro_crew.apps.builtins.dev_fleet import fleet_state, live, repository, runtime, worktree_ops
 
-# ---------------------------------------------------------------------------
 # Fixtures
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
@@ -91,9 +89,7 @@ def _stub_successful_remove(monkeypatch, tmp_path):
     return wt_path
 
 
-# ---------------------------------------------------------------------------
 # Removal must refuse while _wt_lock(name) is held (rebase lock)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -170,9 +166,7 @@ async def test_remove_proceeds_after_rebase_lock_released(monkeypatch, tmp_path)
     assert result["ok"] is True, f"released lock should not block removal: {result!r}"
 
 
-# ---------------------------------------------------------------------------
 # Direct removal must hold _MAKE_LIVE_LOCK across protection check
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio

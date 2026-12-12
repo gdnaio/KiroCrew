@@ -4,15 +4,10 @@ Text chunks arrive here: a complete steer marker rotates the segment, the held s
 chip is materialized once real text follows it, finished tables are converted for
 delivery while the canonical buffer keeps the source, an authored ``[OPTIONS:]`` trailer
 is taken from the canonical text, and the current segment is answered as it will be
-shown. Each function here whose first parameter is ``self`` is bound as the
-``DiscordRenderer`` attribute of the same name in :mod:`kiro_crew.discord.renderer`,
-which keeps the renderer's state, so ``self.<name>(...)`` calls and instance and class
-patches reach it as they reach a method defined in the class body. They read ``_buf``,
-``_delivery_text``, ``_pending_chip``, ``_segment_uploads_safe``, ``_steer_texts`` and
-``_table_pending``, write ``_bubble_above``, ``_buf``, ``_delivery_text``,
-``_pending_chip``, ``_shown``, ``_stream_mid``, ``_table_pending`` and ``_tool``, and
-append to ``_steer_texts``. New intake work goes here; the throttled live frame,
-rotation and every seal stay in :mod:`kiro_crew.discord.renderer`.
+shown. Each function whose first parameter is ``self`` is bound as the
+``DiscordRenderer`` attribute of the same name, so ``self.<name>(...)`` calls and
+patches reach it like a method; the state stays on the renderer. New intake work goes
+here; the live frame, rotation and every seal stay in :mod:`kiro_crew.discord.renderer`.
 """
 
 from __future__ import annotations
@@ -22,14 +17,13 @@ from typing import TYPE_CHECKING
 
 from kiro_crew.constants import strip_control_comments
 from kiro_crew.discord.renderer_text import (
-    _STEER_MARKER_RE,
-    _STEER_SUMMARY_RE,
     _extract_options,
     _neutralize_md,
     _strip_steering,
     _transform_buries_refs,
 )
 from kiro_crew.messaging.status_reactions import PHASE_THINKING
+from kiro_crew.messaging.steer_ack import find_steering_acks
 from kiro_crew.messaging.tables import TABLE_POLICY_CARDS
 
 if TYPE_CHECKING:
@@ -154,15 +148,17 @@ async def _rotate_at_markers(self: DiscordRenderer) -> None:
     while True:
         self._materialize_chip()
         raw = "".join(self._buf)
-        marker = _STEER_MARKER_RE.search(raw)
-        if marker is None:
+        # Balanced frames only: a rotation is for good, and an earlier "]" may
+        # close a link whose frame is still arriving.
+        acks = find_steering_acks(raw, unbalanced=False)
+        if not acks:
             return
-        self._buf = [raw[: marker.start()]]
+        marker = acks[0]
+        self._buf = [raw[: marker.start]]
         self._delivery_text = None
-        summary_match = _STEER_SUMMARY_RE.match(raw, marker.start())
-        summary = _neutralize_md(summary_match.group(1)) if summary_match else ""
-        await self.on_steer_consumed(summary)
-        self._buf = [raw[marker.end() :]]
+        # Raw: ``on_steer_consumed`` neutralizes it, and the escape is not idempotent.
+        await self.on_steer_consumed(marker.summary.lstrip())
+        self._buf = [raw[marker.end :]]
         self._delivery_text = None
 
 
@@ -174,6 +170,8 @@ def _open_new_message(self: DiscordRenderer) -> None:
     # reader last saw (``_sent_tail``); capture it there, not here, so this
     # stays empty until the bubble actually exists.
     self._bubble_above = ""
+    # The new bubble posts below everything.
+    self._message_below = False
 
 
 def _segment_text(self: DiscordRenderer) -> str:
@@ -191,7 +189,9 @@ def _segment_text(self: DiscordRenderer) -> str:
 def note_steer(self: DiscordRenderer, text: str) -> None:
     """Record the user's own mid-turn steer text (their typed words, NOT
     the redacted backend echo); rendered as an inline "↪️ steered" chip.
-    Capped to avoid unbounded growth on a pathological steer burst."""
+    Capped to avoid unbounded growth on a pathological steer burst.
+    Their message now sits below any open live bubble, whether or not the text is kept."""
+    self._message_below = self._message_below or self._stream_mid is not None
     t = (text or "").strip()
     if t and len(self._steer_texts) < 50:
         self._steer_texts.append(t)

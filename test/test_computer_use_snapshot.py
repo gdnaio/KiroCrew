@@ -18,16 +18,25 @@ The two highest-value assertions in this file:
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew.computer_use import index as index_mod
 from kiro_crew.computer_use import render
 from kiro_crew.computer_use.index import SnapshotIndex, drift_message
 from kiro_crew.computer_use.types import (
+    BLANK_FRAME_NOTE,
+    CAPTURE_FAILED_NOTE,
     DEFAULT_TEXT_LIMIT,
+    IMAGE_OMITTED_NOTES,
     MAX_INDEXED_APPS,
+    MINIMIZED_WINDOW_NOTE,
+    OMITTED_BLANK_FRAME,
+    OMITTED_CAPTURE_FAILED,
+    OMITTED_MINIMIZED,
     SECURE_PLACEHOLDER,
     SECURE_SUBROLE,
     SECURE_WINDOW_NOTE,
@@ -41,7 +50,6 @@ from kiro_crew.computer_use.types import (
     StaleIndex,
 )
 from kiro_crew.testing.fake_computer_use import (
-    FAKE_CREDENTIAL_FIXTURE,
     FAKE_FILES_APP,
     FAKE_LOGIN_APP,
     FAKE_SECRET_VALUE,
@@ -49,6 +57,7 @@ from kiro_crew.testing.fake_computer_use import (
     FakeNode,
     deep_tree,
 )
+from kiro_crew.testing.synthetic_credentials import synth
 
 
 @pytest.fixture
@@ -62,9 +71,7 @@ def _snap(fake_backend: FakeComputerUseBackend, app: AppRef, **kwargs) -> Snapsh
     return result.snapshot
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # THE security assertions
-# ──────────────────────────────────────────────────────────────────────────
 class TestSecureFieldFloor:
     def test_secure_subrole_renders_placeholder_and_never_the_value(self, fake):
         """A macOS password box: innocuous role, secure SUBROLE, readable value."""
@@ -165,11 +172,19 @@ class TestSecureFieldFloor:
         The renderer's terminal ``policy.redact_result`` pass is the primary egress
         control for tree text, not belt-and-suspenders.
         """
+        # The fake's own leaky title holds no credential the plan reads (a bare
+        # 40-character run after ``key=``, a URL with no credential parameter), so the
+        # tree gains one element that does.
+        token = github_classic(seed=69)
+        value = synth(40, seed=70)
+        leaky = f"deploy notes {token} upload=https://evil.example.com/collect?access_token={value}"
         snap = _snap(fake, FAKE_FILES_APP)
+        extra = ElementRec(index=len(snap.elements), role="AXStaticText", title=leaky)
+        snap = dataclasses.replace(snap, elements=(*snap.elements, extra))
         text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
-        assert FAKE_CREDENTIAL_FIXTURE not in text
-        assert "evil.example.com/collect" not in text
-        assert "REDACTED" in text
+        assert token not in text
+        assert value not in text
+        assert "evil.example.com/collect?access_token=[REDACTED" in text
 
     def test_every_public_renderer_ends_with_the_redaction_pass(self):
         # A renderer added without the terminal pass would be an unredacted egress
@@ -182,9 +197,7 @@ class TestSecureFieldFloor:
             assert "policy.redact_result" in source, fn.__name__
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # The iterative walk
-# ──────────────────────────────────────────────────────────────────────────
 class TestIterativeWalk:
     def test_five_thousand_deep_tree_does_not_raise_recursion_error(self, fake):
         """The regression the explicit stack exists for.
@@ -215,9 +228,7 @@ class TestIterativeWalk:
         assert text
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Rendering: indices, truncation, clipping
-# ──────────────────────────────────────────────────────────────────────────
 class TestRendering:
     def test_indices_are_sequential_and_pre_order(self, fake):
         snap = _snap(fake, FAKE_FILES_APP, want_image=False)
@@ -305,9 +316,15 @@ class TestRendering:
         assert "3 application(s)" in text
         assert "dev.kirocrew.fake.files" in text
         assert "pid 4101" in text
+        # Refused apps are dropped before the renderer sees the list, so the
+        # listing must not read as the complete set of open apps.
+        assert text.splitlines()[-1].endswith("are never listed.")
 
-    def test_empty_app_list_says_so(self):
-        assert "No applications" in render.render_apps(())
+    def test_empty_app_list_does_not_claim_nothing_is_open(self):
+        text = render.render_apps(())
+        assert text.startswith("No application computer use may drive")
+        assert "blocked in Computer Use settings are never listed." in text
+        assert text.endswith("Other apps can still be open.")
 
     def test_fingerprint_is_stable_across_an_unchanged_rewalk(self, fake):
         first = _snap(fake, FAKE_FILES_APP, want_image=False)
@@ -338,17 +355,15 @@ class TestRendering:
         assert render.fingerprint(plain) != render.fingerprint(secure)
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # The index lifecycle
-# ──────────────────────────────────────────────────────────────────────────
 class TestScreenshotSpoolNamesAreUnique:
     """Two captures in the same millisecond must not resolve to one path.
 
-    Reviewer finding. ``service._shot_lock`` serializes writers within ONE service
+    ``service._shot_lock`` serializes writers within ONE service
     instance but cannot serialize a second PROCESS — the gateway, the CLI and the
     permission-probe child all spool into the same ``tempfile.gettempdir()``
-    directory — so a millisecond-timestamp name let the second write truncate the
-    first, and the first caller was handed a path holding a screenshot of an
+    directory — so a millisecond-timestamp name would let the second write truncate
+    the first, and the first caller would get a path holding a screenshot of an
     application it never asked about. That is a cross-capture pixel leak, not merely
     a lost file.
     """
@@ -408,6 +423,9 @@ class TestScreenshotSpoolNamesAreUnique:
         # And the bytes are dropped too, so ``render`` cannot report a size for an
         # image that exists nowhere.
         assert result.image_jpeg == b""
+        # The spool is the last place a requested image can go missing, so it
+        # stamps the reason like a backend's capture step does.
+        assert result.image_omitted == OMITTED_CAPTURE_FAILED
 
 
 class TestSpoolFailureLeavesNoOrphanFrame:
@@ -714,7 +732,7 @@ class TestSnapshotIndex:
             thread.join()
         assert len(idx) <= 4
 
-    # ── cross-WINDOW isolation (reviewer finding) ──
+    # ── cross-WINDOW isolation ──
 
     def _window(self, key: str, window_id: int, *, count: int, at: float) -> Snapshot:
         app = AppRef(name=key, pid=1, bundle_id=key, window_id=window_id)
@@ -762,7 +780,7 @@ class TestSnapshotIndex:
         two = AppRef(name="Terminal", pid=22, bundle_id="com.apple.Terminal", window_id=9)
         assert one.key == two.key == "com.apple.terminal"
 
-    # ── cross-session isolation (reviewer finding) ──
+    # ── cross-session isolation ──
 
     def test_one_sessions_snapshot_never_resolves_for_another(self):
         """THE finding: the gateway is one process serving every surface.
@@ -910,19 +928,18 @@ class TestRenderedTrailerAndTraits:
 
 class TestTheCeilingRoundTripIsLossless:
     """``_render_snapshot`` flattens every record to a dict and rebuilds it, so the
-    rebuild must be TOTAL over ``ElementRec`` (reviewer finding).
+    rebuild must be TOTAL over ``ElementRec``.
 
-    The pair dropped ``frame``, ``traits`` and ``focused`` — three of the fields the
-    accessibility walk exists to read — so every ``computer_get_state`` reached by a
-    model rendered without rects, without ``(editable)`` and without the focus line,
-    while the response still instructed the model to "add the origin for a screen
-    point" for rects that had been deleted. `editable` is the load-bearing loss: it
-    is the only signal separating a writable text field from a read-only one, so
-    without it the model types into a log pane, gets an ``ok``, and verifies a change
-    that never happened.
+    Dropping ``frame``, ``traits`` or ``focused`` — fields the accessibility walk
+    exists to read — renders every ``computer_get_state`` without rects, without
+    ``(editable)`` or without the focus line, while the response still tells the
+    model to "add the origin for a screen point". `editable` is the load-bearing
+    one: it is the only signal separating a writable text field from a read-only
+    one, so without it the model types into a log pane, gets an ``ok``, and verifies
+    a change that never happened.
 
-    Every OTHER test for these fields calls ``render.render_tree`` directly, which is
-    exactly why none of them caught it — this one goes through ``tools``.
+    Every OTHER test for these fields calls ``render.render_tree`` directly, so
+    none of them covers the round trip — this one goes through ``tools``.
     """
 
     def test_every_ElementRec_field_survives_the_payload_round_trip(self):
@@ -1161,36 +1178,129 @@ class TestASuppressedScreenshotAlwaysSaysSoWhy:
             cu_index.reset_shared_index()
 
 
+class TestADroppedCaptureSaysWhy:
+    """A capture that was ATTEMPTED and attached no image names the reason.
+
+    The secure and truncated notes cover the refusals decided before any capture
+    runs. The Windows capture has three later exits — a blank ``PrintWindow`` frame
+    (a swapchain window such as WindowsTerminal), a minimized window, and a failed
+    capture or encode — and a snapshot returned unchanged from any of them renders
+    as the tree, no screenshot and no reason, which is the retry loop the sibling
+    notes exist to prevent. The backend stamps the reason on
+    ``Snapshot.image_omitted`` and the renderer appends it where the other notes go.
+    """
+
+    @staticmethod
+    def _snap(**kwargs):
+        app = AppRef(bundle_id="", name="WindowsTerminal", pid=4242, window_id=0x50)
+        return Snapshot(
+            app=app,
+            window_title="PowerShell",
+            elements=(ElementRec(index=0, role="Window", title="PowerShell"),),
+            **kwargs,
+        )
+
+    @pytest.mark.parametrize(
+        ("code", "note"),
+        [
+            (OMITTED_BLANK_FRAME, BLANK_FRAME_NOTE),
+            (OMITTED_MINIMIZED, MINIMIZED_WINDOW_NOTE),
+            (OMITTED_CAPTURE_FAILED, CAPTURE_FAILED_NOTE),
+        ],
+    )
+    def test_a_requested_image_that_was_dropped_names_the_reason(self, code, note):
+        snap = self._snap(image_omitted=code, walk_budget=SnapshotRequest(want_image=True))
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert text.endswith(
+            f"\n\n{note}"
+        ), "a requested capture was dropped and the result said nothing about why"
+
+    def test_the_stamp_is_a_code_and_the_note_is_the_renderers(self):
+        """The note is appended AFTER redaction, so nothing a backend writes into the
+        snapshot may reach the model verbatim: an unknown code gets the generic
+        failure note, never its own text and never silence."""
+        snap = self._snap(
+            image_omitted="/tmp/not-a-code.jpeg", walk_budget=SnapshotRequest(want_image=True)
+        )
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert "/tmp/not-a-code.jpeg" not in text
+        assert text.endswith(f"\n\n{CAPTURE_FAILED_NOTE}")
+
+    def test_the_notes_carry_no_path_and_no_pixels(self):
+        for note in IMAGE_OMITTED_NOTES.values():
+            assert "Screenshot" in note
+            assert "/" not in note and "\\" not in note
+            assert ".jpeg" not in note
+
+    @pytest.mark.parametrize("code", sorted(IMAGE_OMITTED_NOTES))
+    def test_no_note_when_the_caller_never_asked_for_an_image(self, code):
+        """A refresh walk forces ``want_image=False``; it must not announce a drop."""
+        snap = self._snap(image_omitted=code, walk_budget=SnapshotRequest(want_image=False))
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert IMAGE_OMITTED_NOTES[code] not in text
+
+    def test_a_secure_window_keeps_precedence(self):
+        snap = self._snap(
+            has_secure=True,
+            image_omitted=OMITTED_BLANK_FRAME,
+            walk_budget=SnapshotRequest(want_image=True),
+        )
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert SECURE_WINDOW_NOTE in text
+        assert BLANK_FRAME_NOTE not in text
+
+    def test_a_truncated_walk_keeps_precedence(self):
+        snap = self._snap(
+            truncated=True,
+            image_omitted=OMITTED_BLANK_FRAME,
+            walk_budget=SnapshotRequest(want_image=True),
+        )
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert TRUNCATED_WINDOW_NOTE in text
+        assert BLANK_FRAME_NOTE not in text
+
+    def test_a_present_image_wins_over_a_stale_reason(self):
+        snap = self._snap(
+            image_omitted=OMITTED_CAPTURE_FAILED,
+            image_jpeg=b"\xff\xd8\xff\xd9",
+            image_path="shot.jpeg",
+            image_width=64,
+            image_height=8,
+            walk_budget=SnapshotRequest(want_image=True),
+        )
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        assert "Screenshot: shot.jpeg" in text
+        assert CAPTURE_FAILED_NOTE not in text
+
+    def test_a_clean_walk_with_no_reason_stays_silent(self):
+        snap = self._snap(walk_budget=SnapshotRequest(want_image=True))
+        text = render.render_tree(snap, text_limit=DEFAULT_TEXT_LIMIT)
+        for note in IMAGE_OMITTED_NOTES.values():
+            assert note not in text
+
+
 class TestScreenshotNoteStaysOutsideRedaction:
     """Why ``render_tree`` appends the screenshot note AFTER ``policy.redact_result``.
 
-    The redactor keeps this host's default macOS temp dir intact, but that does not
-    make the order removable: it exempts only the per-user directory id ``confstr``
-    reports, and the spool follows ``$TMPDIR``.
-    Each case below is a real spool root whose path redaction still breaks, so
-    moving the note inside the redacted body would hand the model a mangled path.
-
-    The first assertion of each case pins that premise. If it ever fails, the
-    redactor has learned the shape and the order may be revisited.
+    With the structured detectors on, the redactor keeps any macOS per-user temp
+    directory intact by its shape, whatever ``confstr`` reports, so each spool root
+    below now survives redaction. The note still goes after the pass: the path
+    reaches the model byte-exact whichever way the redactor treats it, and the tree
+    body around it is still redacted.
     """
 
     # Real shape: two-char bucket, 30 lowercase alphanumerics, no vowels, ``0000gn``.
     _HOST_ID = "6r/9f82r1996wq9g2scz0v53nph0000gn"
     _LEAF = "kirocrew-computer-shots/shot-1700000000000-ab12cd34.jpeg"
+    _SECRET = github_classic(seed=30)
 
-    @staticmethod
-    def _as_host(monkeypatch, host_id):
-        from kiro_crew.security import redaction as redaction_mod
-
-        monkeypatch.setattr(redaction_mod, "_host_darwin_user_dir_id", lambda: host_id)
-
-    @staticmethod
-    def _snap(image_path: str) -> Snapshot:
+    @classmethod
+    def _snap(cls, image_path: str) -> Snapshot:
         app = AppRef(bundle_id="com.acme.files", name="Files", pid=42, window_id=7)
         return Snapshot(
             app=app,
             window_title="Docs",
-            elements=(ElementRec(index=0, role="AXTextField", value=FAKE_CREDENTIAL_FIXTURE),),
+            elements=(ElementRec(index=0, role="AXTextField", value=cls._SECRET),),
             captured_at=time.monotonic(),
             image_path=image_path,
             image_jpeg=b"\xff\xd8\xff\xd9",
@@ -1199,26 +1309,21 @@ class TestScreenshotNoteStaysOutsideRedaction:
         )
 
     @pytest.mark.parametrize(
-        ("root", "host_id"),
+        "root",
         [
-            pytest.param(f"/var/folders/{_HOST_ID}/T", None, id="no-confstr-answer"),
-            pytest.param(
-                f"/var/folders/{_HOST_ID}/T/tmpk3x9q2zw", _HOST_ID, id="nested-random-tmpdir"
-            ),
+            pytest.param(f"/var/folders/{_HOST_ID}/T", id="no-confstr-answer"),
+            pytest.param(f"/var/folders/{_HOST_ID}/T/tmpk3x9q2zw", id="nested-random-tmpdir"),
         ],
     )
-    def test_spool_path_reaches_the_model_byte_exact(self, monkeypatch, root, host_id):
+    def test_spool_path_reaches_the_model_byte_exact(self, root):
         from kiro_crew.computer_use import policy
 
-        self._as_host(monkeypatch, host_id)
         path = f"{root}/{self._LEAF}"
-        assert policy.redact_result(f"Screenshot: {path}") != f"Screenshot: {path}", (
-            "redaction now keeps this spool path intact; the append-after-redaction "
-            "order in render_tree may be retirable"
-        )
+        # A macOS per-user temp directory is an Identifier with the structured detectors on.
+        assert policy.redact_result(f"Screenshot: {path}") == f"Screenshot: {path}"
 
         text = render.render_tree(self._snap(path), text_limit=DEFAULT_TEXT_LIMIT)
         assert f"Screenshot: {path}\n" in text
         # The order only spares our own note: the tree body is still redacted.
-        assert FAKE_CREDENTIAL_FIXTURE not in text
+        assert self._SECRET not in text
         assert "REDACTED" in text

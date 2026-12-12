@@ -8,6 +8,7 @@ stub the import and the pip spawn — no real installs, no network.
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import subprocess
 from configparser import ConfigParser
@@ -54,9 +55,7 @@ def _fail_then_succeed(calls: list[str], sentinel):
 def test_happy_path_never_spawns_pip(monkeypatch):
     ran: list[str] = []
     monkeypatch.setattr(_bootstrap, "_import_cli", lambda: lambda: ran.append("cli"))
-    monkeypatch.setattr(
-        _bootstrap, "_self_heal", lambda missing: pytest.fail("heal must not run")
-    )
+    monkeypatch.setattr(_bootstrap, "_self_heal", lambda missing: pytest.fail("heal must not run"))
     _bootstrap.main()
     assert ran == ["cli"]
 
@@ -126,6 +125,47 @@ def test_slim_mcp_start_heals_a_missing_dep_and_retries(monkeypatch):
     assert ran == ["server"]
 
 
+def test_module_entry_heals_a_slim_mcp_start_too(monkeypatch):
+    """``python -OO -m kiro_crew mcp-<x>`` (how the gateway launches its chat
+    servers) heals a stale install exactly as the console script does."""
+    import runpy
+    import sys
+
+    from kiro_crew import (
+        _llama_lib_path,
+        _ssl_compat,
+        desktop_stdio,
+        inherited_signal_ignores,
+        mcp_entry,
+        platform_compat,
+        stdlib_shadow,
+    )
+
+    for mod, name in (
+        (desktop_stdio, "redirect_desktop_stdio"),
+        (platform_compat, "ensure_utf8_console"),
+        (_ssl_compat, "_ensure_ssl_certs"),
+        (_llama_lib_path, "drop_inherited_lib_path"),
+        (inherited_signal_ignores, "release_inherited_ignores"),
+        (stdlib_shadow, "refuse_if_stdlib_shadowed"),
+    ):
+        if hasattr(mod, name):
+            monkeypatch.setattr(mod, name, lambda: None)
+    calls: list[str] = []
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "argv", ["-m", "mcp-guide"])
+    load = _fail_then_succeed(calls, lambda: ran.append("server"))
+    monkeypatch.setattr(mcp_entry, "slim_server", lambda argv: load())
+    monkeypatch.setattr(
+        _bootstrap, "_self_heal", lambda missing: calls.append(f"heal:{missing}") or True
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_module("kiro_crew.__main__", run_name="__main__")
+    assert exc_info.value.code == 0
+    assert calls == ["import", "heal:defusedxml", "import"]
+    assert ran == ["server"]
+
+
 def test_slim_mcp_start_heal_failure_exits_with_guidance(monkeypatch, capsys):
     from kiro_crew import mcp_entry
 
@@ -145,8 +185,40 @@ def test_non_mcp_argv_takes_the_cli_path(monkeypatch):
     ran: list[str] = []
     monkeypatch.setattr(_bootstrap.sys, "argv", ["kirocrew", "gateway"])
     monkeypatch.setattr(_bootstrap, "_import_cli", lambda: lambda: ran.append("cli"))
-    _bootstrap.main()
+    try:
+        _bootstrap.main()
+    finally:
+        gc.enable()  # `gateway` leaves it off for run() to turn back on after bind
     assert ran == ["cli"]
+
+
+@pytest.mark.parametrize(
+    "argv, gc_on_during_import",
+    [
+        pytest.param(["kirocrew", "gateway"], False, id="gateway"),
+        pytest.param(["kirocrew", "status"], True, id="other-command"),
+    ],
+)
+def test_gateway_imports_the_cli_with_cyclic_gc_off(monkeypatch, argv, gc_on_during_import):
+    """Only ``gateway`` imports its module graph with GC off; boot turns it back on after bind."""
+    seen: list[bool] = []
+
+    def _import():
+        seen.append(gc.isenabled())
+        return lambda: None
+
+    monkeypatch.setattr(_bootstrap.sys, "argv", argv)
+    monkeypatch.setattr(_bootstrap, "_import_cli", _import)
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        _bootstrap.main()
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+    assert seen == [gc_on_during_import]
 
 
 # ── _self_heal ──
@@ -154,9 +226,7 @@ def test_non_mcp_argv_takes_the_cli_path(monkeypatch):
 
 def test_self_heal_refuses_outside_source_checkout(monkeypatch):
     monkeypatch.setattr(_bootstrap, "_source_checkout_root", lambda: None)
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **k: pytest.fail("pip must not run")
-    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("pip must not run"))
     assert _bootstrap._self_heal("defusedxml") is False
 
 
@@ -335,4 +405,6 @@ def test_every_console_script_target_resolves():
             spec = importlib.util.find_spec(module)
         except ModuleNotFoundError:
             spec = None
-        assert spec is not None, f"console script {script.strip()!r} names missing module {module!r}"
+        assert (
+            spec is not None
+        ), f"console script {script.strip()!r} names missing module {module!r}"

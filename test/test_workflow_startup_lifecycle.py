@@ -23,6 +23,7 @@ def _state():
     runner._workflow_initializing = False
     runner._runs = {}
     runner._tasks = {}
+    runner._stop_settles = {}
     runner._start_lock = asyncio.Lock()
     runner._start_ids_in_flight = set()
     return SimpleNamespace(
@@ -293,6 +294,7 @@ async def test_api_only_gateway_forwards_existing_context_builder(monkeypatch):
         slack=None,
         _owner_id="",
         _test_mode=True,
+        _boot_kiro_service=None,
         conv_log=None,
         _schedule_memory_preparation=lambda: None,
         _no_crons=True,

@@ -313,6 +313,8 @@ def test_repeating_the_same_reading_leaves_nothing_to_flush(tmp_path, monkeypatc
     assert writes.call_count == 1
 
     state.broadcast_context_usage("s1", {"slot": "s1", "pct": 11.4})
+    assert state._context_snapshots_dirty is False
+    assert _snapshot(state) == {"pct": 11.4, "model": "claude-opus-5"}
     _flush(state)
 
     assert writes.call_count == 1  # still one — the repeat was a no-op
@@ -451,7 +453,7 @@ def test_overlapping_flushes_cannot_roll_the_file_back(tmp_path, monkeypatch):
     # then buries once released.
     deadline = time.monotonic() + 1.0
     while not completed_payloads and time.monotonic() < deadline:
-        time.sleep(0.01)
+        time.sleep(0.01)  # flake-ok: absence window; a completed payload is the failure signal
 
     release_first_write.set()
     flush_a.join(5)

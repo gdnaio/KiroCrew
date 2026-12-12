@@ -20,6 +20,7 @@ from dev_fleet_app_helpers import _reset_make_live_committed_latch  # noqa: F401
 from dev_fleet_app_helpers import _reset_shutdown_admission_state  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _sweep_staged_sync_tempdirs  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _venv_maps_to_the_synced_checkout  # noqa: F401 - fixture
+from git_maintenance_helpers import git_maintenance_off_entries
 
 import kiro_crew.apps.builtins.dev_fleet.server as mod
 from kiro_crew.apps.builtins.dev_fleet import fleet_state as fleet_state_mod
@@ -33,7 +34,7 @@ from kiro_crew.apps.builtins.dev_fleet import worktree_ops as worktree_ops_mod
 
 def _make_hmac_app():
     app = web.Application(middlewares=[mod.hmac_proxy_middleware])
-    app.router.add_get("/health", mod.api_health)
+    app.router.add_get("/health", mod.api_liveness)
     app.router.add_get("/api/fleet", mod.api_health)  # reuse for HMAC testing
     return app
 
@@ -53,9 +54,7 @@ def test_is_pr_merged():
     assert mod._is_pr_merged({}) is False
 
 
-# =============================================================================
 # Redaction (sync)
-# =============================================================================
 
 
 def test_redact_pr_redacts_strings():
@@ -70,9 +69,7 @@ def test_redact_pr_none():
     assert mod._redact_pr(None) is None
 
 
-# =============================================================================
 # _get_owner_repo retry logic (R35c)
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -120,9 +117,7 @@ async def test_get_owner_repo_retries_on_failure():
         fleet_state_mod._OWNER_REPO_RETRY_AT = 0.0
 
 
-# =============================================================================
 # _discover_worktrees sandbox error (QA finding)
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -233,8 +228,12 @@ async def test_discover_worktrees_git_failure_is_bounded(tmp_path):
     ):
         with pytest.raises(RuntimeError) as exc:
             await mod._discover_worktrees()
-    # bounded: the git portion is clipped to _GIT_ERR_MAX plus the fixed prefix
-    assert len(str(exc.value)) <= mod._GIT_ERR_MAX + 200
+    msg = str(exc.value)
+    # Only git's stderr is clipped. The checkout path is named whole so the
+    # operator can find it, so its length belongs to the host, not the bound.
+    prefix = f"git worktree discovery failed in {repo}: "
+    assert msg.startswith(prefix)
+    assert len(msg) - len(prefix) == mod._GIT_ERR_MAX
 
 
 @pytest.mark.asyncio
@@ -308,9 +307,7 @@ def test_bin_override_var_derivation():
     assert "KIROCREW_DEVFLEET_BIN_GIT" in mod._unresolved_tool_message("git")
 
 
-# =============================================================================
 # HMAC middleware tests
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -415,9 +412,7 @@ async def test_hmac_gateway_signed_no_query_target_passes():
             assert resp.status == 200, await resp.text()
 
 
-# =============================================================================
 # R35(b): worktree removal verdict_oid gate
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -447,9 +442,7 @@ async def test_worktree_remove_refuses_cherry_ahead_at_pinned_oid():
         assert "OID diverged" in result["error"]
 
 
-# =============================================================================
 # Fleet handler catches sandbox RuntimeError
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -502,9 +495,7 @@ async def test_fleet_handler_missing_repo_returns_error_payload():
             assert "KIROCREW_DEVFLEET_REPO" in body["error"]
 
 
-# =============================================================================
 # main-checkout discovery (no invented default path)
-# =============================================================================
 
 
 def _make_checkout(root: Path) -> Path:
@@ -735,8 +726,9 @@ async def test_sync_refuses_a_configured_non_kirocrew_repo():
 
 
 @pytest.mark.asyncio
-async def test_status_refresher_idles_for_a_configured_non_kirocrew_repo():
+async def test_status_refresher_idles_for_a_configured_non_kirocrew_repo(caplog):
     run = AsyncMock(return_value=(0, "", ""))
+    caplog.set_level("INFO", logger="kiro_crew.apps.builtins.dev_fleet.server")
     with (
         patch.object(repository_mod, "MAIN_REPO", "/some/other/repo"),
         patch.object(
@@ -745,6 +737,16 @@ async def test_status_refresher_idles_for_a_configured_non_kirocrew_repo():
         patch.object(runtime_mod, "_run_cmd", new=run),
     ):
         await mod._status_refresher()
+    # The refresher says why it went idle, naming the refused checkout.
+    idle = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "kiro_crew.apps.builtins.dev_fleet.server"
+        and "status refresher idle" in r.getMessage()
+    ]
+    assert idle == [
+        "dev-fleet: status refresher idle — not a Kiro Crew checkout: /some/other/repo ..."
+    ]
     # Returned without fetching: no git ran against the unrelated repository.
     run.assert_not_awaited()
 
@@ -891,9 +893,7 @@ def test_repo_source_hint_offers_both_when_neither_is_set(monkeypatch):
     assert "KIROCREW_DEVFLEET_REPO" in hint and "config.json" in hint
 
 
-# =============================================================================
 # GIT_CONFIG_COUNT env neutralizers
-# =============================================================================
 
 
 def test_git_env_neutralizers_present():
@@ -935,6 +935,19 @@ def test_git_env_neutralizers_present():
     assert n["GIT_CONFIG_COUNT"] == str(pairs), "the count must cover every pinned pair"
     for i in range(pairs):
         assert f"GIT_CONFIG_VALUE_{i}" in n, f"key {i} has no value beside it"
+
+
+def _allowlisted_fixture_git_env() -> dict[str, str]:
+    """The fixture git env of the object-graph test below: the module's allowlist, no global config.
+
+    The allowlist drops the suite's ``GIT_CONFIG_*`` entries, so they are added
+    back to keep auto maintenance off.
+    """
+    env = {k: v for k, v in os.environ.items() if mod._is_safe_env_key(k)}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env.update(git_maintenance_off_entries(env))
+    return env
 
 
 @pytest.mark.skipif(
@@ -987,9 +1000,7 @@ def test_the_neutralizers_answer_from_the_real_object_graph(tmp_path, monkeypatc
     # would fail these fixture commits on their machine and nowhere else.
     # Repository-local config still applies, which is what the identity below is
     # set through.
-    base_env = {k: v for k, v in os.environ.items() if mod._is_safe_env_key(k)}
-    base_env["GIT_CONFIG_GLOBAL"] = os.devnull
-    base_env["GIT_CONFIG_SYSTEM"] = os.devnull
+    base_env = _allowlisted_fixture_git_env()
 
     def run(*args, env=None):
         # ``cwd=repo`` alongside ``-C repo``: the location is pinned twice on
@@ -1033,9 +1044,15 @@ def test_the_neutralizers_answer_from_the_real_object_graph(tmp_path, monkeypatc
     assert list(decoy.iterdir()) == [], "an inherited GIT_DIR retargeted the fixture"
 
 
-# =============================================================================
 # _audited decorator exists and is applied
-# =============================================================================
+
+
+def test_the_object_graph_test_carries_its_git_skip():
+    # A mark on a plain helper is inert, so the skip must sit on the test: on a
+    # host with no git it would otherwise raise TypeError instead of skipping.
+    marks = getattr(test_the_neutralizers_answer_from_the_real_object_graph, "pytestmark", [])
+    assert [mark.name for mark in marks] == ["skipif"]
+    assert not hasattr(_allowlisted_fixture_git_env, "pytestmark")
 
 
 def test_audited_decorator_applied_to_mutations():
@@ -1060,9 +1077,7 @@ def test_audited_decorator_applied_to_mutations():
         assert inspect.iscoroutinefunction(fn), f"{name} is not async"
 
 
-# =============================================================================
 # create_app / main structure
-# =============================================================================
 
 
 def test_create_app_returns_aiohttp_application():
@@ -1094,26 +1109,33 @@ def test_backend_spawn_env_includes_kirocrew_home(monkeypatch):
     assert "KIROCREW_HOME" not in registry.minimal_env()
 
 
-def test_backend_spawn_env_passes_project_dir(monkeypatch):
+def test_backend_spawn_env_passes_project_dir(monkeypatch, tmp_path):
     """KIROCREW_PROJECT_DIR is a platform var like KIROCREW_HOME — backends
     (e.g. dev-fleet worktree discovery) need the gateway's source checkout."""
     import inspect
 
     import kiro_crew.apps.backend as backend_mod
+    from kiro_crew.apps.backend_settings_env import backend_settings_env
 
     src = inspect.getsource(backend_mod)
     assert "KIROCREW_HOME=str(config_dir())" in src
-    assert '"KIROCREW_PROJECT_DIR"' in src
+    # The spawn adds the settings its owner names, the project checkout among them.
+    assert "backend_settings_env()" in src
+    checkout = str(tmp_path / "checkout")
+    monkeypatch.setenv("KIROCREW_PROJECT_DIR", checkout)
+    assert backend_settings_env()["KIROCREW_PROJECT_DIR"] == checkout
 
 
 def test_app_secret_loader_does_not_cache_empty(monkeypatch, tmp_path):
-    """A missing secret must NOT be cached: it may be provisioned after the
-    backend starts (install race). Empty-cache would 401 forever."""
+    """A missing secret must NOT be cached, and the secret comes only from the
+    spawn env the gateway sets, never from a file in the app's folder."""
     monkeypatch.setattr(http_api_mod, "_APP_SECRET", None)
     monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
-    assert mod._load_app_secret() == ""
-    assert mod._APP_SECRET is None  # emptiness NOT latched
+    monkeypatch.delenv("KIROCREW_PROXY_SECRET", raising=False)
     sdir = tmp_path / "apps" / mod.APP_NAME
     sdir.mkdir(parents=True)
-    (sdir / ".app_secret").write_text("s3cr3t\n")
+    (sdir / ".app_secret").write_text("planted\n")
+    assert mod._load_app_secret() == ""
+    assert mod._APP_SECRET is None  # emptiness NOT latched
+    monkeypatch.setenv("KIROCREW_PROXY_SECRET", "s3cr3t")
     assert mod._load_app_secret() == "s3cr3t"  # picked up on retry

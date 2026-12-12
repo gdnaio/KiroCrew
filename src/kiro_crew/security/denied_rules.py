@@ -1,7 +1,8 @@
 """The built-in denied-command catalog, its linear matcher and the evaluator seam.
 
-The catalog is the configurable tier: every row is DEFAULT-ON, user-disableable
-from the security settings surface, and force-pinnable by a governance policy.
+The default catalog is configurable: its rows are DEFAULT-OFF, turned on by the
+owner from the security settings surface, and force-pinnable by a governance policy.
+Separate pin-only compatibility rows are enforced and displayed only when pinned.
 That makes it the opposite of the keystone in ``paths`` -- a row here can be
 turned off, so nothing that must always hold may live here alone.
 
@@ -43,12 +44,13 @@ import re
 import sys as _sys
 from typing import TYPE_CHECKING
 
-from .denied_rules_catalog import BUILTIN_DENIED_RULES, DeniedCommandRule
+from .denied_rules_catalog import BUILTIN_DENIED_RULES, PIN_ONLY_DENIED_RULES, DeniedCommandRule
 from .denied_rules_tables import (  # noqa: F401
     _GIT_PUBLISH_FLOOR_BY_ID,
     _GIT_PUBLISH_FLOOR_NOTES,
     _GIT_PUBLISH_RULE_PATTERNS,
     _GIT_PUBLISH_UNGATED,
+    _GRANTS_ARGV_PATTERN,
     _INTERPRETER_RULE_PATTERNS,
     _LITERAL_CONCAT_RE,
     _RULE_ID_BY_PATTERN,
@@ -57,6 +59,7 @@ from .denied_rules_tables import (  # noqa: F401
     _SELF_PROTECTION_FLOOR_NOTES,
     _SELF_PROTECTION_FLOOR_PATTERNS,
     BUILTIN_DENY_PATTERNS,
+    _grants_argv_hit,
 )
 from .diagnostics import RefusalDiagnostic, annotate_refusal, refusal_diagnostic
 from .shell_normalizer import _SHELL_ACTIVE_CHARS
@@ -94,6 +97,33 @@ _LEGACY_RULE_ID_BY_PATTERN: dict[str, str] = {
     # against an older catalog pins; the row itself is anchored to the command
     # token (``_NETCAT_EXEC_PATTERN``) and stays force-pinnable under that pin.
     "nc -e.*": "reverse-shell-nc",
+    # Prior spellings of the three ``pipe-to-shell`` rows, without the ``\b`` after the
+    # shell's name; a policy written against an older catalog pins them.
+    "curl .* \\| bash": "pipe-to-shell-curl-bash",
+    "curl .* \\| sh": "pipe-to-shell-curl-sh",
+    "wget .* \\| bash": "pipe-to-shell-wget-bash",
+    # Prior spellings of the two interpreter-payload rows, with ``(?:\w+\.)?`` before
+    # their call names; a policy written against an older catalog pins them.
+    (
+        "(?:['\"][\\w.:/\\\\-]*kiro[-.]?crew[\\w.]*['\"]"
+        "[\\s,\\[\\]\\(\\)+*'\"=\\w-]*['\"]token['\"]"
+        "|(?:os\\.system|os\\.popen|os\\.exec\\w*|(?:asyncio\\.)?create_subprocess_\\w*"
+        "|(?:\\w+\\.)?(?:run|call|check_call|check_output|popen|Popen|getoutput|getstatusoutput)"
+        "|commands\\.getoutput|popen\\d?|system|shell_exec|passthru|proc_open"
+        "|child_process\\.exec\\w*|exec\\w*sync|spawn\\w*|kernel\\.system|io\\.popen)"
+        "\\s*\\(?\\s*[a-z]{0,2}['\"][^'\"]*\\b(?:kiro[-.]?crew|irocrew)\\b[^'\"]*\\btoken\\b)"
+    ): "credential-exfil-kirocrew-token-argv",
+    (
+        "(?:(?:os\\.system|os\\.popen|os\\.exec\\w*|(?:asyncio\\.)?create_subprocess_\\w*"
+        "|(?:\\w+\\.)?(?:run|call|check_call|check_output|popen|Popen|getoutput|getstatusoutput)"
+        "|commands\\.getoutput|popen\\d?|system|shell_exec|passthru|proc_open"
+        "|child_process\\.exec\\w*|exec\\w*sync|spawn\\w*|kernel\\.system|io\\.popen)"
+        "(?:\\s*\\(?\\s*[a-z]{0,2}['\"][^'\"]*\\b(?:pkill|killall)\\b"
+        "[^'\"]*\\b(?:kiro[-.]?crew|irocrew)\\b"
+        "|[\\s\\(\\[]*['\"][\\w.:/\\\\-]*(?:pkill|killall)['\"]"
+        "[\\s,\\[\\]\\(\\)+*'\"=\\w-]*['\"][^'\"]*(?:kiro[-.]?crew|irocrew))"
+        "|(?:os\\.kill(?:pg)?|process\\.kill|\\bkillpg)\\s*\\([^)]*irocrew)"
+    ): "self-protection-kill-interpreter",
 }
 
 
@@ -180,6 +210,22 @@ def pinned_builtin_command_ids() -> set[str]:
         return set()
 
 
+def unloadable_profile_pin_ids() -> set[str]:
+    """Every pin-only row id while a governance profile could not be loaded.
+
+    Such a profile may pin those rows, and a lost bind leaves no surface to
+    enforce them, so they are refused everywhere until it loads. Empty otherwise;
+    an error fails closed.
+    """
+    try:
+        from kiro_crew.platform.governance_profiles import profile_load_failed
+
+        failed = profile_load_failed()
+    except Exception:
+        failed = True
+    return {rule.id for rule in PIN_ONLY_DENIED_RULES} if failed else set()
+
+
 def pinned_builtin_command_ids_for_snapshot() -> set[str]:
     """Built-in rule ids pinned by the ceiling OR by ANY loaded profile.
 
@@ -211,7 +257,34 @@ def pinned_builtin_command_ids_for_snapshot() -> set[str]:
         ids |= _resolved_pin_ids(all_profile_pinned_commands(), "profile-pin")
     except Exception:
         pass
-    return ids
+    return ids | unloadable_profile_pin_ids()
+
+
+class EffectiveDenied(list[str]):
+    """The effective regex-tier deny list, plus which entries are shipped.
+
+    ``shipped`` holds the patterns present only because a shipped rule is enabled
+    or pinned, never one the operator also authored. Pattern text is not
+    provenance: an operator rule typed identical to a shipped one gets no
+    shipped-only narrowing. A plain list records nothing, so it narrows nothing.
+    """
+
+    def __init__(self, patterns: "Iterable[str]", shipped: "Iterable[str]") -> None:
+        super().__init__(patterns)
+        self.shipped: frozenset[str] = frozenset(shipped)
+
+
+def owner_enabled_rule_ids(
+    enabled_ids: "Iterable[str]", disabled_ids: "Iterable[str]", disable_all: bool
+) -> frozenset[str]:
+    """The rule ids the owner turned on: in ``enabled_ids``, not in ``disabled_ids``.
+
+    Empty while ``disable_all`` is set. Governance pins and the floors are not part
+    of it; :func:`compute_effective_denied` adds the pins.
+    """
+    if disable_all:
+        return frozenset()
+    return frozenset(enabled_ids) - frozenset(disabled_ids)
 
 
 def compute_effective_denied(
@@ -220,31 +293,97 @@ def compute_effective_denied(
     disable_all: bool,
     user_added: "Iterable[str]",
     governance_pins: "Iterable[str]",
+    *,
+    enabled_ids: "Iterable[str] | None" = None,
 ) -> list[str]:
     """Resolve the effective regex-tier deny list (pure, deterministic).
 
     Returns the ordered, de-duplicated list of REGEX strings to enforce:
 
     1. For each rule in ``rules`` (input order), include ``rule.pattern`` if
-       ``(not disable_all and rule.id not in disabled_ids) or rule.id in
-       governance_pins``.  A governance pin re-adds a rule even when the user
-       individually disabled it OR set disable-all — tightest-wins: an
-       enterprise pin cannot be opted out.
-    2. Append every entry of ``user_added`` verbatim (the user's own regexes).
-    3. De-duplicate preserving first-seen order.
+       ``rule.id`` is on (:func:`owner_enabled_rule_ids`: in ``enabled_ids``, not
+       in ``disabled_ids``, and ``disable_all`` false) or ``rule.id in
+       governance_pins``. A governance pin adds a rule even when the owner left it
+       off, disabled it or set disable-all (tightest-wins): an enterprise pin
+       cannot be opted out.
 
-    No I/O, no config reads, no globals mutated — callers (the hooks gate) own
-    where ``disabled_ids`` / ``disable_all`` / ``user_added`` / ``governance_pins``
-    come from.
+       ``enabled_ids`` is the owner's opt-in list. Every built-in rule ships off,
+       so a caller that resolves keystone state passes that list, empty when the
+       owner turned nothing on (``resolve_effective_denied_regexes``,
+       :func:`default_effective_denied`, computer-use typed text). ``None`` is the
+       arithmetic over the rule list the caller chose itself, every rule in
+       ``rules`` taken as turned on: what :func:`catalog_effective_denied` and a
+       test of one row use.
+    2. Include a pin-only compatibility row when its id is in ``governance_pins``
+       or the owner turned it on (in ``enabled_ids``, under the same
+       ``disabled_ids`` / ``disable_all`` rule as step 1). Settings lists such a
+       row while a governance profile pins it, so an owner's opt-in there must
+       hold in every session, not only in sessions bound to that profile. A
+       pin-only row nobody pinned or turned on stays off; with ``enabled_ids``
+       ``None`` only the ids in ``rules`` count as turned on, so none is added.
+    3. Append every entry of ``user_added`` verbatim (the user's own regexes).
+    4. De-duplicate preserving first-seen order.
+
+    The result is an :class:`EffectiveDenied` recording which entries came only
+    from steps 1 and 2, so a caller that passes it on passes their provenance too.
+
+    No I/O, no config reads, no globals mutated: callers (the hooks gate) own
+    where ``enabled_ids`` / ``disabled_ids`` / ``disable_all`` / ``user_added`` /
+    ``governance_pins`` come from.
     """
-    disabled = set(disabled_ids)
+    on = owner_enabled_rule_ids(
+        [r.id for r in rules] if enabled_ids is None else enabled_ids, disabled_ids, disable_all
+    )
     pins = set(governance_pins)
-    out: list[str] = []
+    shipped: list[str] = []
     for rule in rules:
-        if (not disable_all and rule.id not in disabled) or rule.id in pins:
-            out.append(rule.pattern)
-    out.extend(user_added)
-    return list(dict.fromkeys(out))
+        if rule.id in on or rule.id in pins:
+            shipped.append(rule.pattern)
+    shipped.extend(
+        rule.pattern for rule in PIN_ONLY_DENIED_RULES if rule.id in pins or rule.id in on
+    )
+    authored = list(user_added)
+    own = set(authored)
+    return EffectiveDenied(dict.fromkeys(shipped + authored), (p for p in shipped if p not in own))
+
+
+def _pins_in_force() -> set[str]:
+    """The active ceiling's pins plus every pin-only row while a profile failed to load.
+
+    A pin failure resolves to no ceiling pins, never to an error.
+    """
+    try:
+        pins = pinned_builtin_command_ids()
+    except Exception:
+        pins = set()
+    return pins | unloadable_profile_pin_ids()
+
+
+def default_effective_denied(*, enabled_ids: "Iterable[str]" = ()) -> list[str]:
+    """The set for a caller with no keystone state: the pinned rows only.
+
+    Every built-in row ships off, so the default is the rows the active ceiling pins
+    (an in-memory read) plus every pin-only row while a profile could not be loaded
+    (``unloadable_profile_pin_ids``, which re-stats the profiles dir only off the
+    event loop). *enabled_ids* adds rows an owner turned on when the caller has
+    read them. A pin failure keeps that set: it never drops a row the owner
+    turned on, and never turns a row on that the owner did not.
+    """
+    return compute_effective_denied(
+        BUILTIN_DENIED_RULES, (), False, (), _pins_in_force(), enabled_ids=enabled_ids
+    )
+
+
+def catalog_effective_denied() -> list[str]:
+    """Every default catalog row plus the pins in force.
+
+    What :func:`is_denied` judges against when its caller passes no set, which makes
+    it the catalog's own reading of a command: whether ANY shipped row matches it.
+    No gate that enforces a command passes no set; each passes the effective set
+    its keystone state resolves to (built-ins off unless turned on), or
+    :func:`default_effective_denied` when it has none.
+    """
+    return compute_effective_denied(BUILTIN_DENIED_RULES, (), False, (), _pins_in_force())
 
 
 def enabled_rule_ids(denied_regexes: "list[str] | None") -> "frozenset[str] | None":
@@ -255,8 +394,9 @@ def enabled_rule_ids(denied_regexes: "list[str] | None") -> "frozenset[str] | No
     holds the effective set as patterns. This is the one translation, done once
     per tool call.
 
-    ``None`` in, ``None`` out — and ``None`` means "all enabled" to every consumer,
-    so the fail-closed default survives the round trip. A pattern with no catalog
+    ``None`` in, ``None`` out — and ``None`` means "all enabled" to every consumer
+    (the catalog's own reading, as ``is_denied`` with no set). A gate that enforces
+    a command passes its resolved set, never ``None``. A pattern with no catalog
     id (a user-added regex) contributes nothing, which is correct: those rules have
     no always-on branch to gate.
     """
@@ -266,12 +406,16 @@ def enabled_rule_ids(denied_regexes: "list[str] | None") -> "frozenset[str] | No
     return frozenset(rid for rid in ids if rid is not None)
 
 
-def builtin_denied_rules() -> list[dict]:
-    """Return the built-in rule catalog as plain dicts for API serialization.
+def builtin_denied_rules(governance_pins: "Iterable[str]" = ()) -> list[dict]:
+    """Serialize default rows plus compatibility rows named by explicit pin ids.
 
-    Each entry has exactly ``{id, pattern, category, description}``.  Handlers
-    consume this so they never need to import the ``DeniedCommandRule`` dataclass.
+    Each entry has exactly ``{id, pattern, category, description}``. This is
+    pure: callers resolve ceiling/profile pins off the event loop and pass them
+    explicitly. Without pins, only the default rows are returned (each ships off;
+    the snapshot says which are on).
     """
+    pins = set(governance_pins)
+    visible = [*BUILTIN_DENIED_RULES, *(r for r in PIN_ONLY_DENIED_RULES if r.id in pins)]
     return [
         {
             "id": r.id,
@@ -279,7 +423,7 @@ def builtin_denied_rules() -> list[dict]:
             "category": r.category,
             "description": r.description,
         }
-        for r in BUILTIN_DENIED_RULES
+        for r in visible
     ]
 
 
@@ -288,20 +432,24 @@ def edition_denied_rules() -> list[DeniedCommandRule]:
 
     Reads ``current_context().denied_rules.denied_rules()`` (the
     ``DeniedRuleProvider`` seam) and returns only entries safe to union into the
-    DISABLEABLE regex tier.  Unlike the ``SecurityOverlay`` floor these rules ARE
-    user-disableable — the whole point of the seam — so they are resolved by
-    ``compute_effective_denied`` exactly like a built-in and honour
-    ``disabled_ids`` / ``disable_all``.
+    TOGGLEABLE regex tier.  Unlike the ``SecurityOverlay`` floor these rules are
+    the owner's to turn on and off — the whole point of the seam — so they are
+    resolved by ``compute_effective_denied`` exactly like a built-in: off until
+    ``enabled_ids`` names them, and ``disabled_ids`` / ``disable_all`` still win.
 
     Rejected (skipped with a warning, never raised):
 
     * a non-:class:`DeniedCommandRule` entry, or one with a blank ``id`` /
       ``pattern`` — there would be nothing to key an opt-out on;
-    * an ``id`` colliding with a BUILT-IN rule id — ``disabled_ids`` is one flat
+    * an ``id`` colliding with a BUILT-IN rule id — ``enabled_ids`` is one flat
       set, so a collision would make one rule's toggle silently move the other.
       The built-in wins, mirroring the ADD-only de-dupe the skill-discovery seam
       uses for provider names;
     * a duplicate ``id`` within the edition's own list (first occurrence wins).
+
+    A kept entry's ``note`` is carried through as text. It is not checked here,
+    because it never takes part in matching; :mod:`kiro_crew.deny_guidance`, which
+    renders it, drops a note it cannot show safely.
 
     Fail-soft: an ungoverned/standalone host, a provider that does not implement the
     protocol, or one that raises all yield ``[]`` — the built-in catalog stands on
@@ -378,6 +526,7 @@ def edition_denied_rules() -> list[DeniedCommandRule]:
                 pattern=pattern,
                 category=str(getattr(rule, "category", "") or "edition"),
                 description=str(getattr(rule, "description", "") or ""),
+                note=str(getattr(rule, "note", "") or ""),
             )
         )
     return out
@@ -523,68 +672,10 @@ _DENY_EXCEPTIONS: dict[str, list[str]] = {
     "rm -rf ~.*": list(_INERT_SEARCH_GLOBS),
 }
 
-
-# ── Permission-verb rules that an INERT MENTION may narrow (argv-structural) ──
-#
-# The rules below are the ``chmod``/``chown`` rows -- most naming a system
-# path, one naming the world-writable mode.  They are authored as
-# ``<verb>.*<target>.*`` and evaluated with ``re.search`` over
-# the WHOLE command text, which cannot tell a verb in PROGRAM position from the
-# same word handed to a search tool as a pattern.  So an ordinary audit of these
-# very rules is refused:
-#
-#     git show origin/main:src/x.py | grep -nE 'chmod|chown|/etc/' | head -50
-#     grep -rnE 'os\.chown|/etc/cron' src/ 2>/dev/null | head -60
-#     grep -n 'chmod 777' src/kiro_crew/security/denied_rules.py
-#
-# Neither changes a permission.  Denying them prevents nothing (the same search
-# completes by spelling the verb some other way) and surfaces to the agent as
-# ``User denied tool execution``, indistinguishable from a human cancelling.
-#
-# ``_DENY_EXCEPTIONS`` cannot reach these.  It is a TEXT glob gated by
-# :func:`_exception_eligible`, which requires the view to hold no shell-active
-# character at all -- and both commands above carry ``|`` or ``>``.  Widening
-# that glob table is the wrong instrument twice over: a glob cannot express
-# "this word sits at an argument position", and relaxing
-# ``_exception_eligible`` would relax it for the ``rm`` carve-out too.
-#
-# The narrowing therefore lives at the ARGV layer
-# (:func:`~.perm_verb_mention._perm_verb_mention_only`) and is consulted ONLY
-# for the patterns named here, so no other rule's behaviour can change.
-#
-# Derived, never hand-listed: the catalog is the single source of truth for
-# which rows exist, and a hand-maintained copy of those regex literals would
-# silently stop covering a row that is renamed or added.  The selector is
-# "``local-destructive`` row whose pattern BEGINS with a permission verb".
-#
-# It is deliberately blind to what the row matches AFTER the verb.  An earlier
-# revision of this selector required a rooted path, which excluded the mode row
-# and left an ordinary search for that very rule denied.  The mode row's own
-# pattern is also under revision to admit flag spellings, so a selector keyed on
-# the pattern's TAIL would drop the row on that rebase with no test noticing.
-# The verb anchor is the one part a row cannot change and still be the same rule.
-_PERM_VERB_RULE_RE = re.compile(r"^(ch(?:mod|own|grp))\b")
-
-_PERM_VERB_MENTION_RULES: tuple[DeniedCommandRule, ...] = tuple(
-    rule
-    for rule in BUILTIN_DENIED_RULES
-    if rule.category == "local-destructive" and _PERM_VERB_RULE_RE.match(rule.pattern)
-)
-
-#: Patterns whose deny an inert mention may narrow.  Membership is checked by
-#: ``is_denied`` before the argv predicate is consulted at all.
-_PERM_VERB_MENTION_PATTERNS: frozenset[str] = frozenset(
-    rule.pattern for rule in _PERM_VERB_MENTION_RULES
-)
-
-#: The verbs those rules are anchored on, taken from the same match.  The argv
-#: predicate looks for exactly these words, so a catalog row for a new verb
-#: brings its own vocabulary with it.
-_PERM_VERB_MENTION_VERBS: frozenset[str] = frozenset(
-    match.group(1)
-    for match in (_PERM_VERB_RULE_RE.match(rule.pattern) for rule in _PERM_VERB_MENTION_RULES)
-    if match is not None
-)
+# The ``chmod``/``chown`` and ``dd`` rows are matched on argv, not as regexes: see
+# :mod:`~.argv_rules`. As text they could not tell a verb that runs from the same
+# word in another command's arguments (``grep -n 'chmod 777' f``) or a path that
+# belongs to another command (``chmod +x a && ls /usr/lib``).
 
 
 # ── ReDoS mitigation for the regex deny tier ──
@@ -1130,9 +1221,12 @@ class _DenyMatcher:
     (``re.error``) is likewise disabled so one bad rule cannot wedge the gate.
     """
 
-    __slots__ = ("_frag_res", "_whole_re", "_bounded", "_disabled")
+    __slots__ = ("_frag_res", "_whole_re", "_bounded", "_disabled", "_grants_argv")
 
     def __init__(self, pattern: str) -> None:
+        # The grants row is matched in code, and its pattern never matches as a
+        # regex: see ``denied_rules_tables._grants_argv_hit``.
+        self._grants_argv = pattern == _GRANTS_ARGV_PATTERN
         self._frag_res: "list[re.Pattern[str]]" = []
         self._whole_re: "re.Pattern[str] | None" = None
         self._bounded = False
@@ -1192,6 +1286,8 @@ class _DenyMatcher:
     def match(self, text: str) -> bool:
         if self._disabled:
             return False
+        if self._grants_argv:
+            return _grants_argv_hit(text)
         if self._bounded:
             if self._whole_re is None:
                 return False
@@ -1384,29 +1480,30 @@ def _deny_reason(
 # Block: declare -p AWS_SECRET*, env | grep AWS_, printenv AWS_,
 #         awk 'ENVIRON["AWS_*"]', export -p | grep AWS_
 
-_ENV_CRED_PATTERNS: list[re.Pattern[str]] = [
+# Keyed by the rule id a refusal's diagnostic line names; these rules have no catalog row.
+_ENV_CRED_PATTERNS: dict[str, re.Pattern[str]] = {
     # declare -p AWS_SECRET_ACCESS_KEY / declare -p AWS_SESSION_TOKEN
-    re.compile(
+    "keystone-env-cred-declare": re.compile(
         r"declare\s+(?:-[a-zA-Z]+\s+)*-?p\s+AWS_(?:SECRET|SESSION|SECURITY)",
         re.IGNORECASE,
     ),
     # echo $AWS_SECRET* / echo ${AWS_SECRET*}
-    re.compile(
+    "keystone-env-cred-echo": re.compile(
         r"(?:echo|printf|cat)\s+.*\$\{?AWS_(?:SECRET|SESSION|SECURITY)",
         re.IGNORECASE,
     ),
     # awk ENVIRON["AWS_SECRET*"] / awk ENVIRON["AWS_SESSION*"]
-    re.compile(
+    "keystone-env-cred-awk-environ": re.compile(
         r"awk\s+.*ENVIRON\s*\[\s*[\"']AWS_(?:SECRET|SESSION|SECURITY)",
         re.IGNORECASE,
     ),
     # python/ruby/node reading os.environ for AWS secrets
-    re.compile(
+    "keystone-env-cred-interpreter": re.compile(
         r"(?:python|ruby|node|perl)\S*\s+.*(?:os\.environ|ENV|process\.env)"
         r".*AWS_(?:SECRET|SESSION|SECURITY)",
         re.IGNORECASE,
     ),
-]
+}
 
 # Two intents this tier and the deny catalog express identically: an environment
 # dump piped through grep/awk/sed for AWS variables, and ``printenv`` naming a
@@ -1438,7 +1535,7 @@ _ENV_CRED_DENIAL_REASON = "Blocked: command reads AWS credentials from environme
 def _check_env_credential_access(command: str) -> str | None:
     """Detect attempts to read AWS credentials from environment variables.
 
-    Returns denial reason if env credential access detected, None otherwise.
+    Returns the refusal, its last line naming the rule that fired, or None.
 
     The shared rules run through the same ``_deny_matcher`` the catalog tier uses,
     not a raw ``re.search``. Sharing the regex TEXT alone is not enough: this tier
@@ -1451,10 +1548,12 @@ def _check_env_credential_access(command: str) -> str | None:
     """
     for rule in _ENV_CRED_SHARED_RULES:
         if _deny_matcher(rule.pattern).match(command):
-            return _ENV_CRED_DENIAL_REASON
-    for pattern in _ENV_CRED_PATTERNS:
-        if pattern.search(command):
-            return _ENV_CRED_DENIAL_REASON
+            diagnostic = refusal_diagnostic(rule.id, "env-credential", command)
+            return annotate_refusal(_ENV_CRED_DENIAL_REASON, diagnostic)
+    for rule_id, pattern in _ENV_CRED_PATTERNS.items():
+        if match := pattern.search(command):
+            diagnostic = refusal_diagnostic(rule_id, "env-credential", command, match.span())
+            return annotate_refusal(_ENV_CRED_DENIAL_REASON, diagnostic)
     return None
 
 
@@ -1500,8 +1599,33 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _GIT_PUBLISH_RULE_CATEGORY,
         _GIT_PUBLISH_RULES,
         _GIT_PUBLISH_UNGATED_RULE_IDS,
+        _GRANTS_EXEC_OWNER_RE,
+        _GRANTS_EXEC_RE,
+        _GRANTS_GAP_RE,
+        _GRANTS_LETTER_RE,
+        _GRANTS_NAME_CORE_RE,
+        _GRANTS_NAME_HEAD_RE,
+        _GRANTS_NAME_TAIL_RE,
+        _GRANTS_SINK_FIXED_MAX,
+        _GRANTS_SINK_FIXED_RE,
+        _GRANTS_SINK_NAME_RE,
+        _GRANTS_SINK_PAREN_RE,
+        _GRANTS_SINK_VERB_RE,
+        _GRANTS_SINK_WORD_RE,
+        _GRANTS_SPACE_RE,
+        _GRANTS_SPAWN_RE,
+        _GRANTS_SYNC_RE,
+        _GRANTS_VERB_RE,
+        _GRANTS_WORD_CHAR_RE,
+        _GRANTS_WORD_RE,
         _INTERPRETER_RULE_IDS,
+        _QUOTE_RE,
         _SELF_PROTECTION_FLOOR_RULE_IDS,
         _SELF_PROTECTION_UNGATED_FLOOR_IDS,
+        _grants_argv_literal_hit,
+        _grants_sink_string_hit,
+        _is_quoted_name,
+        _sink_ends_at,
+        _sink_opens,
         floor_enforced_builtin_command_ids,
     )

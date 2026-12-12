@@ -31,6 +31,7 @@ from kiro_crew.computer_use import enable_state
 from kiro_crew.computer_use import service as service_mod
 from kiro_crew.computer_use import tools as tools_mod
 from kiro_crew.computer_use.backend import (
+    UNKNOWN_PLATFORM_REASON,
     UnsupportedBackend,
     register_computer_use_backend,
     reset_shared_backend,
@@ -41,6 +42,7 @@ from kiro_crew.computer_use.types import (
     ERROR_PREFIX,
     PERMISSION_UNSUPPORTED,
     PLATFORM_LINUX,
+    PLATFORM_UNSUPPORTED,
     STATE_KEY_ENABLED,
     ComputerUseUnsupported,
 )
@@ -57,9 +59,6 @@ _MODULE_NAMES = tuple(
 )
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Import safety
-# ──────────────────────────────────────────────────────────────────────────
 class TestImportSafety:
     @pytest.mark.parametrize("module_name", _MODULE_NAMES)
     def test_every_module_imports_on_any_platform(self, module_name):
@@ -122,7 +121,7 @@ class TestImportSafety:
             macos_ffi.frameworks()
 
     def test_package_contains_no_subprocess_spawn(self):
-        """No spawn node in the package, with THREE audited exceptions.
+        """No spawn node in the package, with FOUR audited exceptions.
 
         The in-process ImageIO capture replaced the only ``screencapture``
         shell-out, so nothing in the observation/input path shells out — and a
@@ -143,10 +142,16 @@ class TestImportSafety:
         an OS catalog and then verified — which the sibling tests here and in
         ``test_computer_use_launch.py`` pin structurally. Each also carries a
         ``BENIGN_SPAWNS`` entry in ``test_spawn_audit.py`` with the same reasoning.
+
+        ``launch_linux.py`` is the same verb on Linux, under either driver. Its argv
+        is the Exec line of a root-owned desktop entry, resolved to a root-owned
+        program with every field code removed; the agent supplies only the name that
+        selects the entry. ``test_computer_use_launch_linux.py`` pins that argv, and
+        it carries the same ``BENIGN_SPAWNS`` entry.
         """
         # ``os.system`` / ``os.popen`` invoke a SHELL and are forbidden everywhere in
         # the package, exceptions included — there is no legitimate use for either.
-        spawn_exempt = {"overlay.py", "launch_windows.py", "launch_macos.py"}
+        spawn_exempt = {"overlay.py", "launch_windows.py", "launch_macos.py", "launch_linux.py"}
         offenders: list[str] = []
         for path in sorted(_PACKAGE_ROOT.glob("*.py")):
             source = path.read_text(encoding="utf-8")
@@ -207,21 +212,21 @@ class TestImportSafety:
         assert argvs == ["platform_compat.isolated_python_argv('-P', '-m', OVERLAY_MODULE)"], argvs
 
 
-# ──────────────────────────────────────────────────────────────────────────
 # Refusals with no driver
-# ──────────────────────────────────────────────────────────────────────────
 @pytest.fixture
 def unsupported_backend(monkeypatch):
     """Pin the process to a driverless platform and install its backend.
 
-    LINUX is the driverless platform: Windows has a read-path driver, so pointing
-    this fixture there would assert a refusal the driver does not give. The
-    Windows read path and its per-verb input refusals are covered in
-    ``test_computer_use_windows_driver.py`` instead.
+    An operating system Kiro Crew does not know is the driverless platform: macOS,
+    Windows and Linux each have a driver (Linux runs the upstream driver by default,
+    covered in ``test_computer_use_cua_backend.py``, and its built-in one under
+    ``driver: native``, covered in ``test_computer_use_linux_driver.py``), so
+    pointing this fixture at any of them would assert a refusal no driver gives.
     """
     monkeypatch.setattr(platform_compat, "IS_MACOS", False)
     monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
-    monkeypatch.setattr(platform_compat, "IS_LINUX", True)
+    monkeypatch.setattr(platform_compat, "IS_LINUX", False)
+    monkeypatch.setattr(backend_mod, "_driver_choice", lambda: "native")
     register_computer_use_backend(None)
     reset_shared_backend()
     service_mod.reset_shared_service()
@@ -251,22 +256,22 @@ def enabled_keystone(tmp_path, monkeypatch):
 class TestRefusalsOnUnsupportedPlatform:
     def test_a_driverless_platform_selects_the_shared_unsupported_base(self, unsupported_backend):
         assert isinstance(unsupported_backend, UnsupportedBackend)
-        assert unsupported_backend.platform_id == PLATFORM_LINUX
+        assert unsupported_backend.platform_id == PLATFORM_UNSUPPORTED
 
     def test_status_is_unsupported_with_an_actionable_reason(self, unsupported_backend):
         status = unsupported_backend.status()
         assert status.supported is False
-        # Concrete rather than "not supported": a user should learn what is missing
-        # and a maintainer should find the next implementation step named.
-        assert "AT-SPI" in status.reason
+        # Concrete rather than "not supported": a user should learn what is missing.
+        assert status.reason == UNKNOWN_PLATFORM_REASON
 
-    def test_linux_reason_names_the_wayland_capture_problem(self, monkeypatch):
+    def test_linux_native_selects_the_built_in_driver(self, monkeypatch):
         monkeypatch.setattr(platform_compat, "IS_MACOS", False)
         monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
         monkeypatch.setattr(platform_compat, "IS_LINUX", True)
+        monkeypatch.setattr(backend_mod, "_driver_choice", lambda: "native")
         driver = select_default_backend()
         assert driver.platform_id == PLATFORM_LINUX
-        assert "Wayland" in driver.status().reason
+        assert not isinstance(driver, UnsupportedBackend)
 
     def test_permission_probe_reports_unsupported_not_missing(self, unsupported_backend):
         # "missing" would send the user to a System Settings pane that cannot help.
@@ -299,7 +304,7 @@ class TestRefusalsOnUnsupportedPlatform:
     @pytest.mark.asyncio
     async def test_refusal_names_the_platform(self, unsupported_backend, enabled_keystone):
         result = await tools_mod.dispatch("computer_list_apps", {}, session_key="dashboard:slot1")
-        assert PLATFORM_LINUX in result
+        assert f"({PLATFORM_UNSUPPORTED})" in result
 
     @pytest.mark.asyncio
     async def test_disabled_keystone_beats_the_platform_refusal(
@@ -317,7 +322,7 @@ class TestRefusalsOnUnsupportedPlatform:
         result = await tools_mod.dispatch("computer_list_apps", {}, session_key="dashboard:slot1")
         assert result.startswith(ERROR_PREFIX)
         assert "disabled" in result
-        assert PLATFORM_LINUX not in result
+        assert f"({PLATFORM_UNSUPPORTED})" not in result
 
     @pytest.mark.asyncio
     async def test_unknown_tool_is_refused_before_validation(

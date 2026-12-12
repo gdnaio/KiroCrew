@@ -8,22 +8,40 @@ pod test instances. It runs as a managed app backend SUBPROCESS: an aiohttp serv
 backend-assigned port, reached only through the gateway proxy. Every proxied request
 carries an HMAC signature (`X-KiroCrew-Proxy: <ts>:<hmac>` over
 `<ts>:<METHOD>:<path>[?q]:<sha256(body)>`, +/-60s window) verified fail-closed by the
-backend's middleware; the shared secret lives at `apps_dir()/dev-fleet/.app_secret`.
+backend's middleware; the shared secret reaches the backend as `KIROCREW_PROXY_SECRET` at spawn (the gateway keeps it outside the app folder).
 Gateway session auth (token/cookie) gates the proxy entrance as with all builtin apps.
 
 ## Responsibilities
 
 1. **Worktree discovery** — enumerates git worktrees via `git worktree list --porcelain`,
    dropping records git flags `prunable` (checkout directory deleted without a
-   `git worktree prune`); the primary checkout is never dropped, since it anchors `is_main`
+   `git worktree prune`); the primary checkout is never dropped, since it anchors `is_main`.
+   git never flags a LOCKED record `prunable`, so discovery marks a locked record `missing`
+   when the `.git` its record points to does not exist (the test git applies to an unlocked
+   one, a stat on the executor) and drops it too: otherwise it stays a ghost row whose every
+   git read fails on every refresh. That git runs in the agent sandbox, which masks the whole
+   scratch root, so a worktree under any session's `$KIROCREW_SCRATCH` also reads as
+   `prunable` (or `missing`, when locked) and is dropped. A name lookup that
+   finds nothing else (`repository._find_worktree`, behind `pod_up` / `pod_status` /
+   `pod_restart` / `pod_down`) checks for that case (`scratch_worktrees`) and answers with the
+   scratch path and the commands that recreate it under `<repo>/.worktrees/`, instead of
+   `worktree not found`: `test -d <path>` first, since the name match spans every session's
+   scratch and only the owning session can see the tree (on a missing path `git worktree
+   remove` exits 0 and drops the owner's record, dirty or not), then, for a locked
+   record, `git worktree unlock` (`worktree remove` refuses a locked tree), then
+   `git worktree remove` (which refuses uncommitted work), then
+   `git worktree add` on the same branch; a detached tree first gets a branch named after
+   it (`git switch -c`), so a commit made after the refusal is not orphaned by the remove. Not
+   `git worktree move`: in an agent's sandboxed shell the scratch dir is its own mount,
+   so the move fails with `Invalid cross-device link`
 2. **Pod integration** — spin up/down/restart isolated pod instances per worktree
 3. **Pull+Build sync** — pull the resolved base branch and rebuild (venv + frontend dist)
 4. **Prune** — safely remove merged/empty worktrees with PR-shipped verification
 5. **Rebase** — rebase feature branches onto the resolved base branch with conflict
    detection + abort (refused while that base is a guess — see Base Branch Resolution)
-6. **GitHub PR status** — TTL-cached `gh pr list` queries for merge state
+6. **GitHub PR status** — TTL-cached, batched `gh` queries for merge state
 7. **Make Live** — repoint the live gateway at another worktree via a
-   live-target pointer file (no service definition is ever mutated)
+   live-target pointer file (the installed unit file is never edited)
 
 ## Backend component boundaries
 
@@ -35,18 +53,48 @@ behind that facade is split by state and lifecycle ownership:
   subprocesses, and shutdown admission.
 - `repository.py` owns `MAIN_REPO`, repository discovery and validation, git/worktree
   access, and dirty-state inspection.
-- `live.py` owns the pointer-provider seam, live-target discovery (`_live_worktree_path`)
-  and its cache, the Make Live lock and committed-cutover latch, removal-lease acquisition
-  and the backend's lease client, the gateway restart, the cutover and its rollback. Its
-  owners hold the rest:
-  - `live_leases.py`: the gateway-held removal-lease and pod-start registries;
-  - `live_service.py`: the checkout probes discovery uses (own package, launchd program,
-    running checkout, staged target) and the live gateway as a service (unit and label,
-    systemd/launchd/foreground restart backend, service probes, the drop-in);
-  - `live_plan.py`: a cutover's dry-run plan, operator-facing text, and the Switch-back
-    undo-binding check (`_undo_binding_holds`).
+- `live.py` is Dev Fleet's facade over the gateway's cutover, which is core's
+  (`kiro_crew/gateway_cutover/`, app-kit-platform.md §52): the pointer-provider seam,
+  live-target discovery (`_live_worktree_path`) and its cache, the Make Live lock and
+  committed-cutover latch, removal-lease acquisition, the cutover and its rollback all
+  live there and are reached as `live.<name>`. The page calls the cutover on core's
+  `POST /api/gateway/live-target/cutover`, whose target check is the gateway's own, and
+  restarts the gateway through the dashboard's `POST /api/restart`. `live.py` keeps what
+  is Dev Fleet's own: the backend's lease client and `removal_lease`, the pod-start
+  reservation, and the fleet view's `_gateway_service_reason`. Its owners are the core
+  modules:
+  - `gateway_cutover/host_tools.py`: the one spawn path every service-manager call takes;
+  - `gateway_cutover/leases.py`: the gateway-held removal-lease and checkout-start
+    (pod-start) registries;
+  - `gateway_cutover/service.py`: the checkout probes discovery uses (own package,
+    launchd program, running checkout, staged target) and the live gateway as a service
+    (unit and label, systemd/launchd/foreground restart backend, service probes, the
+    drop-in);
+  - `gateway_cutover/plan.py`: a cutover's dry-run plan, operator-facing text, and the
+    Switch-back undo-binding check (`_undo_binding_holds`);
+  - `gateway_cutover/target.py`: the gateway's own check of a cutover target;
+  - `gateway_cutover/cutover.py`: the pointer state and the cutover.
+
+  The systemd, launchd and foreground restart backends are `service/gateway_backends.py`,
+  reached as `live.gateway_service`; the copy keeps no alias module of a core one. The
+  cutover's service-manager calls spawn through `gateway_cutover.host_tools.run_tool`,
+  not `runtime._run_cmd`. Three pieces stay while the copy ships, because the copy itself
+  still needs them: this facade (the backend and its tests reach the core names as
+  `live.<name>`), core's pointer-provider hook (the backend's pointer reads go through it
+  to the core route instead of the hidden file), and the test floor's
+  `_cutover_spawns_through_dev_fleet_seam` (the copy's tests stub every spawn through
+  `runtime._run_cmd`). All three go with the copy.
 - `fleet_state.py` owns PR/context/resource caches, fleet projections and tombstones, and
-  provision reattachment state.
+  provision reattachment state. PR status is cached for `_PR_TTL` (300 s); the context
+  `git log` is reused while the row's git facts key holds (`_CTX_LOG_CACHE`), and a log
+  over `_CTX_LOG_MAX_CHARS` (64 Ki chars) is used once and never kept.
+- `git_facts.py` owns the fleet view's per-worktree git facts cache (`_GIT_FACTS_CACHE`),
+  the shared base snapshot (`_BASE_SNAPSHOT`, one `for-each-ref` per base move) and
+  `_DIRTY_TTL`. The key is plain reads and stats of HEAD, the branch ref, the index and
+  `<remote>/<base>`: bounded `O_NOFOLLOW|O_NONBLOCK` regular-file reads, inside the
+  managed repo's `.git` layout only. Any refusal skips the cache and runs sandboxed git.
+  Display only: a row's `dirty` may lag an unstaged edit or untracked file by up to
+  300 s; removal and discard read git fresh.
 - `worktree_ops.py` owns rebase and prune orchestration and the background task handles.
   Its owners hold the rest:
   - `worktree_ops_pods.py`: pod actions and the per-worktree lock `_wt_lock`;
@@ -63,7 +111,7 @@ deletes to that owner, but tests patch the actual owner rather than treating the
 a dependency-injection namespace.
 
 `live.py` and `worktree_ops.py` are in turn `kiro_crew._facade_mirror` facades over their
-`live_*` and `worktree_ops_*` owners: a name is still reached as `live.<name>` or
+owners (the core cutover modules, and the `worktree_ops_*` siblings): a name is still reached as `live.<name>` or
 `worktree_ops.<name>`, a patch through the facade reaches every owner holding the name,
 and each facade keeps the code that rebinds the state it shares. Owners never import
 their facade; new work goes to the owner of its responsibility.
@@ -77,7 +125,10 @@ deadlock removal against a live cutover.
 
 ## Frontend component boundaries
 
-`website/src/pages/DevFleetPage.tsx` is the page and its only import path. It keeps
+`website/src/apps/dev-fleet/DevFleetPage.tsx` is the page and its only import path; the
+app's whole UI (the page, the owners below, `devFleetApi.ts` and their tests) lives in
+that directory beside the other built-in apps' UIs, and the core SPA reaches it only
+through the `/dev-fleet` row of `apps/builtinRegistry.ts`. It keeps
 the page's state, effects and actions (the sync and provision poll loops, the row
 actions, prune, restart and Make Live), the notification bus the page writes to,
 the log-window merge and the relative-time label. The owners beside it take new
@@ -93,6 +144,46 @@ work for their part:
 - `DevFleetPageNotices.tsx` owns the notices between the header and the table.
 
 Every other module imports the page, never an owner.
+
+## Host grants
+
+The core names no Dev Fleet symbol. What the app asks of the host is data in
+`apps/builtins/dev_fleet/host_grants.py`, read through the core's
+`kiro_crew.apps.builtin_host_grants` seam (only packages in `BUILTIN_NAMES` are read,
+a row may grant only its own app, and every path it claims must sit under that app's
+own `/api/apps/<app>/` or `/apps/<app>/` namespace):
+
+| Grant | Value | Applied by |
+|---|---|---|
+| `build_rlimit` | yes | `apps/backend.py` spawns the backend with `RLIMIT_PROFILE_BUILD` |
+| `backend_env_names` | `KIROCREW_DEVFLEET_REPO` | forwarded to every app backend by `apps/backend.py` |
+| `backend_env_prefixes` | `KIROCREW_DEVFLEET_BIN_` | as above, by prefix |
+| `config_top_keys` | `dev_fleet` | `config/validation.py`'s unrecognized-key warning skips it |
+| `strict_internal_paths` | the five `/api/apps/dev-fleet/pod/*` verbs | folded into `dashboard.server_internal_paths._STRICT_INTERNAL_API_PATHS` |
+| `relay_credential_paths` | `/api/apps/dev-fleet/pod-token`, `/apps/dev-fleet/api/pod/token` | refused to every relayed caller by `dashboard/kiro_relay/limits.py` |
+
+`host_grants.py` is a data module, and the package `__init__` imports its two route
+modules inside `register_routes` only: the seam is read in the MCP servers and the
+config loader, which must not pay for the gateway route graph.
+
+**Adopted onto its own repository.** The wheel pins the app (`apps/adoption-pins.json`,
+[app-kit-platform.md § 33](app-kit-platform.md#33-former-built-in-adoption)) at
+`KiroCrewCaptain/kirocrew-app-dev-fleet` with `minAppSdkLevel` 62, the level of the backend
+SDK's `copy_file_nofollow`, through which its `feature-demo-recording` skill copies media
+(the exact `/api/gateway/live-target` entries need level 34, the exact `=/api/apps` entry
+its backend-down banner reads level 7, and its `agentTools` level 2), so a
+host whose record is builtin-owned swaps it in place onto that tree at a restart, keeping
+`data/`, `.app_secret`, the approved grants and `enabled`; the rail keeps `/dev-fleet`
+and the `Server` glyph. The repository's `app.json` declares the same `permissions` as
+the wheel copy (its own namespaces, the gateway's `pod-token` and
+`create-release-worktree` routes, the exact entries of the core routes below, the pod
+host sign-in grant `/api/pods/host-sign-in/*`, `=/api/apps`, `network` and `terminal`)
+and the same `agentTools`, so E9 holds nothing back. Neither declares the retired
+`make-live` and `restart-gateway` entries, which no route serves. Its backend starts
+from a launcher file in the adopted tree. The grants in the table above are keyed by the
+installed name and read from the shipped package, so the adopted record keeps them while
+the wheel copy ships. A fix to the app lands in that repository first; a change to the
+wheel copy needs its `App repo:` line.
 
 ## Main Checkout Discovery
 
@@ -217,7 +308,7 @@ inside `repository._repo()`; helpers in every sibling module must route through 
 accessor.
 
 Every OTHER route that resolves a worktree (`/worktree`, `/disk`, `/prune-candidates`,
-`/prune-run`, the pod routes, `/rebase`, `/make-live`) reaches `_discover_worktrees` too, so
+`/prune-run`, the pod routes, `/rebase`) reaches `_discover_worktrees` too, so
 both unresolved states are converted once in `hmac_proxy_middleware` into a `409`:
 `RepoNotConfigured` → `{"ok": false, "code": "repo_not_configured"}`, and `RepoUnreadable`
 (a checkout was named but git cannot enumerate it) → `{"ok": false, "code":
@@ -248,7 +339,7 @@ verification. Route names below are relative to that prefix.
 
 | Route | Description |
 |-------|-------------|
-| `/apps/dev-fleet/api/health` | Liveness + gateway **start identity**: `{status, start_id}`. `start_id` is the live unit's `ExecMainStartTimestampMonotonic` (launchd: job PID; foreground last resort: run-marker pid; `null` when unavailable); the dashboard polls it to detect the NEW process after a restart (see Action narration). Served on the proxied `/api/` namespace because the gateway only forwards `/apps/dev-fleet/api/*` to the backend. (The bare `/health` carries the same body but is HMAC-exempt and reached only by the gateway's own internal liveness poll.) |
+| `/apps/dev-fleet/api/health` | Liveness + gateway **start identity**: `{status, start_id}`. `start_id` is the live unit's `ExecMainStartTimestampMonotonic` (launchd: job PID; foreground last resort: run-marker pid; `null` when unavailable); the dashboard polls it to detect the NEW process after a restart (see Action narration). Served on the proxied `/api/` namespace because the gateway only forwards `/apps/dev-fleet/api/*` to the backend. Concurrent requests share one identity read, and a finished read is reused for 2 s (`_GATEWAY_START_ID_TTL`). The bare `/health` answers `{status}` only, with no service-manager read. It is HMAC-exempt and reached only by the gateway's own internal liveness poll. |
 | `/apps/dev-fleet/api/fleet` | Lightweight worktree + pod list (polled every 12s), including `main_repo` and `main_repo_inferred`. `?fresh=1` forces cache bypass. Answers `{worktrees: [], needs_setup: true}` when no main checkout was found (see Main Checkout Discovery) and `{worktrees: [], error}` when a named checkout is unreadable. |
 | `/apps/dev-fleet/api/worktree?name=` | Lazy per-branch detail: PR, commits, disk usage |
 | `/apps/dev-fleet/api/pod/logs?name=&n=` | Pod journal tail (recent N lines, default 120, clamped to 1..1000) |
@@ -266,34 +357,203 @@ verification. Route names below are relative to that prefix.
 | `/apps/dev-fleet/api/prune-run` | `{names[], force_names?, discard_untracked_paths?}` | Batch-remove eligible worktrees. `force_names` is a list of names to force-remove (`400 invalid_force_names` otherwise); `discard_untracked_paths` maps a worktree name to its list of paths (`400 invalid_discard_paths` otherwise). The main checkout and the live or staged worktree are never forced |
 | `/apps/dev-fleet/api/pod/up` | `{name}` | Start isolated pod instance (re-verifies the unit is active). Boots with `--no-token`: this backend is sandboxed, so the pod would refuse its mint; the Open button gets the token from the gateway's `pod-token` route |
 | `/apps/dev-fleet/api/pod/down` | `{name}` | Stop pod instance (re-verifies the unit is gone before reporting success) |
-| `/apps/dev-fleet/api/pod/restart` | `{name}` | Stop then start pod (same `--no-token` boot as `pod/up`) |
+| `/apps/dev-fleet/api/pod/restart` | `{name}` | Restart the pod in place through `kirocrew pod restart`, keeping its isolated HOME. On Windows, where `pod restart` refuses, it stops then starts the pod and the HOME is reclaimed |
 | `/apps/dev-fleet/api/pod/token` | `{name}` | Refused with `code=wrong_process`: the mint moved to the gateway's `POST /api/apps/dev-fleet/pod-token` |
 | `/apps/dev-fleet/api/pod/provision` | `{name}` | Start async venv+dist build (returns `{run_id}`) |
 | `/apps/dev-fleet/api/pod/provision/dismiss` | `{name, run_id}` | Forget a terminal provision failure when the run id still matches |
 | `/apps/dev-fleet/api/rebase` | `{name}` | Rebase worktree onto `{remote}/{base branch}` |
 
-Seven routes are served by the **gateway process** rather than the backend, under the
+Two routes are served by the **gateway process** rather than the backend, under the
 in-gateway namespace `/api/apps/dev-fleet/` (`gateway_routes.py`, mounted by the
-`BUILTIN_NAMES` loop). `restart-gateway`, `make-live` and `pod-token` are **dashboard-owner only**
-and refuse any app token. `live-target` and the three `live-target/removal-lease`
-verbs admit ONLY Dev Fleet's own app token (`_principal_is_backend`); a dashboard
-human and any other app's token are refused:
+`BUILTIN_NAMES` loop). Both are **dashboard-owner only** and refuse any app token:
 
 | Route | Body | Purpose |
 |---|---|---|
-| `POST /api/apps/dev-fleet/restart-gateway` | — | Restart the live gateway through its service-manager backend; returns the pre-restart `start_id` for the restart handshake |
-| `POST /api/apps/dev-fleet/make-live` | `{path, dry_run?, undo?, expected_staged?}` | Repoint the live gateway at another worktree (see Make Live); a real cutover returns `start_id` for the restart handshake |
 | `POST /api/apps/dev-fleet/pod-token` | `{name}` | Mint the pod's 2h dashboard token for the row's Open button; answers `{ok, token, url}`. Here because the pod's `/api/token/local` certifies only a caller in the gateway's own namespaces (see *Token mint runs in the gateway*), so a mint from the sandboxed backend is always refused. App tokens are refused because Dev Fleet's is readable by every build child in the backend's namespace, and a pod runs outside the sandbox |
-| `GET /api/apps/dev-fleet/live-target` | `?fresh=1` | The pointer-state read broker `{live, staged, staged_cancel_available, previous, live_verified}` (`previous` is the pointer's validated one-level undo target, so the fleet's Undo banner needs no pointer read of its own; `live_verified` is false when `live` is the pointer's target taken on trust because a packaged gateway has no running checkout to compare it with) — admits ONLY Dev Fleet's own app token (how the sandboxed backend learns which row is live); a dashboard human and any other app's token are refused |
-| `POST /api/apps/dev-fleet/live-target/removal-lease` | `{path}` | Lease a worktree before `git worktree remove`, so a cutover or a gateway restart cannot land mid-deletion; answers `{ok, granted, token}`, refused while a cutover is in flight. The token is the capability to renew or release |
-| `PUT /api/apps/dev-fleet/live-target/removal-lease` | `{token}` | Renew the lease; `{ok, renewed}`, where `false` means it is gone and the holder must not start a mutation it has not started |
-| `DELETE /api/apps/dev-fleet/live-target/removal-lease` | `{token}` | Release the lease; idempotent, and a token that names no lease is a no-op |
+| `POST /api/apps/dev-fleet/create-release-worktree` | — | Create `release-channel-stable` detached at the newest stable release the remote advertises (see *Create release worktree*); answers `{ok, path, name, version, ref, oid}` or a refusal `{ok: false, code, error}`. Here, not in the backend, because the checkout reads the repo's own `.git/config` and follows `include.path`, so it must run at a strict tier with credentials bind-masked — which only a gateway-driven spawn gets. Owner-only; every app token refused |
 
-Why these routes run in the gateway: they write or read the live-target pointer (or hold its cutover latch), and
-that file is bind-masked from the sandboxed backend **and every child it spawns** — a
-nested sandbox is denied by design, so a worktree's `npm ci` lifecycle script runs in the
-backend's namespace. See *Make Live → Pointer file*. `pod-token` is the exception: it
-needs the gateway's host namespaces, not the pointer.
+Make live, Restart, the pointer state and the removal leases are the gateway's own
+routes, which name no app (app-kit-platform.md §52):
+
+| Route | Who | Purpose |
+|---|---|---|
+| `POST /api/gateway/live-target/cutover` | the page, with the dashboard owner's session | Make live, its staged cancel and Switch back: `{path, dry_run?, undo?, expected_staged?}`; a real cutover returns `start_id` for the restart handshake. Owner only: a teammate, an app token (Dev Fleet's own included) and every other caller are refused `403 owner_only` |
+| `POST /api/restart` | the page, with the dashboard owner's session | Restart, the one Settings → About uses: it drains running work and re-execs the gateway, which reads the pointer at its start, so with a stage pending it comes back on the staged checkout. It names no start identity, so the page reads the backend's `/api/health` `start_id` first, to wait for a different one; a restart that re-execs in place keeps it, and the dashboard then reloads the tab itself on the `restarting` step. While a worktree removal holds a lease it answers `409 removal_in_progress`, and the page shows its own sentence for that code (`restart_waits_for_removal`) |
+| `GET /api/gateway/live-target` | the backend, with its app token | The pointer state `{live, staged, staged_cancel_available, previous, live_verified}` (`previous` is the pointer's validated one-level undo target, so the fleet's Undo banner needs no pointer read of its own; `live_verified` is false when `live` is the pointer's target taken on trust because a packaged gateway has no running checkout to compare it with); `pointer_broker.GatewayPointerBroker` is the client |
+| `POST`, `PUT`, `DELETE /api/gateway/live-target/removal-lease` | the backend, with its app token | Take (`{path}`), renew and release (`{token}`) the lease a removal holds across `git worktree remove`, so a cutover cannot land mid-deletion; refused while a cutover is in flight. The token is the capability to renew or release |
+
+The pointer and the lease are read and held in the gateway because the pointer file is
+bind-masked from the sandboxed backend **and every child it spawns** — a nested sandbox
+is denied by design, so a worktree's `npm ci` lifecycle script runs in the backend's
+namespace. See *Make Live → Pointer file*. `pod-token` and `create-release-worktree`
+need the gateway's host namespaces instead.
+
+The page's two owner-only POSTs in the app's namespace, its Make live and Restart, its
+read of the app list (`GET /api/apps`, for the backend-down banner) and the backend's
+pointer and lease calls are declared in the manifest's `permissions.api`: the two as
+bare entries, and `=/api/gateway/live-target/cutover`, `=/api/restart`, `=/api/apps`,
+`=/api/gateway/live-target` and `=/api/gateway/live-target/removal-lease` as exact
+entries. The pointer and lease routes answer the backend's token only through their
+exact entry; the cutover and the restart refuse every app token in their handlers, so
+those two entries admit only the page's own calls with the owner's session. The compiled page reaches
+them as dashboard code either way; the declaration is what lets the app repository's
+bundle reach them through the scoped client once its record adopts, with nothing held
+back (app-kit-platform.md § Scoped frontend HTTP transport).
+
+### Create release worktree
+
+`POST /api/apps/dev-fleet/create-release-worktree` materializes
+`release-channel-stable` as a sibling worktree detached at the newest published
+`vX.Y.Z` release, so an operator can pod it or Make Live onto it without leaving
+the dashboard, finding the current tag by hand, and remembering to refresh it. The
+action lives in `release_worktree.py` and runs entirely in the gateway process.
+
+**Why the gateway, not the backend.** `git worktree add <tag>` reads the
+repository's own `.git/config` and follows `include.path` during checkout, so a
+hostile config could name a `filter.<name>.smudge` driver or point `include.path`
+at a credential file. The checkout therefore has to run at the **strict** tier,
+with `~/.aws`, `~/.ssh` and the rest bind-masked from the git child. The sandboxed
+backend cannot provide that: a `mode="strict"` spawn from inside it is a
+nested-sandbox passthrough that re-applies only the env scrub, not the file hides.
+The gateway is unsandboxed, so it can give the child a FRESH strict sandbox — the
+same reason Make Live runs here. The route is owner-only and refuses every app
+token, Dev Fleet's own included, because that token is readable by every build
+child in the backend's namespace.
+
+**The trust boundary, in one statement.** No git child this action runs is ever
+*less* confined than an agent's own commands. The local steps — the worktree-list,
+`_checkout_filter` and promisor probes, `rev-parse`, `git worktree add --detach`, the
+HEAD readback and cleanup — run at the **strict** tier through `handlers/worktree.py`'s
+`_run_git`, reused not re-implemented (`-c core.hooksPath=/dev/null -c
+core.fsmonitor=false`, config hooks disabled by name, `~/.aws`/`~/.ssh`/vault
+bind-masked). The two network steps — `ls-remote` and the one-tag `fetch` — run at
+the **stricter of `standard` and this install's effective `agent.sandbox` tier**
+(`_network_tier`, which returns the canonical tier name, so the shipped default
+`agent.sandbox = auto` reads as `standard`): on that default it is `standard`, and
+on a `cc`/`strict` install they clamp UP to that tier rather than running at a
+hardcoded `standard` above it, after which `runtime._run_cmd` applies any governed
+`sandbox.min_level` floor exactly as it does for the agent's own spawns. Either way
+`_GIT_ENV_NEUTRALIZERS` pin transports to `https`/`ssh` (so `ext::`, `git://`,
+`core.gitProxy` and a local-path `uploadpack` are refused by git) and reset several
+code-execution config keys the fetch would otherwise honor (`core.sshCommand`→`ssh`,
+`credential.helper` empty, gpg off) -- defense in depth, not a claim to close every
+such key. The network steps also take two opt-ins of `runtime._run_cmd` that no other
+caller passes (`_run_network_git`): the scan that lists config-defined hook names, so
+each is disabled by name, runs inside the sandbox at the same tier as the step rather
+than as a gateway git; and the step's own git output is read incrementally under a 4 MiB cap,
+past which the child is killed and the step refuses with a worded reason, so a hostile
+advertisement is not buffered whole in the gateway process. So a worktree-controlled `.git` — a planted `filter.<name>` driver, a redirected
+`remote.<name>.url`/`url.<base>.insteadOf`, a `refs/replace` graft, a swapped ref —
+gains the agent that wrote it nothing it could not already do at its own tier: any
+credential a redirected remote could reach at `standard` is one the agent's own
+`standard` commands already reach, and at `cc`/`strict` the network steps run at the
+agent's tier with git credentials withheld. The filter and promisor probes and the
+neutralizers are therefore **early, friendly refusals**, not the boundary; the tier is.
+The promisor probe refuses a **partial clone** (`partial_clone`) before the fetch: its
+filter applies to the one-tag fetch too, so the release's files would arrive only when
+`git worktree add` fetched them itself, a network step outside the two the action
+bounds; the refusal names the commands that hydrate the clone. The route's
+main-checkout discovery (`_ensure_repo`), which runs before the action, is outside that
+statement. Nor does it cover an agent session whose isolation Kiro Crew leaves to the
+Kiro CLI's own sandbox (on macOS with that sandbox switched on, or the official Kiro CLI
+on Windows), which these tiers do not confine.
+
+**The cost of the clamp.** At `cc`/`strict`, `runtime._run_cmd` withholds the
+credential-helper env (it adds it only at `standard`), so a PRIVATE remote cannot
+authenticate: the action refuses `unresolved`/`fetch_failed` with a worded reason that
+names the tier. A public remote is unaffected, and the default `standard` install is
+unchanged.
+
+**Provenance is the whole `.git`.** The newest stable tag and its commit come from
+`git ls-remote` against the configured upstream (`advertised_release_commit`), and
+before checkout that commit must be present locally or the action refuses
+`provenance_mismatch`. That guards against a **stale or planted local tag** — one
+written into `refs/tags/` — not against a writer of `.git`: git's content-addressing
+refuses a loose object whose bytes do not hash to its oid, and the local verify,
+checkout and readback pass `--no-replace-objects`, so a `refs/replace` graft cannot
+swap the checked-out tree; but a redirected remote is honored, so config, refs and
+objects are trusted exactly as
+Dev Fleet's sync pull, rebase and Make Live already trust them. There is no
+gateway-held canonical URL for a generic fork to anchor against, and anchoring would
+not change that boundary, so the action does not. A release is a whole `vX.Y.Z` whose
+parts are ASCII digits with no leading zero, nine at most (`is_release_tag`, which reads
+the tag whole). Prerelease spellings (`-rc.N`, `-insider.N`) and every other `v*` name the
+remote lists are dropped before anything is counted, so none of them can refuse the
+action or outrank the tip; `_MAX_NETWORK_OUTPUT_BYTES` bounds the listing. Ordering is by
+`apps.version.parse_version`, so `v0.10.0` beats `v0.9.0`. The action adds **no background
+tag mirror** and no refresher: two `ls-remote` reads run per request, the tag listing and
+then the confirm of the chosen tag's advertised commit, and the fetch
+is a single `git -c fetch.bundleURI= fetch --no-auto-maintenance --no-tags
+--no-write-fetch-head --refmap= --no-recurse-submodules <remote> refs/tags/<tag>` that
+writes no `refs/tags/` entry and no `FETCH_HEAD`: `--refmap=` ignores a
+`remote.<name>.fetch` that maps tags, `--no-recurse-submodules` stops a
+`submodule.recurse` config fetching inside a submodule, the emptied `fetch.bundleURI`
+stops a bundle pull that would write `refs/bundles/*`, and `--no-auto-maintenance`
+starts no `git maintenance run --auto`, which would detach and keep working on the
+shared `.git` after the request has answered.
+No private git common dir is written either.
+
+**A missing sandbox reads the same on every step.** A host with no OS sandbox backend
+answers `sandbox_unavailable`, the route's 503, whichever step meets it: either
+`ls-remote`, the fetch, or a strict local step, the probes included. The exception is a
+host that permits unsandboxed execution: `agent.sandbox_allow_unsandboxed_exec` in
+effect (its default on Windows only) and no governance `sandbox.min_level` floor above
+`off`. There `wrap_argv` runs every step's git with no OS sandbox around it and only a
+credential-scrubbed environment, the same as any agent spawn on that host that Kiro Crew
+does not hand to the Kiro CLI's own sandbox. Every other refusal is a 409, a state the
+operator can change.
+
+**The destination is derived, never supplied.** It is always the
+`release-channel-stable` sibling of the primary checkout (`worktree_path`), derived
+from the checkout's own path rather than taken from a caller — so it is that sibling
+by construction, and there is no caller-supplied parent to validate. Immediately
+before the checkout, `create_release_worktree` claims the path atomically with
+`os.mkdir` (an empty directory `git worktree add` checks out into): if anything
+already holds the reserved name — a concurrent create, a manual checkout — the mkdir
+fails and the action refuses `path_exists` WITHOUT touching it, so the only non-empty
+tree cleanup can remove is one this action itself created. A worktree already registered under the
+same basename at another path owns the fleet-row name this action would claim, so it is
+refused `name_taken` before the fetch (the comparison resolves both paths, so it runs off
+the event loop, like the destination check); so is a record still registered at the reserved
+path itself with no directory there, and the refusal names the `git worktree prune`
+(after `git worktree unlock`, when git kept the add's lock) that clears it. Every
+failed `worktree add` refuses, and the unwind removes at most an empty directory or the
+tree this request's own add made. An
+add that exits with an error has already removed what it created, and one that refused
+because another writer took the path after the claim has left that writer's tree, so a
+non-zero exit releases only the claimed directory, and only while it is empty. An add
+killed by a signal (an OOM kill, a CPU limit) exits non-zero as well: its partial tree
+and locked record stay, and the next request refuses `path_exists`, then `name_taken`
+with the commands that clear it. A timeout removes nothing: the checkout may still be
+finishing at that path, so the refusal says so and names the `git worktree remove -f -f`
+that clears the tree once it stops. A tree that the add did create but the readback refuses
+is removed by git (a doubly forced remove of the one derived path); nothing deletes
+the path by name, so if git cannot remove it, it is left, and the refusal names the
+same command. The claim, checkout, readback and cleanup are one transaction
+awaited through `runtime._run_uninterruptible`, as the worktree removal is, so a
+gateway restart that cancels the request mid-checkout waits for the checkout step to
+return, and for its readback or unwind, before the cancellation lands. The tree can then
+exist with no reply sent, so the route writes the request's SEL record, with outcome
+`cancelled`, before it lets the cancellation propagate. A hard kill of the gateway
+mid-checkout is not covered and can leave a partial tree: the next request refuses
+`path_exists`, and once that directory is deleted, `name_taken` until its record is
+pruned. The created tree is detached, so the fleet renders it as an
+ordinary row — no pinned-row UI, and **the prune rules are unchanged** (this action
+adds no exemption). Single-flight under one loop lock: a second request while one runs
+waits, then finds the tree present and refuses `path_exists`.
+
+**In the page** the action is the **Create worktree from latest stable** item of the
+toolbar's labelled **More actions** menu, a keyboard-operable `DropdownMenu`. Prune merged
+stays the toolbar's one button and the menu's trigger is the row's second control
+(`max-two-buttons-per-row` counts the trigger), so Refresh is a menu item, the first,
+beside Create worktree from latest stable. The Refresh
+item's accessible name is its visible label, "Refresh", and its hover `title` is
+"Refresh fleet". The Create item's
+visible label names the whole action and is its accessible name, so it carries no `title`
+hint. While the request runs, the menu trigger shows a spinner and is `aria-busy`, and the
+reopened item reads "Creating stable worktree…" and is disabled; the result is a toast
+naming the tree and version, or the route's worded refusal in the page's action-error
+banner.
 
 ### Agent surface (gateway process, `/api/apps/dev-fleet/pod/*`)
 
@@ -312,18 +572,55 @@ internal-secret caller there would expose the app's whole backend surface.
 
 | Method | Route | Input | Description |
 |--------|-------|-------|-------------|
-| POST | `/api/apps/dev-fleet/pod/up` | `{worktree}` | Boot a pod; answers the CLI's `--json` handle (`base_url`, `token`, `port`, `ttl`). The token is minted **in the gateway process** when pod config is available (see *Token mint runs in the gateway*); otherwise the CLI mints it. Provisioning is NOT reachable here: a cold venv + SPA build is minutes of work, and one blocking request for that dies to any timeout with no way to learn the outcome. An unbuilt worktree is refused with the CLI's own remedy; the dashboard's Provision button streams the same work under a run id |
+| POST | `/api/apps/dev-fleet/pod/up` | `{worktree, memory?, cpu?, env?}` | Boot a pod, passing `memory` / `cpu` to the CLI as `--memory` / `--cpu` and each `env` `KEY=VALUE` (only `KIROCREW_KIRO_BIN`, `pod.env_overrides.ALLOWED_KEYS`) as `--env`; answers the CLI's `--json` handle (`base_url`, `token`, `port`, `ttl`, and `checkout`, the pod's own clone path, which the pod-e2e harness compares with its own checkout). The token is minted **in the gateway process** when pod config is available (see *Token mint runs in the gateway*); otherwise the CLI mints it. Provisioning is NOT reachable here: a cold venv + SPA build is minutes of work, and one blocking request for that dies to any timeout with no way to learn the outcome. An unbuilt worktree is refused with the CLI's own remedy; the dashboard's Provision button streams the same work under a run id |
+| POST | `/api/apps/dev-fleet/pod/restart` | `{worktree, memory?, cpu?}` | Restart the pod in place through `kirocrew pod restart`, keeping its isolated HOME, and answer the same handle as `pod/up`. `memory` / `cpu` record new ceilings first |
 | POST | `/api/apps/dev-fleet/pod/down` | `{worktree}` | Stop the pod and reclaim its isolated HOME |
-| GET | `/api/apps/dev-fleet/pod/status?worktree=` | — | `{name, status, port, health}`, as `pod status --json` reports it |
-| GET | `/api/apps/dev-fleet/pod/list` | — | `{pods: [{name, port, health}]}` for every pod active on the host, unfiltered by repo |
+| GET | `/api/apps/dev-fleet/pod/status?worktree=` | — | `{name, status, port, health, memory, cpu, unit, home, pin, checkout, build, backend_present}`, as `pod status --json` reports it |
+| GET | `/api/apps/dev-fleet/pod/list` | — | `{pods: [{name, port, health, memory, cpu, unit, home, provisioned}]}` for every pod active on the host, unfiltered by repo, the rows as `pod ls --json` prints them |
 
 Contract:
 
-- **Gated on the app being enabled** (`_require_enabled`), since routes are
+- **Gated on the app's host-exec grant** (`_require_enabled` reads `host_exec_granted`, which the gateway writes on an owner enable, not the agent-writable `installed.json`), since routes are
   registered at startup and Dev Fleet ships `defaultEnabled: false`.
+- **An install enabled before the grant existed is asked once** (`grant_card.py`). When
+  an agent's pod tool call (`agent_tools.handle_agent_tool`) finds no grant while
+  `installed.json` says Dev Fleet is on, the gateway raises one person-only approval
+  card in the calling chat (`DashboardState.request_approval`, `person_only`). The
+  card states only what the gateway measured: an agent asks to start pods, which run
+  code outside the sandbox, and Dev Fleet shows as on but holds no grant. It never
+  claims the owner turned the app on, since the record is agent-writable. The grant is written only when the card's shared-decision record names the
+  owner as the responder (`is_owner_principal`) and the record still says enabled.
+  A Trust or YOLO sweep leaves the card open; an app token cannot resolve it; an answer
+  with no verified person (the bare resolver, a channel button, an expiry) or a
+  teammate's answer writes nothing. The record is only the reason to ask: a forged one
+  raises the card at most. One card is open at a time; the call waits up to
+  `ANSWER_WAIT_SECS` (20s) and is otherwise refused with "the owner was asked, call
+  again". The owner's own no is kept until the gateway restarts, so no second card follows
+  it. The owner's own pod buttons and the other routes never raise the card.
+- **A start boots only a checkout the owner registered** (`pod_trust.start_refusal`,
+  called from `worktree_ops_pods._pod_up_locked`, which every Dev Fleet start
+  reaches: these routes, the dashboard's Up and Restart, and Windows' down-then-up
+  restart). The main checkout is registered when the owner set it
+  (`KIROCREW_DEVFLEET_REPO`, `dev_fleet.repo_path`), when it is the checkout the
+  gateway runs from, or when the gateway recorded it in `dev-fleet.pod-trust.json`
+  in the crew home's `host-exec-grants` directory, which only the gateway writes. The
+  start then pins the checked checkout before `pod up`, so the CLI cannot resolve
+  the name to another worktree. Every gateway start with Dev Fleet off writes an
+  empty record (`mark_fresh_baseline`, from `register_routes`), so a later first
+  enable trusts no discovered checkout. A host that had Dev Fleet on before the
+  upgrade has the grant and no record; its first gateway call (`adopt_existing`,
+  from the gateway's startup hook and `_run_op`) records the current checkout once, so
+  its pods keep starting with no new step. The worktree's own files, source and
+  `.venv` alike, are agent-writable by design, so nothing here vouches for them: a
+  check of the venv's launcher would stop nobody while the editable install imports
+  agent-written source. Residual: the check is at start, while a pod's later
+  `Restart=` re-exec reads its pin again from the agent-writable pods directory.
+  `kirocrew pod up` typed in a terminal is the owner's own command and is not gated;
+  a sandboxed shell reaching it over the user bus is the residual under "Scoped
+  user-bus locator forward".
 - **No operator opt-in and no per-call approval, deliberately.** A pod runs the code
   in a git worktree an agent can write, started by the per-user service manager
-  (systemd `--user` on Linux or launchd on macOS), so it
+  (systemd `--user` on Linux, launchd on macOS or Task Scheduler on Windows), so it
   executes outside the agent's sandbox. That reachability is Kiro Crew's DOCUMENTED
   posture rather than something these routes introduce: `security.md`, under "Scoped
   user-bus locator forward", records that sandboxed agent shells legitimately run
@@ -336,7 +633,8 @@ Contract:
   bus, these routes are the one path from an agent-writable worktree to code running
   unsandboxed as the user, so enabling Dev Fleet on such a host now carries that
   surface. App admission policy can deny the app outright where that is unwanted.
-- **Named one by one in `server._STRICT_INTERNAL_API_PATHS`**, never as a
+- **Named one by one in `dashboard.server_internal_paths._STRICT_INTERNAL_API_PATHS`** (declared as the app's
+  `strict_internal_paths` host grant, see *Host grants*), never as a
   `/api/apps/dev-fleet/pod` prefix. That table is exact-or-prefix
   (`path == entry or path.startswith(entry + "/")`), and this app's neighbourhood
   includes worktree prune and the Make Live cutover, which must not become reachable
@@ -376,7 +674,8 @@ Contract:
   the gateway on Linux because of
   who the pod's `/api/token/local` will certify: that route gates on
   `local_owner_bootstrap_allowed`, which on Linux requires the CALLER to share the
-  pod gateway's user + mount namespaces. The `pod up` child is spawned through
+  pod gateway's user + mount namespaces (or, on a kernel without user namespaces,
+  its mount namespace). The `pod up` child is spawned through
   `sandboxed_spawn_argv`, so on Linux it runs in its OWN user namespace, and the
   pod refuses it with `member_owner_token_refused` — most visibly from a
   crew-member session, whose runtime is itself a dedicated sandbox. The gateway is
@@ -389,20 +688,37 @@ Contract:
   boots with `--no-token` but skips the mint, and `_pod_token` refuses with
   `code=wrong_process`. The Open button mints through the gateway's owner-only
   `POST /api/apps/dev-fleet/pod-token` instead.
-- **Refusals are 409 with a literal `code`** (`pod_up_failed`, `pod_down_failed`,
-  `pod_status_failed`, `pod_list_failed`); malformed input is 400
-  (`invalid_worktree`, `invalid_body`). A refused lifecycle op is a host-state
+- **Refusals are 409 with a literal `code`** (`pod_up_failed`, `pod_restart_failed`,
+  `pod_restart_unsupported` on Windows, `pod_down_failed`, `pod_status_failed`,
+  `pod_list_failed`, `repo_unavailable`); malformed input is 400
+  (`invalid_worktree`, `invalid_body`, `invalid_limit`, `invalid_env`). A refused lifecycle op is a host-state
   answer, not a gateway bug. `repository._repo()` raises when no main checkout is
-  configured, and the read verbs catch that rather than letting a setup problem
-  surface as a 500.
+  configured, and every verb's shared wrapper (`_run_op`) answers that as
+  `repo_unavailable` rather than letting a setup problem surface as a 500.
 - **Every lifecycle CHANGE and every guard denial is written to the Security Event
-  Log** under `dev_fleet.agent.*` (`pod_up`, `pod_down`, `machine_guard`): the caller
+  Log** under `dev_fleet.agent.*` (`pod_up`, `pod_restart`, `pod_down`, `machine_guard`): the caller
   is unattended, so the trail is what makes the run reviewable. The read verbs are
   not audited there — they change nothing, and the framework-level tool log already
   records the call.
 
-The model-facing half is the `pod_up` / `pod_down` / `pod_status` / `pod_ls` tools on
-`kirocrew-core` (`mcp_tools/apps.py`). The pod token is returned to the agent
+The model-facing half is the `pod_up` / `pod_restart` / `pod_down` / `pod_status` /
+`pod_ls` tools, which this app declares in its own `app.json` (`agentTools`, namespace
+`pod`, so the names are the ones these tools always had) and `kirocrew-core` lists and
+forwards ([app-kit-platform §30.1](app-kit-platform.md)). No code of this app runs in
+that MCP server. A call reaches `POST /api/app-tools/call`, which hands it to the one
+route `backend.hooks.routes` (`agent_tools.py`) registers in the gateway,
+`POST /api/apps/dev-fleet/agent-tools`; the seam serves a tool from an app's own gateway
+route when it registered one, so the sandboxed backend is never asked. That route
+re-asserts the caller gate above and the host-exec grant, runs the same verb the
+matching `pod/*` route runs (`agent_pod_api.pod_*_response`), reads its answer as the
+core's gateway client read a route's (a refusal becomes `{error, code}` with its message
+scrubbed) and answers with the reply the core tool rendered. Each tool is
+declared `result: "text"` with the wait the core tool had (210s to start or restart,
+120s to stop, 45s to read: a pod read spawns a `python -m kiro_crew pod` child in the
+gateway, which 10s cannot cover) and the core tool's bounds (a worktree of at most 200
+characters, `memory` / `cpu` of at most 16). The `pod/*` routes above are unchanged.
+The core redacts that reply as it relays it, except the pod token: a pod start's
+answer names the token as its `credential`, so it is returned to the agent
 verbatim — redacting it would hand back an unusable handle — which is safe because it
 is a credential scoped to that pod's own gateway, minted server-side from the
 pod's own internal-API credential so the agent never touches the secret itself.
@@ -414,16 +730,47 @@ minted token's own `exp`, `session_exp` and `iat` claims and returns them as
 so it reads those claims unverified; they are display-only and the pod enforces the
 limits. `pod_up` on a running pod leaves it running and returns a fresh token.
 
+Three more tools have no `pod/*` route; they are served only through the
+`agent-tools` route, so they add nothing to `strict_internal_paths`:
+
+- **`pod_api`** (`agent_pod_api.pod_api_response` → `worktree_ops._pod_api` →
+  `pod.runtime_client.pod_api`) sends one request to a running pod. The token is minted
+  in the gateway, spent over the pod's own unix socket and scrubbed from the reply,
+  so the agent never holds it. GET and HEAD go through; any other method needs
+  `allow_write: true`, as `kirocrew pod api` needs `--allow-write`. Every call, a
+  refusal included, is written to the Security Event Log as `dev_fleet.agent.pod_api`.
+  The reply body is cut at 50,000 characters. The tool is not a security boundary
+  and refuses no route: `pod_up` already hands the agent a token for the same pod.
+  The boundary is the operator turning Dev Fleet on; the pod runs the worktree's
+  code as the operator outside the agent sandbox, so a write here acts with the
+  operator's rights.
+- **`pod_provision_start` / `pod_provision_status`** run `worktree_ops._pod_provision`
+  (the Provision button's run, sandboxed `strict`) in the gateway and answer at once
+  with its run id; the status reads that run's state and last 40 output lines, and
+  answers only for a run this gateway started for that worktree.
+
+Pod configuration goes through `pod_api` PATCH `/api/config/kirocrew` (a dotted
+`path` and `value`), then `pod_restart`, which keeps the data directory and applies
+restart-marked keys.
+
+A pod's environment names the host's `engines/kas` as `KIROCREW_BUNDLED_KAS_DIR`
+(`pod.runtime._share_host_kas_engines`), so a pod whose KAS pin the host already
+installed runs that engine instead of downloading it. This saves the download and is
+not a boundary: the pod gateway runs outside the agent sandbox and can write there.
+
 ## Authorization
 
 The backend-proxied endpoints (`/apps/dev-fleet/api/...`) inherit gateway session
 auth with no additional RBAC — all authenticated users can manage worktrees, and
 destructive operations (remove, prune) require client-side confirmation dialogs in
-the frontend. The two in-gateway write routes, `POST /api/apps/dev-fleet/make-live`
-and `POST /api/apps/dev-fleet/restart-gateway`, are the exception: they are
-dashboard-**owner** only and refuse every app token, because the pointer they write
-selects the code the gateway executes next (see *Make Live → Pointer file*). The
-in-gateway read and lease routes admit only Dev Fleet's own backend token.
+the frontend. Make live is the exception: core's `POST /api/gateway/live-target/cutover`
+is the machine **owner**'s alone and refuses every app token, because the pointer it
+writes selects the code the gateway executes next (see *Make Live → Pointer file*).
+Restart is the dashboard's `POST /api/restart`, unchanged: its owner gate admits the
+owner and a Shared Crew teammate, refuses every app token in the handler, and reads no
+app grant, so it works on a host with no app installed. The in-gateway `pod-token` and
+`create-release-worktree` take the owner-only gate too. Core's pointer and lease
+routes admit only an app token whose app holds their approved exact entry.
 
 ## Input Validation
 
@@ -447,6 +794,13 @@ in-gateway read and lease routes admit only Dev Fleet's own backend token.
    base branch lacks, and the class is pruned through the MANUAL path only.
 3. **Empty + stale** (`empty`) — zero own commits, not dirty, and older than 48 hours.
 
+The fleet row's `shipped` flag (`fleet_state.py`) picks the page's Remove dialog: true
+offers the "PR merged — safe to remove" dialog, false the unmerged-work one. It is true
+only when the PR is merged into the repository's default branch (the PR lookups read
+`baseRefName`, kept as the internal `_base` field), the worktree is positively clean,
+it is not the main worktree, and its head is known. Like the `merged` verdict it does
+not consult `git cherry`, so a clean squash-merged worktree counts as shipped.
+
 Refusal codes: `merged_dirty`, `merged_unverified` (head or PR OID unknown),
 `merged_new_commits` (commits after the PR head), `closed_dirty`, `closed_unverified`,
 `closed_new_commits`, `fresh` (empty but younger than 48h), `active` (own commits),
@@ -454,7 +808,7 @@ and `dirty_check_failed`. `merged_dirty`, `closed_dirty` and `active` can be ove
 by discarding or forcing. The auto-prune reaper (`_auto_prune_once`) removes only
 `code == "merged"`; `closed` and `empty` stay manual.
 
-### Parallel execution & per-item progress (issue #435)
+### Parallel execution & per-item progress
 
 `prune-run` accepts a batch of names and processes them **concurrently** rather than one
 at a time. The design separates the two cost classes:
@@ -473,11 +827,11 @@ at a time. The design separates the two cost classes:
 - **Lock order: `_wt_lock(name)` → `_MAKE_LIVE_LOCK` → `_GIT_MUTATION_LOCK`.**
   This order must never be reversed. `_MAKE_LIVE_LOCK` is an `asyncio` lock, so it
   serializes only within the backend process; the exclusion against the gateway's
-  `/make-live` cutover is the gateway-held removal lease (`live-target/removal-lease`)
+  cutover is the gateway-held removal lease (`/api/gateway/live-target/removal-lease`)
   the removal takes before deleting. Every removal first acquires the worktree lock,
   then acquires the make-live lock before the live/staged protection re-check and holds
   it through deletion. A concurrent rebase cannot claim the checkout after removal's
-  initial fail-fast check, and a concurrent `/make-live` cannot stage the target between
+  initial fail-fast check, and a concurrent cutover cannot stage the target between
   the protected re-check and `git worktree remove`. Forced prune delegates to the same
   internal removal path rather than pre-acquiring either lock.
 - **Rebase gate.** `_worktree_remove` refuses immediately if `_wt_lock(name)` is already
@@ -504,8 +858,18 @@ name never has two workers racing to remove the same worktree. The frontend rend
 failure reason); the preview dialog maps the kept-list verdict codes to human-readable
 reasons so users can see why a worktree is a candidate or is kept.
 
-**Scan feedback:** the preview that opens that dialog (`prune-candidates`) runs `git` --
-and for merged- or closed-verdict candidates a `gh` lookup -- per worktree. Those
+**Scan feedback:** the preview that opens that dialog (`prune-candidates`) runs `git` per
+worktree, but asks GitHub once per `_PR_BATCH_HEADS` heads: `fleet_state._fetch_pr_rows` fetches every
+upstream PR of every head up front, in one `gh api graphql` call of aliased
+`pullRequests(headRefName:)` connections, the same newest-first rows
+`gh pr list --head <branch> --state all` returns. Each verdict rules on its head's rows
+exactly as on its own query; a head whose batch failed, and a PR found only in a legacy
+repo, are still looked up alone, and the removal re-check never reads the batch. The
+fleet rebuild uses the same batch for the branches whose cached answer is missing or
+stale (`_pr_statuses`, one freshness rule `_pr_cache_fresh` shared with
+`_pr_status_cached`), so the background refresher asks for its stale branches in one
+batch per `_PR_BATCH_HEADS` heads rather than once per branch; a single stale branch, and
+a head a failed batch did not answer, keep their own `gh pr list`. The
 per-worktree verdicts run concurrently, bounded by `_PRUNE_CONCURRENCY` (the same bound
 the parallel prune workers use), because a serial scan of a large fleet exceeds the
 gateway app proxy's 30s `_PROXY_TIMEOUT` and returns a 504. The scan is read-only git
@@ -534,10 +898,15 @@ probe for its advisory row. Low-level `systemctl()`, `is_active()`, and `main_pi
 keep only the cheap platform, executable, and bus-address checks, so a multi-query verb does
 not pay a five-second probe before every unit command. A provably absent bus address returns
 `no_session` without spawning systemctl, and that pre-spawn check is the only source of
-backend absence. Every spawned probe failure is operational except a positive permission-denied
-match, which is `sandboxed_away`; neither can become `PodBackendAbsent`. Probe and unit operations
+backend absence. On that branch the gate spawns no `--user` call; it asks only the SYSTEM
+manager (`systemctl show --property=LoadState user@<uid>.service`) which remedy the
+refusal names, and any answer, or none, leaves it `PodBackendAbsent`. Every spawned probe
+failure is operational except a positive permission-denied match, which is `sandboxed_away`;
+neither can become `PodBackendAbsent`. Probe and unit operations
 resolve `systemctl` through `platform_compat.trusted_system_bin()` and pass that absolute path to
 the subprocess seam; a PATH entry can neither execute code nor forge the removal-safety verdict.
+On macOS `launchctl` resolves the same way, and a missing trusted `launchctl` raises
+`LaunchdError` instead of falling back to `PATH`.
 If no trusted executable exists, the operation fails closed. Dev Fleet therefore refuses
 removal instead of treating the host as unable to contain a live pod. Spawned probes use
 `LC_ALL=C`, distinguish a reachable manager,
@@ -567,8 +936,15 @@ worktree removal never blocks the gateway event loop.
   `run/gateway-<port>.secret`, and falls back to the shared `.local_secret` only
   for a gateway predating the per-listener file — the shared slot is one per data
   home, so a live second gateway leaves it naming the other generation
-- `runtime.recent_journal(cfg, name, n)` — journalctl tail (blocking, offloaded)
-- `provision.has_venv(path)` / `provision.has_dist(path)` — filesystem checks (offloaded)
+- `runtime.recent_journal(cfg, name, n)` — journalctl tail (blocking, offloaded);
+  `journalctl` resolves through `platform_compat.trusted_system_bin()`, and with
+  none there the tail is a one-line "could not read the pod journal" note, never a
+  `PATH` lookup
+- `provision.has_venv(path)` / `provision.has_dist(path)` — "present AND built
+  from the artifact's current build input" checks (offloaded): a filesystem probe
+  gated by a per-checkout provenance stamp (see *Build-state provenance* below);
+  the Fleet poll calls `has_venv(path, require_stamp=False)` for the primary
+  checkout, whose venv Pull + Build rebuilds without stamping
 
 All blocking pod operations are offloaded via `asyncio.get_running_loop().run_in_executor(
 subprocess_executor(), ...)` to avoid blocking the gateway event loop.
@@ -578,9 +954,8 @@ Pod lifecycle verbs (`up`/`down`/`restart`/`provision`) shell the CLI via
 (`kiro_crew/__main__`, which also runs the required SSL-cert / UTF-8-console
 setup), never `-m kiro_crew.cli`. `kiro_crew/cli.py` has no
 `if __name__ == "__main__"` guard, so `python -m kiro_crew.cli <cmd>` imports the
-module, runs no `main()`, and exits 0 with no output — which turned every pod op
-into a **silent no-op the backend reported as success** (the "Stopped but still
-running" bug, issue #220). As defence-in-depth, `_pod_up` and `_pod_down` both
+module, runs no `main()`, and exits 0 with no output — which would turn every pod op
+into a **silent no-op the backend reported as success**. As defence-in-depth, `_pod_up` and `_pod_down` both
 re-check `runtime.active_names` after the CLI returns and fail closed
 (`pod not active after start` / `pod still active after shutdown`) — a CLI exit 0
 is never taken as proof of the state change, in either direction.
@@ -596,9 +971,36 @@ UTF-8. Returning `{}` there instead would launch the pod without the operator's
 variables and let `write_env_file` overwrite the file it could not read.
 `write_env_file` writes a UTF-8 mark back when the file had one, so a
 non-ASCII value keeps decoding as UTF-8 after a merge rather than falling to
-the locale decode.
+the locale decode. The mark is read off the bytes of the merge's one base read,
+never from a second open of the name.
+`read_env_file` answers `{}` for a file it cannot read, on purpose, for boot
+and display. `write_env_file` does not merge onto that answer: it reads its
+base strictly (`_read_env_bytes_for_write`). A missing file starts empty; the
+read goes through `atomic_write.retry_read_sharing_window`, which rides out a
+Windows sharing hold, and any read failure left after that raises `PodError`
+before anything is written. Merging onto `{}` would
+publish only the update and drop `CHECKOUT`, `PORT`, `SEED` and `APPROVAL`, and
+a dropped `APPROVAL` boots the pod on auto-approve. `pod up`, `pod restart` and
+the checkout pin stop with that message, and the operator runs them again.
 `_parse_env_text` also drops a leading mark, for `runtime_ports._read_peer_env`,
 which decodes the bytes itself, and Dev Fleet's strict pin reader does the same.
+
+The base read never follows a link at the env file's name. The pods directory
+is writable from inside the agent sandbox, and the writer runs outside it (the
+pod CLI, or a gateway-side caller of `pin_checkout`), so a `<name>.env` swapped
+for a link to a credential file would otherwise be parsed through the link and
+published back as a regular file the agent can read. The open is
+`platform_compat.open_file_no_reparse` with `links_only`: `O_NOFOLLOW` on POSIX,
+the reparse point opened as itself on Windows, where a symlink or junction is
+refused and a file whose reparse tag holds its own data (a cloud-files
+placeholder) still opens. A refused link raises `PodError` saying the file is a
+link and leaves it as it is. After that open, whether it found the file or not,
+the resolved path also goes through the seed reader's `is_sensitive_path` gate,
+and one that resolves into a protected location is refused the same way.
+`read_env_file` keeps its by-name read: its callers read only the fixed keys a
+pod defines (`CHECKOUT`, `PORT`, `PORT_AUTO`, `SEED`, `APPROVAL`, `CRONS`,
+`EMBEDDINGS`, `MEMORY`, `CPU` and the `--env` allowlist) as boot settings, and
+the one value written back from them is a port number the allocator validated.
 
 ### Pod runtime ownership
 
@@ -619,7 +1021,7 @@ they come from:
 |---|---|
 | `runtime_ports` | `derive_port`, the recorded-claim scan and `allocate_port` |
 | `runtime_attestation` | `port_owner`: the gateway PID record against the service manager's `MainPID`, with listener corroboration (`OWNER_FOREIGN` only when listeners exist and none is the pod's) |
-| `runtime_client` | `health`, `published_credential`, `mint_token` and `pod_api`, each gated on that verdict |
+| `runtime_client` | `health`, `published_credential`, `mint_token` and `pod_api`, each gated on that verdict. `mint_token` and `pod_api` take an optional `deadline=`, a `time.monotonic()` instant every exchange of the call ends by, `pod_api`'s own mint included: it rides `loopback_http`'s deadline socket, whose every connect, send and receive waits at most the time left, so a pod that sends a byte inside each per-wait timeout still ends the call by then, which raises `PodError`. An error answer is closed with the call, its socket with it, so no exchange outlives the call. Only `ctx.pods` passes one ([app-kit-platform](app-kit-platform.md) section 40); the CLI and Dev Fleet pass none, and each wait keeps only its own timeout |
 | `runtime_home` | fixture seeding, the OS home and runtime auth store, `cleanup_home`, `orphan_homes` |
 | `runtime_lifecycle` | `start_pod`, `stop_pod` (drain, reclaim, verify), `halt_pod` (stop only, HOME kept) and `install_backend` |
 | `runtime_boot` | `boot`, `pod exec` and the terminal-refusal record |
@@ -668,6 +1070,15 @@ while a unit under that name is active. A matching pin proceeds, and so does no
 pin with no live unit. Every refusal is about identity: acting on a basename
 collision would stop another repository's pod or delete its HOME.
 
+A pod name becomes the pod's home directory, its env file and the branch
+`feat/<name>`. The verbs that create a pod's state, `pod up` and `pod provision`,
+check it with `validate_new_name`: on every host it also refuses a name whose
+lower-cased part before the first dot is a Windows device stem
+(`constants.WINDOWS_DEVICE_STEMS`: `nul`, `con`, `com1`, ...), with the same
+`invalid pod name` error, before the user-bus check or the worktree lookup. The
+verbs on an existing pod keep `validate_name`, so a pod made under such a name
+earlier can still be stopped, restarted and pruned.
+
 A missing checkout is attributed only by git's retained worktree record for this
 repository. `repository._find_retained_worktree_path` includes a `prunable`
 record that normal discovery omits. When no record names the worktree, the agent
@@ -698,7 +1109,11 @@ predicate `pod ls` and `pod prune` use, rather than a bare directory probe — s
 symlinks are skipped and, on macOS, a name whose per-pod plist exists counts as
 *installed* rather than orphaned and is never reclaimed from underneath a
 concurrent `up`. That predicate keys on the pod root, liveness and plist and
-never on the checkout pin, so attribution is not its job.
+never on the checkout pin, so attribution is not its job. On systemd, liveness
+includes the pod's own evidence: a HOME whose `gateway.lock` a gateway holds, or
+that a process has open, is not an orphan. The removal then refuses: what uses it
+runs outside the unit (a gateway started by hand, say) and may be serving from this
+checkout.
 
 Attribution and teardown are ONE locked transaction. `_reclaim_pod_locked` runs
 entirely inside `runtime.pod_name_mutex` — the cross-process flock every mutating
@@ -767,7 +1182,7 @@ step needs before using them, so provisioning a **fresh** worktree (no
   whose entry conditions are that RFC accepted with a non-draft status and
   Phase 1 exercised beyond the author's host) and `_find_uv` locates `uv`
   (`kiro_crew.env.resolve_uv`: `uv.find_uv_bin()` from the declared `uv` wheel
-  first, then `PATH` — the one ladder pptx-maker's `resolve_uv` also consumes),
+  first, then `PATH` — the one ladder the backend SDK's `uv_executable` answers),
   it runs
   `uv venv --seed --allow-existing --link-mode clone --python <py3.12> .venv` then `uv pip install --link-mode clone
   --python .venv/bin/python --project <checkout> --editable <checkout> --group
@@ -790,7 +1205,7 @@ step needs before using them, so provisioning a **fresh** worktree (no
   after an interrupted pip run. The pip path is unchanged: after `python -m venv`, upgrades pip, then runs
   `pip install --editable <checkout> --group dev` so the PEP 735 `dev`
   dependency-group (pytest, flake8, isort, mypy, …) is present and the build
-  gate can run inside the pod venv (issue #230). `pip --group` needs pip
+  gate can run inside the pod venv. `pip --group` needs pip
   ≥ 25.1; if the command exits nonzero (older pip) it falls back to a
   runtime-only `pip install --editable <checkout>` and `_say`s a warning that
   dev tools were skipped — provisioning never hard-fails just because the dev
@@ -798,12 +1213,12 @@ step needs before using them, so provisioning a **fresh** worktree (no
   [Shared Dependency Cache for Worktrees](../../request-for-change/rfc-shared-dependency-cache.md).
 - **dist (`build_dist`)** — before `npm run build`, calls
   `ensure_node_modules(website)`: if `website/node_modules/.bin/tsc` is missing
-  it runs `npm ci` (falling back to a NON-MUTATING `npm install
+  or its provenance stamp no longer matches `website/package-lock.json`, it runs `npm ci` (falling back to a NON-MUTATING `npm install
   --no-package-lock` on lockfile drift — the flag keeps the fallback from
   rewriting the tracked `website/package-lock.json`, so provisioning never
   dirties the worktree), otherwise
   it skips (fast idempotent path). Without this, a fresh worktree's `npm run
-  build` dies with `tsc: command not found` (issue #229).
+  build` dies with `tsc: command not found`.
 
 ### Pod Unit Self-Heal
 
@@ -811,13 +1226,17 @@ The unit template is written once by `pod install`, so a machine keeps whatever 
 installed. On `pod up`, the pod CLI re-renders it when the installed unit is one this
 build will not boot:
 
-1. Detects a stale unit via `unit.unit_is_current(cfg)`, which fails on either of two
+1. Detects a stale unit via `unit.unit_is_current(cfg)`, which fails on any of three
    triggers:
    - the baked `ExecStart` binary no longer exists — `unit.unit_exec_ok(cfg)` reads the
      unit file and checks `os.access(exe, os.X_OK)` on the baked path (typically the
      worktree it resolved into was pruned)
    - the unit carries a directive this build has removed (`unit._REMOVED_DIRECTIVES`,
      currently `ExecStopPost=` — see the pod module's teardown section)
+   - the unit lacks a directive this build requires (`unit._REQUIRED_DIRECTIVES`,
+     currently `RestartPreventExitStatus=`, which makes a boot refusal terminal,
+     `LimitCORE=`, which keeps a crashed pod from waiting minutes on its core file,
+     and `TimeoutStopSec=`, which bounds a stop; see *Pod stop timeout*)
 2. Re-renders the unit with a currently-valid binary (`unit.install_unit(cfg)`)
 3. Runs `daemon-reload`
 4. Audits the self-heal event
@@ -828,6 +1247,22 @@ worktrees are pruned after the unit was installed. The second is the upgrade pat
 unit installed by an older build would otherwise keep a teardown hook that races the
 pod's own subprocesses and wipes the HOME on the stop half of a `Restart=`, and it
 would keep doing so until someone reinstalled by hand.
+
+### Pod stop timeout
+
+`systemctl --user stop` returns when the stop job ends, so every wait above it must
+outlast what systemd may take. The unit sets `TimeoutStopSec` to
+`pod.config.POD_STOP_TIMEOUT_SECS`, the live gateway unit's shutdown budget
+(`gateway_shutdown_budget.TOTAL_SHUTDOWN_BUDGET_SECS`). systemd allows that long for
+SIGTERM and again for the SIGKILL after it, so `halt_pod` and `stop_pod` wait
+`SYSTEMCTL_STOP_WAIT_SECS` (twice that, plus a margin). Dev Fleet's `_pod_down` gives
+`kirocrew pod down` `_POD_DOWN_TIMEOUT_SECS`, which adds the unit refresh, the cgroup
+drain and the CLI start, and the `pod_down` MCP tool's client timeout is above that,
+so the gateway's bound fires first and names the cause. A shorter wait reports a pod
+that is still stopping as a failed `pod down`. Before stopping, `halt_pod` and
+`stop_pod` re-render and reload a stale installed unit even when no teardown hook is
+loaded, so required directives such as `TimeoutStopSec=` apply to the stop, and
+refuse to stop if that refresh fails.
 
 ## Background Tasks
 
@@ -845,17 +1280,24 @@ would keep doing so until someone reinstalled by hand.
   `dev_fleet_auto_prune`. Cancelled on `dev_fleet_cleanup`.
 - **Fleet cache** — 10s TTL. Cold requests block on fresh data; warm requests serve stale
   and background-refresh. Concurrent rebuilds (the background revalidate plus any number
-  of `?fresh=1` requests) coalesce onto a single in-flight build, so a rebuild never costs
-  more than one `gh pr` round-trip per branch. A successful `_worktree_remove` evicts that
-  worktree from the cached snapshot and zeroes the timestamp, so the next response stops
-  listing a removed worktree without waiting for a rebuild. An eviction also tombstones the
+  of `?fresh=1` requests sent before it begins) coalesce onto a single in-flight build,
+  so a rebuild costs at most one batched PR lookup per `_PR_BATCH_HEADS` stale
+  branches, plus one `gh pr list` per branch the batch did not answer. A successful
+  `_worktree_remove` evicts that worktree from the cached snapshot and zeroes the
+  timestamp, so the next response stops listing a removed worktree without waiting for
+  a rebuild. An eviction also tombstones the
   name against an eviction counter: a rebuild that started before the removal still read the
   worktree from git, so it re-applies any eviction recorded after it began rather than
   storing a snapshot that would resurrect the row. Tombstones are reaped by the first build
   that started after them, so a worktree later re-created under the same name is not hidden.
   The dashboard refreshes with
-  `?fresh=1` after every mutating action (and on the explicit Refresh button) so it never
-  renders the pre-mutation snapshot.
+  `?fresh=1` after every mutating action (and on the Refresh item of the toolbar's More
+  actions menu) so it never
+  renders the pre-mutation snapshot. So a `?fresh=1` request joins only a build that
+  has not begun reading (`_FLEET_INFLIGHT_BEGUN`). A build that began earlier read git
+  and the pods before the action finished: the request lets it land and answers from a
+  build that starts after it (`_fleet_refresh(after_action=True)`). The cold first load,
+  the startup warm build and the status refresher still join any build in flight.
 
 ## Async Runs
 
@@ -908,8 +1350,8 @@ happens (zero overlap against a non-empty buffer), the client inserts a visible
 `[… lines missed …]` marker line into the panel so the transcript never
 silently overstates its completeness — the panel is the best client-side
 reconstruction plus an explicit gap signal, not a guaranteed-complete
-transcript. The heuristic's retirement path (a `since=<index>` cursor or raised
-tail on `/run` for a guaranteed-complete log) is tracked in issue #321.
+transcript. A guaranteed-complete log would need a `since=<index>` cursor or a
+raised tail on `/run`.
 
 **Reattach on button-click (single-flight).** The provision endpoint is
 single-flighted per checkout: if a provision is already running it replies
@@ -954,19 +1396,20 @@ provision cannot be dismissed. A successful response therefore survives reload.
 
 Dev Fleet's two slowest actions — **Restart Gateway** and **Sync (Pull+Build)** —
 narrate their progress so users don't read them as hung and fire them again. A
-duplicate Restart Gateway causes a second real ~10s gateway outage
-([issue #639](https://github.com/kirodotdev/KiroCrew/issues/639)).
+duplicate Restart Gateway causes a second real ~10s gateway outage.
 
 ### Restart identity handshake
 
-`POST /api/apps/dev-fleet/restart-gateway` (gateway process) returns `{"ok": true, "start_id": …}`
-after the platform manager accepts the restart. Linux schedules detached
-`systemd-run`; macOS submits `launchctl stop` under the loaded contract described
-below. The bounce happens after the response, so success does not mean the new
-gateway is serving yet.
+Restart is the dashboard's `POST /api/restart`, which answers `{"ok": true, "status":
+"restarting"}` before it drains running work and re-execs the gateway, so success does
+not mean the new gateway is serving yet. A real cutover (`POST
+/api/gateway/live-target/cutover`) answers once the platform manager accepts its restart:
+Linux schedules detached `systemd-run`; macOS sends `launchctl kill TERM
+gui/<uid>/<label>` once the installed and loaded restart contracts check current.
 
-To close that gap the backend captures the unit's **start identity** BEFORE
-scheduling the restart and hands it to the frontend:
+To close that gap the page waits for a new **start identity**: the cutover captures it
+BEFORE scheduling the restart and returns it, and for `POST /api/restart`, which names
+none, the page reads it from the backend's `/api/health` first:
 
 - **Identity is manager-specific.** systemd uses
   `ExecMainStartTimestampMonotonic`; launchd uses the loaded job PID. Both change
@@ -975,12 +1418,19 @@ scheduling the restart and hands it to the frontend:
   in its `run/gateway-<port>.pid` sidecar — written before readiness is
   published, rewritten by the replacement, and consumed by the same
   changed-identity comparison unchanged.
-- The current identity is reported by extending the existing **`/health`**
-  surface (`{status, start_id}`). Because the gateway proxies only
-  `/apps/dev-fleet/api/*` to the backend, the same handler is registered at
-  **`/api/health`** and the dashboard polls **`/apps/dev-fleet/api/health`**
-  (the bare `/health` stays HMAC-exempt for the gateway's internal liveness
-  poll). The gateway is treated as recovered ONLY when the reported `start_id`
+- The current identity is reported on the proxied **`/api/health`** route
+  (`{status, start_id}`), and the dashboard polls
+  **`/apps/dev-fleet/api/health`**, because the gateway proxies only
+  `/apps/dev-fleet/api/*` to the backend. The bare `/health` is liveness only
+  (`{status}`): it stays HMAC-exempt for the gateway's internal 15 s liveness
+  poll and reads nothing from the service manager, because each identity read
+  can spawn two `systemctl` scopes. `/api/health` reads the identity through
+  `_cached_gateway_start_id`: concurrent requests share one in-flight read, and
+  a finished read (a stamp, or `null`, also for a read that raised) is reused
+  for 2 s. The handshake polls about every 2 s, so the reuse delays recovery by
+  at most one poll. The cutover calls the uncached `_gateway_start_id` right
+  before the bounce. The gateway is treated as
+  recovered ONLY when the reported `start_id`
   DIFFERS from the one captured before the restart. A 200 from the old process
   still winding down returns the SAME identity and is correctly NOT counted as
   recovered.
@@ -995,9 +1445,13 @@ scheduling the restart and hands it to the frontend:
   is not up at all fails differently — the proxy answers 502, or the fetch
   rejects — so this rule does not fire while the new process is still starting.)
 - **Make Live reuses the same handshake** — a cutover is a restart into
-  different code with the identical early-200 hazard, so a real
-  `POST …/make-live` cutover also returns the pre-restart `start_id` and the UI
-  recovers on an identity change.
+  different code with the identical early-200 hazard, so a real cutover returns
+  the pre-restart `start_id` and the UI recovers on an identity change.
+- **A restart in place keeps its identity.** `POST /api/restart` re-execs the
+  gateway in place, which keeps the systemd main-process stamp and the run-marker
+  pid, so the page may never see a different one. The dashboard reloads the tab
+  itself instead: the restart pushes its `restarting` step, which arms the tab's
+  reload on the next reconnect. The page's 60 s timeout stays the fallback.
 
 ### Completed-cutover Undo banner
 
@@ -1028,7 +1482,7 @@ so the slow window cannot be re-fired. The poll is bounded (`RESTART_TIMEOUT_MS`
 `kirocrew logs`") instead of spinning forever.
 
 **The lockout starts before the overlay does.** The restarting flag only goes
-true once `POST …/make-live` has *returned*, but that request is itself what
+true once the cutover POST has *returned*, but that request is itself what
 writes the live-target pointer and issues the restart — a Restart fired inside
 that window can tear the gateway down between the pointer write and the restart,
 leaving a stale process running against the new pointer. Every global action
@@ -1056,7 +1510,7 @@ onto the run entry (`step` / `step_label`), so `/run` can name the CURRENT step
 even after the marker scrolls out of the 60-line output tail window. The
 frontend shows that label beside the "Syncing" spinner. This reuses the
 existing `_RUNS` / `::step::` / `/run` run-tracking mechanism — the same channel
-the provision log panel uses (#320) — rather than adding a second one.
+the provision log panel uses — rather than adding a second one.
 
 `sync_run_id` — the pointer a freshly-mounted page reattaches that stepper to —
 and each row's `provision_run_id` are read at **request time** and overlaid onto
@@ -1131,8 +1585,11 @@ tracked files, untracked files, and installed packages:
    --porcelain --untracked-files=normal -- website` empty) — the same check the
    fingerprint is STAMPED behind, re-checked before it is TRUSTED, so an untracked
    `website/` file added between build and skip cannot ride through;
-3. `node_modules` is complete against the lockfile (`npm ls --all` exits 0), which
-   closes the partial-tree residual a bare "populated" check would leave;
+3. `node_modules` is complete against the lockfile (`npm ls --all` exits 0, or
+   its only problems are `invalid` packages their parent declares optional: the
+   nested platform build `npm ci` skips for this host resolves to a hoisted copy
+   of another version), which closes the partial-tree residual a bare
+   "populated" check would leave;
 4. a build-source fingerprint — the git tree id of `website/` stamped beside the
    staged bundle on the last successful build, and only when that build's tree was
    clean — equals the incoming ref's `website/` tree.
@@ -1191,8 +1648,10 @@ absolute. Copies `static/dist` does not serve are swept under the staging lock, 
 the served one by file identity rather than path spelling, and nothing is swept
 while `static/dist` is a link that resolves nowhere. A `static/dist` that is still
 a real directory is renamed aside once when the first stage replaces it with the
-link; a gateway already running then, one whose build routes were resolved from
-that directory at start, answers 404 for the build until it restarts, and the
+link (copied aside and removed instead where an overlay filesystem refuses to
+rename a directory from a lower image layer); a gateway already running then,
+one whose build routes were resolved from that directory at start, answers 404
+for the build until it restarts, and the
 stage log says to restart it. The same holds on every re-stage of an older target
 revision that builds in place: its gateway resolved the copy it started on, which
 the re-stage sweeps, so the stage log says to restart that gateway too. The run script stops at the first non-zero step,
@@ -1275,6 +1734,23 @@ per-user quota is how a managed host says the same thing, and the operator-facin
 sentence names neither a single filesystem nor a single budget: the install writes
 both the scratch and the package cache, which need not share a filesystem, and
 each can exhaust bytes or file slots while the other looks healthy.
+
+**A fallback pass discloses that it rehearsed the wrong filesystem.** A pass
+earned in `TMPDIR` measured a room budget the real `npm ci` is not charged
+against, so a bare pass would be the silent twin of the loud out-of-room refusal
+this step exists to remove — the sync proceeds and the real install fails for room
+after the merge. So `_make_scratch` returns a third value, the fallback reason or
+`None`, and `probe` surfaces it on the pass `preflight:` line, which LEADS with
+the same `incoming lockfile is installable` affirmation a faithful pass gets and
+then appends the disclosure
+(`incoming lockfile is installable; rehearsed in TMPDIR rather than the checkout's filesystem (<reason>)`)
+— so the line still reads as a pass — without changing the verdict. The reasons are named apart because they merit different
+attention: the checkout path does not exist, the checkout is not writable, the
+checkout path could not be read (an `OSError` resolving it), the
+checkout's git does not yet hide the scratch name (the ignore rule ships
+separately from the probe code, so a checkout on an older ref has none — the one
+reason that self-heals when the checkout advances), and the checkout refused the
+directory with a non-out-of-room error. A repo-hosted pass keeps the generic line.
 
 **Abandoned scratch directories are swept before a new one is created.** `probe`
 removes its own in a `finally`, so what survives is a run that never reached it —
@@ -1433,7 +1909,10 @@ cosmetic leak into a wedged Pull+Build, so late lines are dropped instead. What
 that costs is precise: everything the STEP ITSELF wrote is relayed, since its
 bytes are in the pipe by the time `wait()` returns; what can be dropped is output
 written after the cutoff by something that outlived the step, which is the
-survivor this bound exists for.
+survivor this bound exists for. A pump still alive after that join writes
+`step pid=<n> exited rc=<rc>, output pipe still held`, and an interrupt that kills
+and reaps the step writes `step pid=<n> killed on interrupt`, so a leftover can be
+matched to its step. Neither line carries the command or its output.
 
 **This runner is the SOLE writer to its stdout pipe, and that is what makes the
 byte bound real.** Capping our own writes bounds nothing while a step also owns
@@ -1491,12 +1970,19 @@ raises it too, although no restart is needed for that build.
 
 ## Make Live
 
-`POST /api/apps/dev-fleet/make-live` — served by the **gateway process**, not the
-Dev Fleet backend — repoints the live gateway at a different worktree by writing a
+Core's `POST /api/gateway/live-target/cutover` — served by the **gateway process**,
+not the Dev Fleet backend, and called by the page with the owner's session — repoints
+the live gateway at a different worktree by writing a
 **live-target pointer file** (`live_target.json`). The gateway resolves this
 pointer at startup and `execve`s into the named checkout's own `kirocrew` binary
-— moving the working directory and `PATH` with it. No service definition is
-ever mutated.
+— moving the working directory and `PATH` with it. An `execve` that fails leaves
+the installed build booting in the directory it started in. The installed unit file is
+never edited. When Dev Fleet can drive a systemd user unit, the cutover also restages
+that unit's drop-in (see *Three outcomes*).
+
+The exec's `PATH` is the checkout's venv `bin`, then the inherited `PATH`, or, when
+none is inherited, the platform's default search path (`os.defpath`) without its
+empty or `.` entries, which would name the current directory.
 
 The mechanism is the version-selector shape used by `rustup` (reads
 `rust-toolchain.toml`), the Go toolchain (`go` execs from the `toolchain` line
@@ -1541,26 +2027,34 @@ worktree's lifecycle script could write. A per-backend carve-out (the shape
 md-notebook's Notes state uses) therefore hands a routine Pull+Build the power to
 choose the gateway's next image. Instead:
 
-- **The cutover runs in the gateway** (`gateway_routes.handle_make_live` →
-  `live._make_live`). `_make_live` refuses with `wrong_process` if it is ever
-  invoked in a process that has a pointer provider installed (i.e. the backend).
-  `_MAKE_LIVE_LOCK` / `_MAKE_LIVE_COMMITTED` live in the gateway with it, so
-  `restart-gateway` moved too.
+- **The cutover runs in the gateway** (core's `POST /api/gateway/live-target/cutover`
+  → `gateway_cutover.cutover.make_live`, app-kit-platform.md §52), with the gateway's
+  own target check (app-kit-platform.md §52). Dev Fleet has
+  no cutover route of its own, so there is one lock, one latch and one lease registry.
+  It refuses with `wrong_process` if it is ever invoked in a process that has a
+  pointer provider installed (i.e. the backend).
 - **The backend reads pointer state through the gateway.** `server.main` installs
   a `GatewayPointerBroker` (`pointer_broker.py`) as `live`'s pointer provider: it
-  exchanges the app secret at `POST /api/apps/dev-fleet/token` and reads
-  `GET /api/apps/dev-fleet/live-target` (30 s display cache; `fresh=1` for the
-  removal guards). The broker aims at `KIROCREW_BOUND_PORT`, which
-  `apps/backend.py` hands to this one backend at spawn from the gateway's own
-  environment — the port is exported the moment it is reserved
+  exchanges the app secret at `POST /api/apps/dev-fleet/token` and reads core's
+  `GET /api/gateway/live-target` (30 s display cache; `fresh=1` for the removal
+  guards), which answers the token through the manifest's exact
+  `=/api/gateway/live-target` entry. It sends the token as `?token=` and exchanges again 30 s before
+  the exchange's `expires_in` runs out, so a read never presents an expired token;
+  a 401 or 403 still re-exchanges once, which covers a gateway that sends no
+  `expires_in` or restarted with a new signing key. The broker aims at `KIROCREW_GATEWAY_ORIGIN`, which
+  `apps/backend.py` builds for every backend at spawn from the gateway's own
+  `KIROCREW_BOUND_PORT` — the port is exported the moment it is reserved
   (`dashboard.server._reserve_dashboard_port`, before any backend spawns;
-  `_export_bound_port` republishes it once the site serves), and
-  `dashboard.server.start_dashboard` spawns this backend in a second wave
-  (`apps.backend.DEV_FLEET_APP_NAME`; the main wave still runs before
-  `runner.setup()` so every other app's startup hooks find their backend up). A
-  backend spawned before the bind would have no port for its whole lifetime;
-  `test_bound_port_backends_start_only_after_the_export_and_the_rest_before_setup`
-  pins both orders.
+  the headless entrypoint, which reserves no socket, exports it through
+  `_export_bound_port` once its site serves), so
+  `dashboard.server.start_dashboard` spawns this backend in the one boot wave
+  with every other app, before `runner.setup()`. A gateway bound to a specific
+  non-loopback interface gets no origin, so the broker is unconfigured there and
+  live state reads as unavailable.
+  A broker call made while the gateway is still booting waits in the reserved
+  socket's backlog until the listener accepts; one that outlasts the broker's 5 s
+  timeout is a broker outage, handled as below.
+  `test_every_app_backend_starts_in_one_wave_before_setup` pins the order.
   `_live_worktree_path`, `_staged_target_resolved` and
   `_staged_cancel_available` route through it. A broker outage raises
   `PointerUnavailable` — never `None`: the fleet view degrades (no row is marked
@@ -1578,7 +2072,7 @@ choose the gateway's next image. Instead:
   as visible text beside it ("Packaged install: can't confirm this checkout is
   running.", also the badge's `title`) instead of the plain **live** badge. A pointer outage is
   `live_state_known: false`, not this field.
-- **No inline filesystem reads on the gateway loop.** `_make_live_inner` now runs
+- **No inline filesystem reads on the gateway loop.** `_make_live_inner` runs
   on the loop that serves the whole dashboard, so every probe of the pointer, the
   checkout path or the service drop-in (`snapshot`, `_staged_target`, `exists`,
   `_in_pod`, `_same_path`, the plan's `validate`, `write_target`, `restore`,
@@ -1586,22 +2080,29 @@ choose the gateway's next image. Instead:
   (`repository._find_worktree_by_path`) and the live-path resolution
   (`_live_worktree_path`'s pointer/running-checkout comparison and the launchd
   link read) hop to the subprocess executor, and the service backends' own
-  filesystem work (the systemd drop-in write, the launchd launcher write, plist
+  filesystem work (the systemd drop-in write, the stat that picks the live unit's
+  name, the launchd launcher write, plist
   probes before status and restart, the foreground confinement/marker scan and
-  detached spawn) does the same inside `gateway_service.py`; only in-memory state
+  detached spawn) does the same inside `service/gateway_backends.py`; only in-memory state
   and the `_MAKE_LIVE_LOCK` checks stay inline.
 - **Removal leases, held in the gateway's memory** (`live.acquire_removal_lease` /
-  `renew_removal_lease` / `release_removal_lease` / `removal_in_progress`; routes
-  `POST` / `PUT` / `DELETE /api/apps/dev-fleet/live-target/removal-lease`), replace
+  `renew_removal_lease` / `release_removal_lease` / `removal_in_progress`; core's routes
+  `POST` / `PUT` / `DELETE /api/gateway/live-target/removal-lease`, through the
+  manifest's exact entry), replace
   the exclusion `_MAKE_LIVE_LOCK` provided when the cutover and a worktree removal
   ran in one process. The backend takes a lease on the worktree it is about to
   remove (`live.removal_lease`, via `GatewayPointerBroker`) and holds it across the
   protection re-check and `git worktree remove`; the gateway refuses a lease while
-  `_MAKE_LIVE_LOCK` is held or a cutover has committed, and `_make_live` /
-  `_restart_gateway` refuse `busy` while any lease is live — checked again under
-  `_MAKE_LIVE_LOCK`, where no new lease can be granted, so the window is closed from
-  both sides. A restart tree-kills the backend, which is why it must not land
-  mid-removal. Three properties carry the design:
+  `_MAKE_LIVE_LOCK` is held, a cutover has committed or a restart of the gateway is
+  claimed or pending (`kiro_crew.restart_pending`), and the cutover refuses `busy`
+  while any lease is live — checked again under `_MAKE_LIVE_LOCK`, where no new lease
+  can be granted, so the window is closed from both sides. A restart tree-kills the
+  backend, which is why it must not land mid-removal. The page's Restart is the
+  dashboard's `POST /api/restart`, which, like every in-gateway restart, refuses while
+  a lease is live: it answers `409 removal_in_progress` with a denied row, and the
+  lease route grants no lease while a restart of the gateway is under way
+  (app-kit-platform.md § 52, "A restart never overlaps a cutover or a removal"). Three
+  properties carry the design:
   - **A lease is a capability.** `POST {path}` returns an unguessable token
     (`secrets.token_urlsafe(24)`); `PUT {token}` (heartbeat) and `DELETE {token}`
     require it, and a wrong token is a no-op. The shared Dev Fleet app credential is
@@ -1681,7 +2182,8 @@ choose the gateway's next image. Instead:
   stub is a point fix for the one hidden leaf whose absence is a code-execution
   input; the other file leaves in `sandbox._CREW_HIDDEN_LEAVES` share the
   absent-mask gap (secret disclosure, not execution) and are tracked as a separate,
-  class-level follow-up rather than closed here.
+  class-level follow-up rather than closed here (the leaves closed so far are listed in
+  [security](security.md), from *Channel credentials* on).
   `read_target_reason` reads the stub as `(None, None)` exactly like an absent
   file. A present `checkout` of another type, or a missing key, is still reported
   as a defect. **Downgrade note:** the stub is an ordinary file and survives a roll
@@ -1694,14 +2196,29 @@ choose the gateway's next image. Instead:
   (`backend_confined`: a replacement spawned inside the sandbox would inherit its
   confinement). In the gateway there is no confinement, so the last-resort
   foreground restart is *attempted* there — the same detached `kirocrew restart` the CLI's own restart uses.
+  It is never attempted for a gateway a generated service definition launched
+  (`_foreground_eligible` reads `launched_as_managed_service()` in the gateway):
+  the detached restart would run in the unit's cgroup and be stopped with the
+  gateway it stops, so Restart Gateway answers with the service reason and the
+  manual command, and Make Live is staged only.
 
 ### Live-worktree resolution
 
 `_live_worktree_path()` checks `live_target.read_target()` FIRST (after the
-TTL cache), before any launchd/systemd service-definition probe. A cutover
-writes the pointer and never touches the service definition, so the unit's
+TTL cache), before any launchd/systemd service-definition probe. A staged-only
+cutover writes the pointer and does not restage the service definition, so the unit's
 `WorkingDirectory` still names the checkout the gateway was installed from.
 Reading the definition first would report that stale checkout as live.
+A service definition answers only with a path that `live_target.validate` accepts
+as a checkout (`_service_checkout`). The unit that `kirocrew service install`
+writes sets `WorkingDirectory` to the home directory, so the probe goes on to the
+`path=` of `ExecStart`, and then to the running checkout.
+When neither the pointer nor a service definition names a checkout (a gateway
+started by hand on a host with no installed service), the answer is the
+checkout the gateway is executing (`_running_checkout`). Like any other answer it
+marks the live row and is what `already_live` and the removal guards check, and
+the first Make live records it as the `previous_checkout` that Switch back
+returns to. A packaged install has no such checkout and still resolves to `None`.
 
 ### Request / Response
 
@@ -1783,6 +2300,36 @@ Fleet can also bounce the gateway:
   on Linux, bounded graceful `launchctl stop` on macOS), sets the
   `_MAKE_LIVE_COMMITTED` latch, and returns `start_id` for the restart handshake.
   The next gateway process reads the pointer and execs into the target checkout.
+  On Linux this restart, like Restart Gateway's, first runs
+  `systemctl --user reset-failed <unit>` (best-effort): the unit's
+  `StartLimitBurst` counts operator-requested starts too, so a few cutovers in a
+  row would otherwise leave it stopped with `start-limit-hit`. A crash loop after
+  the restart is still capped.
+  On Linux the live unit is the first of `kirocrew.service` (the name the setup
+  guide and the user-scope remedy of `kirocrew service install` write) and
+  `kirocrew-gateway.service` whose unit file is in `$XDG_CONFIG_HOME/systemd/user/`
+  (`~/.config/systemd/user/` when the variable is unset), else `kirocrew.service`.
+  When both unit files exist, the user unit whose cgroup holds the gateway is the
+  answer, in any state. The gateway reads its own `/proc/self/cgroup`. The Dev
+  Fleet backend runs in a transient scope, so it reads its parents up to the
+  gateway. A unit that relaunches is `active` for a moment of each attempt, so its
+  state cannot decide. When no read finds a unit, one `systemctl --user is-active
+  kirocrew.service kirocrew-gateway.service` picks the first that is `active`,
+  `reloading` or `refreshing`, else `kirocrew.service`. The status, the restart and
+  the drop-in then name that unit.
+  Inside a pod the unit is the pod's own. With one unit file or none, the choice is a
+  file stat that runs off the loop, so the fleet poll starts no `systemctl` for it.
+  `systemctl --user cat` still decides whether the manager knows that unit. Before the restart the
+  cutover restages the unit's `make-live.conf` drop-in, so `WorkingDirectory` and
+  `ExecStart` name the target. The drop-in's `PATH` is the target's venv `bin`,
+  then the gateway's own `PATH` (the unit's entries, because the cutover runs in
+  the gateway the unit started), then `~/.local/bin`, `/usr/local/bin`, `/usr/bin`
+  and `/bin`. Each entry is kept once, in its first place. An inherited entry that
+  is not absolute, or that has a control character, is left out. The venv `bin`
+  that holds the gateway's interpreter, which is the venv `bin` of the checkout the
+  cutover replaces, is left out too, so each cutover adds no entry. On macOS the
+  launcher that the cutover writes for the LaunchAgent gets its `PATH` the same
+  way (`gateway_service.cutover_path`), so the agent's own entries stay on it.
 - **Foreground last resort**: when the manager probe reports one of
   `no_systemd` / `no_user_unit` / `no_launchd` / `no_agent` — nothing to drive at
   all, e.g. a terminal-launched gateway on a host whose per-user systemd cannot
@@ -1793,7 +2340,10 @@ Fleet can also bounce the gateway:
   systemd > launchd > foreground, POSIX-only, and requires: an UNCONFINED
   backend (no `KIROCREW_SANDBOX_ACTIVE` marker, not inside
   `kirocrew-agents.slice` — a replacement spawned from inside the sandbox or
-  cgroup scope would inherit that confinement for the gateway's whole life);
+  cgroup scope would inherit that confinement for the gateway's whole life); a
+  gateway no generated service definition launched (see *Foreground restart*; a
+  definition old enough to lack the launch marker is not detected, and
+  `kirocrew doctor` asks for its re-install);
   exactly ONE run-marker whose recorded pid is alive; and the marker's own
   recorded `kirocrew` launcher (keystone-fenced `run/` dir — there is
   deliberately NO `PATH` fallback, which an agent-planted `~/.local/bin/kirocrew`
@@ -1854,7 +2404,8 @@ unusable worktree instead of promising a cutover that would then be refused.
 Rejects with a distinct message for each: empty/blank value; control characters
 (ord < 0x20 or 0x7F); unresolvable path; path is not a directory; missing
 `target_bin` (`.venv/bin/kirocrew`, or `.venv/Scripts/kirocrew.exe` on Windows);
-`target_bin` not executable; no `src/kiro_crew` directory in the checkout.
+`target_bin` not executable; no `src/kiro_crew` directory in the checkout; a
+checkout, `target_bin` or `src/kiro_crew` that cannot be stat'ed.
 Returns the resolved checkout path on success.
 
 ### Rollback semantics
@@ -1938,7 +2489,8 @@ Two different jobs live in that one dict, and they are worth keeping apart:
 - **What git writes on a read.** `GIT_OPTIONAL_LOCKS=0` is also not a config key.
   `git status` refreshes the index's stat cache and saves it back under
   `index.lock`, so a command that is a read to its caller is a **write** to the
-  repository. Every fleet render runs one per row, so without this the fleet
+  repository. The fleet render runs one per row whose cached `dirty` is older than
+  `_DIRTY_TTL` (300 s), and one per row whose git facts key moved, so without this the fleet
   contends with the operator's own git for the lock on the ordinary path. Pinned on
   the env chokepoint rather than as `--no-optional-locks` per call site, so the argv
   this module builds keeps naming just its subcommand and a read added later
@@ -2052,8 +2604,10 @@ name than the same remote written without a query.
 
 ## Output Redaction
 
-All user-visible output passes through `redact_credentials()` and
-`redact_exfiltration_urls()` before HTTP response serialization.
+All user-visible output passes through `runtime._redact()` (`kiro_crew.security.redact`,
+the exfiltration-URL and credential passes together) before HTTP response
+serialization; the agent-tool relay (`agent_tools.py`) applies
+`redact_exfiltration_urls()` and `redact_credentials()` to a refusal message.
 
 ## Platform Behavior
 
@@ -2061,7 +2615,7 @@ The app declares `platform.os: ["macos", "linux", "windows"]` in `app.json`,
 because that is where it genuinely runs: the fleet view, PR status, commit and
 disk figures, Provision, Sync, Rebase and Prune are git and filesystem work with
 no service-manager dependency in them. The pod plane needs systemd `--user` on
-Linux or launchd on macOS; Windows has no supported pod backend. Make Live stages
+Linux, launchd on macOS or Task Scheduler on Windows. Make Live stages
 its pointer on every platform (only the automatic restart needs a drivable service manager).
 The app says so in the UI rather than in the manifest — a `highlights` line
 states the pod requirement, and `GET /api/fleet` carries the reason that renders
@@ -2071,7 +2625,7 @@ Declaring one platform per capability is not expressible here: `os` is a single
 list describing the whole app, so any value is a summary. `["linux"]` was the
 wrong summary — it read as "does not run on macOS" for an app whose non-pod half
 runs there fine, which is the same misinformation in the opposite direction from
-the pre-#1254 silence (an absent `platform` block defaults to
+omitting the block (an absent `platform` block defaults to
 `["macos", "linux"]`, quietly advertising macOS parity).
 
 The declaration is **not** an install gate for this app: `installMode` is the
@@ -2087,11 +2641,93 @@ things:
 | Flag | Meaning | True when |
 |---|---|---|
 | `_POD_IMPORTED` | the `kiro_crew.pod` modules imported, so its platform-neutral helpers are callable | the import succeeded (any platform) |
-| `_POD_AVAILABLE` | pods can actually **run** here | Linux with `systemctl` on PATH, or macOS with `launchctl` on PATH |
+| `_POD_AVAILABLE` | pods can actually **run** here | Linux with `systemctl` on PATH, macOS with `launchctl` on PATH, or Windows with `schtasks.exe` in a trusted system directory |
 
-Build state (`prov.has_venv` / `prov.has_dist`, plain filesystem checks) is computed
+Build state (`prov.has_venv` / `prov.has_dist`) is computed
 on every platform, outside the pod-runnable gate, so a host without a runnable pod
 backend still reports which worktrees are built.
+
+#### Build-state provenance
+
+`has_venv` / `has_dist` (and the internal `_has_node_modules` guard) mean
+**present AND built from the artifact's current build input**, not merely
+present. Each is keyed on the **build input**, not on HEAD, so a commit that
+changes no input leaves the artifact current and does not force a needless
+rebuild:
+
+| artifact | build input | where the built-from id is recorded |
+|---|---|---|
+| `venv` | `pyproject.toml` + `setup.cfg` oids (deps are dynamic: `pyproject.toml` sets `dynamic = ["dependencies", "optional-dependencies"]` and the real `install_requires`/extras live in `setup.cfg`) | the manifest below |
+| `node_modules` | `website/package-lock.json` + `website/package.json` blob oids (`npm ci` installs exactly the lockfile, and refuses one that disagrees with `package.json`) | the manifest below |
+| `dist` | `HEAD:website` tree oid | the EXISTING `build-id.json` the dist already carries (see below) |
+
+**The dist reuses the frontend's own fingerprint — it does NOT get a manifest
+key.** `website/vite.config.ts`'s `buildIdPlugin` already writes the `HEAD:website`
+tree id as `websiteTree` into the dist's `build-id.json` on every `vite build`
+(provision's own and the Dev Fleet sync's), and
+`frontend._write_build_source_fingerprint` writes the same id beside a synced
+dist. `has_dist` reads that record through
+`dashboard.stale_bundle_guard.read_dist_tree`, the one reader of the dist's build
+stamps (`build-id.json`, then `kirocrew-build-source.txt`), passing the
+worktree's own dist directory, and compares it to the checkout's current
+`HEAD:website`. A second manifest record would drift: the sync path stages a
+fresh dist by `vite build` without touching the manifest, so a manifest-stamped
+dist would read stale after every sync.
+
+For the venv and `node_modules`, each build step captures its input oid BEFORE
+building and, on success, stamps it into a per-checkout manifest; the presence
+check compares that stamp to the input's current oid. Capturing before the build
+means a revision that advances during the build leaves the artifact correctly
+stale rather than certified against the post-build HEAD.
+
+- **matches the input oid** → provisioned (the common fast path);
+- **absent or mismatched** → not provisioned, so the next provision rebuilds once
+  and re-records. An existing git worktree provisioned before the manifest
+  existed has no stamp, so its venv and `node_modules` read not-provisioned until
+  its next provision. This closes the stale-artifact gap: any operation that rewrites
+  a build input (a rebase or sync pulling a `package-lock.json` bump, an `Advance`
+  re-run past its early-return) changes that input's oid, and the probe reports
+  the artifact stale instead of booting a pod on it;
+- **input unresolvable** (not a git checkout — a tarball install, a test fixture
+  — or no trusted `git`) → the probe defers to presence-only, so a tree with no
+  resolvable revision keeps reporting what it actually has.
+- **the primary checkout's venv** → presence-only. Pull + Build rebuilds it with
+  `pip install -e .` (or the dependency-only sync) and never writes the stamp,
+  and pods never run there, so the Fleet poll calls
+  `has_venv(path, require_stamp=False)` for the `is_main` row. A stamp check
+  there would report a freshly synced main venv as unbuilt, which reads as "the
+  cutover failed". Every other worktree keeps the stamp requirement.
+
+**Provision's own dist check is stricter than `has_dist`.** `has_dist` keeps a
+dist it cannot verify (presence-only) so the Fleet view never hides one, but
+`build_dist` decides whether to skip the build with
+`_dist_serves_current_source`, which also rebuilds when the dist cannot carry the
+source a pod would run: `website/` has uncommitted or untracked changes
+(`git status --porcelain --untracked-files=normal -- website`, so a repo's
+`status.showUntrackedFiles` cannot hide a new file, and a checkout that names a
+`filter.<name>.clean` driver reads dirty without running it, per
+`update_governance.repo_exec_driver_reason`; the stamp names `HEAD:website`, not the
+working tree), or the dist's `build-id.json` carries an empty `websiteTree`,
+which `vite.config.ts` writes when it built from a dirty tree. Otherwise a
+dist built mid-edit would be kept by every later provision after the edits are
+committed, and the pod would serve the old bundle. With no resolvable `HEAD:website`
+it keeps the dist, as `has_dist` does.
+
+The venv/`node_modules` manifest lives INSIDE the git directory (`git rev-parse
+--git-path kirocrew-provision.json`, a per-worktree private path), not in the
+working tree, so it is invisible to `git status` / `_rebase_locked` / "Prune
+merged" with no ignore rule — and a worktree whose revision predates this change
+is never dirtied by a provision. A stamp or clear rewrites the manifest from a
+strict read: only a missing manifest reads as empty, so a manifest that exists
+but cannot be read is left as it is rather than replaced by one that has lost the
+other artifacts' stamps. `git` is resolved to a trusted absolute
+executable (`platform_compat.trusted_git_bin`, run under `hardened_git_env`),
+never the service PATH, which leads with agent-writable directories; an untrusted
+or absent `git` makes the input unresolvable (presence-only), it is never spawned.
+
+Staleness is observable from the tree alone (recorded id vs input oid), with no
+revision range the caller must hold, so a later probe can re-inspect an artifact
+an earlier run left stale.
 
 `GET /api/fleet` reports host support so the UI can explain itself rather than
 offering controls that fail:
@@ -2111,7 +2747,10 @@ Per-platform behavior:
   pods have no enforced memory/CPU ceiling. Automatic Make Live additionally
   requires the current LaunchAgent restart contract; otherwise it stages the
   pointer and asks the operator to restart manually.
-- **Windows / macOS without `launchctl` / Linux without `systemctl`** — the Fleet
+- **Windows + Task Scheduler** — pod lifecycle and the non-pod fleet actions
+  work. Restart stops then starts the pod, so its HOME is reclaimed.
+- **Windows without `schtasks.exe` / macOS without `launchctl` / Linux without
+  `systemctl`** — the Fleet
   view, per-branch PR status, commit counts, disk usage, Provision, Sync (pull
   main + rebuild), Rebase and Prune all work. The UI shows a notice carrying
   `pods_unavailable_reason` and hides the actions that cannot work: Spin up /
@@ -2190,9 +2829,8 @@ is all that is wanted: it is a smaller tool and needs no narration script.
 
 `kirocrew-worktree-dev` carries no app-bridged copy: the canonical copy is
 owned by the `kirocrew-dev` development-skills suite under
-`src/kiro_crew/builtin_skills/`, and the app-bridged duplicate was removed
-because two copies of the same skill drift and get loaded nondeterministically
-against each other (PR #353 arbiter finding). That single-copy rule is what
+`src/kiro_crew/builtin_skills/`, because two copies of the same skill drift and
+get loaded nondeterministically against each other. That single-copy rule is what
 matters here; where the one copy lives is a packaging question, and it lives in
 the packaged tree so `_ensure_builtin_skills` reaches every distribution. The
 project-dir mechanism reaches only some: `_project_skills_dir()` reads
@@ -2229,10 +2867,12 @@ frontend-only seeded session pattern.
 The `POST /apps/dev-fleet/api/worktree/remove` endpoint (and its `force` variant)
 performs a fresh uncached resolution of the live gateway's worktree path before any
 removal. If the target worktree is the one currently running the live gateway process,
-the request is refused with a descriptive error — regardless of the `force` flag.
+or is the staged cutover target, the request is refused with a descriptive error —
+regardless of the `force` flag.
 
-The check uses `_live_worktree_path()` which performs a fresh filesystem resolution
-(no caching) to avoid TOCTOU issues where a previously-cached path is stale.
+The check calls `_live_worktree_path(fresh=True)`, which bypasses the 30 s display
+cache (in the backend, a `fresh=1` read through the gateway's pointer broker), so a
+previously-cached path cannot be stale at the check.
 
 ## Forced Removal Refusal Matrix
 
@@ -2260,7 +2900,6 @@ Additional pre-gates (evaluated before the matrix above):
 | Cached MERGED but fresh verification fails | **Refuse** | `refused_stale_merged` |
 | Fresh-MERGED but branch OID not contained in PR head | **Refuse** | `refused_uncontained_fresh_head` |
 | Target is the live gateway worktree | **Refuse** | (live-worktree guard) |
-| Worktree inside another worktree (containment) | **Refuse** | `refused_containment` |
 
 **Invariant:** `git worktree remove --force` is unreachable from any code path.
 Both clean-removal branches (unmerged and merged) set `force_use_git_force = False`

@@ -1,12 +1,14 @@
 """What a transcript-search query means: its needles, and the single-text match rule.
 
 Pure parsing with no storage side effects. :func:`parse_search_query` turns a query into
-the needles every matcher and ranker shares: whole terms, CJK characters and bigrams, and
-forge references (pull requests, merge requests, issues) expanded into every spelling a
-transcript may use, plus the spellings a registered source provider contributes through
-:func:`register_search_ref_resolver`. :func:`count_needle` is the one counter they all
-use, :func:`snippet_needles` orders the snippet anchors, and :func:`needles_match_text`
-is the query gate for one string.
+the needles every matcher and ranker shares: whole terms, CJK characters and bigrams (or
+the Chinese words a segmenter installed through :func:`register_cjk_segmenter` splits a
+run into), and forge references (pull requests, merge requests, issues) expanded into
+every spelling a transcript may use, plus the spellings a registered source provider
+contributes through :func:`register_search_ref_resolver`. :func:`count_needle` is the one
+counter they all use, :func:`snippet_needle_tiers` orders the snippet anchors and
+:func:`tiered_first_hit` finds the best one, and :func:`needles_match_text` is the query
+gate for one string.
 
 :mod:`kiro_crew.history_search` re-exports every name defined here and is the import path
 callers use; its ``SessionCatalogProjection`` scores sessions with these needles. This
@@ -18,10 +20,16 @@ from __future__ import annotations
 import itertools
 import logging
 import re
+import threading
+import time as _time
+import unicodedata
+from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
-from kiro_crew._sqlite_compat import is_cjk_char, script_runs
+from kiro_crew._sqlite_compat import is_cjk_char, is_kana_char, script_runs
+from kiro_crew.search_fold import fold_clusters, fold_text
 
 SEARCH_MAX_TOKENS = 12  # distinct REQUIRED needles per query — see parse_search_query
 _SEARCH_MAX_SCORING_EXTRAS = 12  # distinct scoring-only needles (CJK bigrams) per query
@@ -148,6 +156,18 @@ class SearchNeedle(NamedTuple):
     short ASCII terms :func:`parse_search_query` marks (see
     :data:`_SHORT_NEEDLE_MAX_CHARS`), whose raw body frequency is
     incidental-text noise rather than relevance.
+
+    ``word`` marks a required needle that is one dictionary word of a pure-Han
+    run (see :func:`register_cjk_segmenter`). ``verbatim`` marks the whole run
+    such a split came from: scoring-only, it neither gates nor adds score, and a
+    session holding it ranks ahead of every session that does not (see
+    :meth:`SessionCatalogProjection._search_parsed`).
+
+    ``quoted`` marks a required needle the user wrote in double quotes: its text
+    must appear exactly as typed, and it anchors the snippet ahead of every
+    other term. ``excluded`` marks a term written after a leading ``-``: it never
+    gates or scores, and a session whose title or content holds it is left out
+    (see :func:`split_query_operators`).
     """
 
     text: str
@@ -157,6 +177,10 @@ class SearchNeedle(NamedTuple):
     digit_bounded: bool = False
     adjacency: bool = False
     saturate_body: bool = False
+    word: bool = False
+    verbatim: bool = False
+    quoted: bool = False
+    excluded: bool = False
 
 
 def _is_short_term(term: str) -> bool:
@@ -188,12 +212,58 @@ def _saturates(spellings: Iterable[str]) -> bool:
     return any(_is_short_term(spelling) for spelling in spellings)
 
 
+def spelling_is_bounded(folded_text: str, text: str, found: int) -> bool:
+    """Whether the *text* found at *found* in *folded_text* is not part of a longer number.
+
+    The digit boundary of a ``digit_bounded`` needle (:func:`count_needle`), kept in one
+    place so the search that lists a match and the page that marks it agree. The LEFT
+    guard applies only to a spelling that starts with a digit: for a delimited spelling
+    the character before it says nothing about the number's length, and demanding a
+    non-digit there would refuse the ``#`` spelling inside ``owner/repo2#4411``.
+    """
+    end = found + len(text)
+    before_ok = not text[0].isdigit() or found == 0 or not folded_text[found - 1].isdigit()
+    return before_ok and (end >= len(folded_text) or not folded_text[end].isdigit())
+
+
+class BoundedSpelling(str):
+    """A snippet anchor spelled by a ``digit_bounded`` needle (:func:`snippet_needle_tiers`).
+
+    The gate counts such a spelling only outside a longer number, so an excerpt that
+    anchors on it skips the same matches (:func:`find_spelling`). A ``str`` subclass,
+    so the tiers read, compare and ``repr`` (the snippet memo's key) as plain strings.
+    shortcut: any string operation on the needle (folding, slicing, ``str()``) returns
+    a plain ``str`` and drops the tag; carry a ``(text, bounded)`` record if a reader
+    between the tiers and :func:`find_spelling` ever has to transform it.
+    """
+
+    __slots__ = ()
+
+
+def find_spelling(folded_text: str, needle: str, *, after_digit: bool = False) -> int:
+    """The first index of *needle* in *folded_text* the gate would count, else -1.
+
+    A :class:`BoundedSpelling` skips a match inside a longer number, as
+    :func:`count_needle` does; any other needle is a plain :meth:`str.find`.
+    *after_digit* says *folded_text* is cut from a longer text right after a digit,
+    so a spelling that starts with a digit at index 0 is inside a longer number.
+    """
+    if not needle or not isinstance(needle, BoundedSpelling):
+        return folded_text.find(needle)
+    start = 1 if after_digit and needle[0].isdigit() else 0
+    while (found := folded_text.find(needle, start)) >= 0:
+        if spelling_is_bounded(folded_text, needle, found):
+            return found
+        start = found + 1
+    return -1
+
+
 def count_needle(needle: SearchNeedle, folded_text: str) -> int:
     """Occurrences of any of *needle*'s spellings in *folded_text*.
 
     The single counter every matcher and ranker shares, so the alternation and
     the digit boundary cannot be honored by one caller and dropped by another.
-    *folded_text* must already be casefolded (needle spellings are).
+    *folded_text* must already be folded by :func:`fold_text` (needle spellings are).
 
     An ordinary needle (no alts, unbounded) costs exactly one :meth:`str.count`,
     the same as before spellings existed — the scan cost that
@@ -212,23 +282,15 @@ def count_needle(needle: SearchNeedle, folded_text: str) -> int:
             continue
         # Non-overlapping scan, matching str.count, skipping a hit that sits
         # inside a longer number (``4411`` in ``1544110293``, ``pull/4411`` in
-        # ``pull/44110``). The LEFT guard applies only to a spelling that starts with
-        # a digit: for a delimited spelling the character before it says nothing
-        # about the number's length, and demanding a non-digit there would refuse
-        # the ``#`` spelling inside ``owner/repo2#4411`` — a repository whose name ends in
-        # a digit, matched against the very reference the query named.
-        left_bounded = text[0].isdigit()
+        # ``pull/44110``): see :func:`spelling_is_bounded`.
         start = 0
         while True:
             found = folded_text.find(text, start)
             if found < 0:
                 break
-            end = found + len(text)
-            before_ok = not left_bounded or found == 0 or not folded_text[found - 1].isdigit()
-            after_ok = end >= len(folded_text) or not folded_text[end].isdigit()
-            if before_ok and after_ok:
+            if spelling_is_bounded(folded_text, text, found):
                 total += 1
-            start = end
+            start = found + len(text)
     return total
 
 
@@ -404,14 +466,15 @@ def _forge_spellings(ref: _ForgeRef) -> tuple[str, tuple[str, ...]]:
     )
 
 
-def _forge_lead_in(parts: list[str], index: int) -> tuple[str, ...]:
-    """The contiguous run of reference-vocabulary words before ``parts[index]``.
+def _forge_lead_in(parts: list[str], index: int, floor: int) -> tuple[str, ...]:
+    """Reference-vocabulary words before ``parts[index]``, bounded by ``floor``.
 
     Raw material for :func:`_forge_type_suffix`, which decides how much of the
-    run is actually part of the reference.
+    run is actually part of the reference. ``floor`` is the first plain word
+    after the most recent query operator, which a lead-in cannot cross.
     """
     back = index - 1
-    while back >= 0 and parts[back] in _FORGE_REF_WORDS:
+    while back >= floor and parts[back] in _FORGE_REF_WORDS:
         back -= 1
     return tuple(parts[back + 1 : index])
 
@@ -466,7 +529,7 @@ def _parse_forge_ref(token: str, lead: tuple[str, ...]) -> _ForgeRef | None:
     token = token.lstrip(_FORGE_LEAD_PUNCT).rstrip(_FORGE_TRAIL_PUNCT)
     if not token:
         return None
-    url = _FORGE_URL_RE.match(token)
+    url = _FORGE_URL_RE.fullmatch(token)
     if url:
         repo_match = _FORGE_URL_REPO_RE.match(token)
         return _ForgeRef(
@@ -474,7 +537,7 @@ def _parse_forge_ref(token: str, lead: tuple[str, ...]) -> _ForgeRef | None:
             url.group("kind").startswith("merge"),
             repo_match.group("repo") if repo_match else None,
         )
-    sigil = _FORGE_SIGIL_RE.match(token)
+    sigil = _FORGE_SIGIL_RE.fullmatch(token)
     if sigil:
         # The TYPED sigil decides the family, not the word before it: "#" names
         # the shared pull/issue sequence and "!" names GitLab's merge requests,
@@ -485,7 +548,7 @@ def _parse_forge_ref(token: str, lead: tuple[str, ...]) -> _ForgeRef | None:
             sigil.group("sigil") == "!",
             sigil.group("repo"),
         )
-    glued = _FORGE_WORD_NUM_RE.match(token)
+    glued = _FORGE_WORD_NUM_RE.fullmatch(token)
     if glued:
         return _ForgeRef(
             glued.group("number"),
@@ -594,7 +657,7 @@ def _provider_search_ref(token: str) -> tuple[str, tuple[str, ...]] | None:
     if isinstance(alts, str) or not isinstance(alts, Iterable):
         logger.debug("search ref resolver %r returned invalid alts %r", resolve, alts)
         return None
-    folded = canonical.casefold()
+    folded = fold_text(canonical)
     try:
         # islice, not tuple(alts): a resolver ignoring the `Sequence` contract can
         # hand back an endless iterable, and materializing it would hang the parse.
@@ -609,21 +672,259 @@ def _provider_search_ref(token: str) -> tuple[str, tuple[str, ...]] | None:
     spellings: dict[str, None] = {}
     for alt in candidates:
         if isinstance(alt, str) and alt.strip():
-            spellings[alt.casefold()] = None
+            spellings[fold_text(alt)] = None
         else:
             logger.debug("search ref resolver %r returned an invalid alt %r", resolve, alt)
     spellings.pop(folded, None)
     # Containment: at least one spelling must actually carry the token the user
     # typed, or the answer describes some other item and would gate (or rank) a
     # query on text it never named.
-    typed = token.casefold()
+    typed = fold_text(token)
     if typed not in folded and not any(typed in spelling for spelling in spellings):
         logger.debug("search ref resolver %r answered %r without the typed token", resolve, folded)
         return None
     return (folded, tuple(spellings))
 
 
-def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
+#: Most pure-Han runs one query sends to the dictionary, and the longest run it
+#: sends. A run past either bound keeps the character path. The gateway route
+#: that answers mcp-core refuses a request past them.
+CJK_SEGMENT_MAX_RUNS = SEARCH_MAX_TOKENS
+CJK_SEGMENT_MAX_RUN_CHARS = 64
+#: Runs whose words this process keeps. One query re-parses once per returned
+#: row (the snippet builders), so without it every row would ask again.
+_CJK_WORDS_MEMO_RUNS = 512
+#: Seconds a segmenter that failed is left alone. An unreachable gateway then
+#: costs one timeout a minute rather than one per query.
+_CJK_SEGMENTER_BACKOFF_SECS = 60.0
+
+CjkSegmenter = Callable[[list[str]], object]
+
+
+class _CjkSegmenterSlot:
+    """The installed segmenter, and when a failed one may be asked again.
+
+    One instance, changed in place and never rebound, so the facade and this
+    module always hold the same object (:mod:`kiro_crew._facade_mirror`).
+    """
+
+    __slots__ = ("segment", "retry_at")
+
+    def __init__(self) -> None:
+        self.segment: CjkSegmenter | None = None
+        self.retry_at = 0.0
+
+
+_cjk_slot = _CjkSegmenterSlot()
+_cjk_words_memo: "OrderedDict[str, tuple[str, ...]]" = OrderedDict()
+_cjk_words_lock = threading.Lock()
+
+
+def register_cjk_segmenter(segment: CjkSegmenter | None) -> None:
+    """Install the function that splits pure-Han runs into dictionary words.
+
+    ``segment(runs)`` answers one word list per run, in order, or ``None``. The
+    gateway installs its in-process dictionary; an mcp-core process installs a
+    client that asks the gateway, so the dictionary is loaded once per host. With
+    nothing installed (tests, CLI tools) every run keeps the character path.
+    Installing replaces the slot and forgets every answer the old one gave.
+    """
+    with _cjk_words_lock:
+        _cjk_slot.segment = segment
+        _cjk_slot.retry_at = 0.0
+        _cjk_words_memo.clear()
+
+
+def reset_cjk_segmenter_for_tests() -> None:
+    """Drop the installed segmenter and its answers. Test-only: module state."""
+    register_cjk_segmenter(None)
+
+
+def is_han_run(run: str) -> bool:
+    """True for a run the Chinese dictionary splits: CJK characters, no kana."""
+    return bool(run) and all(is_cjk_char(ch) and not is_kana_char(ch) for ch in run)
+
+
+def _valid_words(run: str, words: object) -> tuple[str, ...] | None:
+    """*words* as a tuple when it is a split of *run*, else ``None``.
+
+    A split is a list of non-empty strings that join back to the run exactly.
+    The check is what lets any segmenter, local or remote, be trusted: an answer
+    that drops, adds or reorders a character cannot become a needle.
+    """
+    if not isinstance(words, (list, tuple)) or not words:
+        return None
+    if not all(isinstance(w, str) and w for w in words):
+        return None
+    if "".join(words) != run:
+        return None
+    return tuple(words)
+
+
+def _cjk_words(runs: list[str]) -> dict[str, tuple[str, ...]]:
+    """Dictionary words for each of *runs* the segmenter split, memoized per run.
+
+    This is the ONLY normalizer of segmenter answers. A run is answered only by a
+    valid split (:func:`_valid_words`). No segmenter, a raise, a timeout or a
+    malformed answer leaves the run out, and :func:`parse_search_query` then
+    keeps today's character path for it: the dictionary can only add precision,
+    never take a result away by failing. A failed call is not repeated for
+    :data:`_CJK_SEGMENTER_BACKOFF_SECS`.
+
+    The lock guards the memo and the slot, never the call, so a slow segmenter
+    does not hold up a query whose runs are all memoized.
+    """
+    out: dict[str, tuple[str, ...]] = {}
+    with _cjk_words_lock:
+        segment = _cjk_slot.segment
+        if segment is None:
+            return out
+        missing: list[str] = []
+        for run in runs:
+            words = _cjk_words_memo.get(run)
+            if words is None:
+                missing.append(run)
+                continue
+            _cjk_words_memo.move_to_end(run)
+            out[run] = words
+        if not missing or _time.monotonic() < _cjk_slot.retry_at:
+            return out
+    try:
+        answer = segment(missing)
+    except Exception:
+        logger.debug("cjk segmenter %r failed", segment, exc_info=True)
+        answer = None
+    with _cjk_words_lock:
+        if _cjk_slot.segment is not segment:
+            # Replaced while it ran: its answer belongs to a slot that is gone.
+            return out
+        if not isinstance(answer, (list, tuple)) or len(answer) != len(missing):
+            _cjk_slot.retry_at = _time.monotonic() + _CJK_SEGMENTER_BACKOFF_SECS
+            return out
+        for run, words in zip(missing, answer):
+            valid = _valid_words(run, words)
+            if valid is None:
+                logger.debug("cjk segmenter %r answered %r for %r", segment, words, run)
+                continue
+            _cjk_words_memo[run] = valid
+            out[run] = valid
+        while len(_cjk_words_memo) > _CJK_WORDS_MEMO_RUNS:
+            _cjk_words_memo.popitem(last=False)
+    return out
+
+
+class QueryOperators(NamedTuple):
+    """A query split into its plain words, its quoted phrases and its exclusions.
+
+    ``positive`` holds the words and phrases in the order typed, which is the
+    order the whole-query phrase bonus and the snippet read them in. Every
+    phrase and exclusion has its whitespace collapsed; nothing is casefolded.
+    ``word_run_starts`` holds indices into ``words`` where a phrase or exclusion
+    ended the preceding contiguous run of plain words; index zero is implicit.
+    """
+
+    words: tuple[str, ...]
+    phrases: tuple[str, ...]
+    excluded: tuple[str, ...]
+    positive: tuple[str, ...]
+    word_run_starts: tuple[int, ...] = ()
+
+
+def _excludes(query: str, start: int) -> bool:
+    """Whether the ``-`` at *start* begins an exclusion rather than literal text.
+
+    A ``-`` excludes when a quote follows it, or a word that starts with a letter
+    and is longer than :data:`_SHORT_NEEDLE_MAX_CHARS`. Everything else stays text
+    a person can search for: ``--force``, a lone ``-``, a negative number such as
+    ``-32603``, and short command flags such as ``-k`` or ``-rf``. Excluding one of
+    those would drop every session holding that one or two letters anywhere,
+    which is nearly all of them. A longer flag (``-name``) does exclude; quoting
+    it (``"-name"``) searches for it as text.
+    """
+    following = query[start + 1 : start + 2]
+    if following == '"':
+        return True
+    end = start + 1
+    while end < len(query) and not query[end].isspace():
+        end += 1
+    word = query[start + 1 : end]
+    return following.isalpha() and not _is_short_term(word)
+
+
+def exclusion_needles(operators: QueryOperators) -> list[SearchNeedle]:
+    """The weightless ``excluded`` needles for *operators*' ``-exclusions``, deduplicated."""
+    excluded = dict.fromkeys(fold_text(text) for text in operators.excluded)
+    return [
+        SearchNeedle(text, 0.0, False, excluded=True) for text in list(excluded)[:SEARCH_MAX_TOKENS]
+    ]
+
+
+def split_query_operators(query: str) -> QueryOperators:
+    """Split *query* into words, ``"quoted phrases"`` and ``-exclusions``.
+
+    A double quote opens a phrase only at the start of a token, and the phrase
+    runs to the next double quote. A quote with no closing partner is dropped and
+    the rest of the query is read as plain words, so a half-typed phrase still
+    searches while it is being typed; after a ``-`` that rest is excluded instead. ``-word`` and ``-"a phrase"`` are
+    exclusions (see :func:`_excludes` for which hyphens count). A query with no
+    quote and no such hyphen comes back as its whitespace-split words alone,
+    which is exactly the parse it always had.
+    """
+    words: list[str] = []
+    phrases: list[str] = []
+    excluded: list[str] = []
+    positive: list[str] = []
+    # Where the next plain word would land each time an operator is read.
+    operator_positions: list[int] = []
+    index, length = 0, len(query)
+    while index < length:
+        if query[index].isspace():
+            index += 1
+            continue
+        negate = query[index] == "-" and _excludes(query, index)
+        body = index + 1 if negate else index
+        if query[body : body + 1] == '"':
+            close = query.find('"', body + 1)
+            if close < 0:
+                rest = query[body + 1 :].split()
+                if negate:
+                    # A half-typed exclusion still excludes what is typed so far:
+                    # read as plain words it would require the very text the person
+                    # is asking to leave out.
+                    if rest:
+                        excluded.append(" ".join(rest))
+                else:
+                    # The dropped quote is no operator, so its words continue the run.
+                    words.extend(rest)
+                    positive.extend(rest)
+                break
+            inner = " ".join(query[body + 1 : close].split())
+            if inner:
+                (excluded if negate else phrases).append(inner)
+                if not negate:
+                    positive.append(inner)
+            operator_positions.append(len(words))
+            index = close + 1
+            continue
+        end = body
+        while end < length and not query[end].isspace():
+            end += 1
+        if negate:
+            excluded.append(query[body:end])
+            operator_positions.append(len(words))
+        else:
+            words.append(query[index:end])
+            positive.append(query[index:end])
+        index = end
+    word_run_starts = sorted({at for at in operator_positions if 0 < at < len(words)})
+    return QueryOperators(
+        tuple(words), tuple(phrases), tuple(excluded), tuple(positive), tuple(word_run_starts)
+    )
+
+
+def parse_search_query(
+    query: str, *, operators: bool = True
+) -> tuple[list[SearchNeedle], str, bool]:
     """Return ``(needles, phrase, adjacency_floor)`` for a search *query*, casefolded.
 
     ``phrase`` is the whole normalized query. ``needles`` are derived from the
@@ -664,6 +965,17 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
     Precision moves from the gate into the ranking, which is the module's
     existing philosophy for the substring-prefix looseness on ASCII terms.
 
+    When a segmenter is installed (:func:`register_cjk_segmenter`), a pure-Han
+    run of 2..:data:`CJK_SEGMENT_MAX_RUN_CHARS` characters is split into
+    dictionary words instead. Each word is a REQUIRED needle marked ``word``, the
+    way an English word is: words may sit apart, but a word's own characters must
+    be adjacent. A one-character word carries :data:`_CJK_CHAR_WEIGHT`, like a
+    lone character today. A run split into more than one word adds itself as a
+    ``verbatim`` scoring needle, so a session holding the run as typed ranks
+    first. The run keeps the character path when no segmenter answers it, when it
+    holds kana (the dictionary is Chinese-only), or when every word is a single
+    character (the split then adds nothing to the character gate).
+
     A term that names a FORGE ITEM — a pull request, merge request or issue —
     becomes ONE required needle carrying every spelling of that item instead of
     the literal term (see :func:`_parse_forge_ref`). A hash-prefixed ``4411``, ``pr 4411``,
@@ -695,21 +1007,58 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
     tuple element comes back ``False``), because enforcing "at least one bigram
     hit" against a partial bigram set would EXCLUDE a session that matches only
     a dropped bigram — turning a cost cap into a hidden gate for exactly the
-    long spaceless queries this parse exists to serve. Looser can admit extra
+    long spaceless queries this parse exists to serve. The floor is also off
+    when a required dictionary word of two or more characters survives the
+    cut: every session the AND gate admits holds that word, which is adjacency
+    already, so a kana run's bigrams beside it do not gate. Looser can admit extra
     results but never hide a session that would have matched — the safe
     direction when the alternative is a keystroke-driven search stalling for
     seconds.
 
+    Two operators come out of :func:`split_query_operators` first. A
+    ``"quoted phrase"`` becomes one required ``quoted`` needle, matched as typed
+    and placed ahead of the words so a token cap never drops it. An ``-exclusion``
+    becomes an ``excluded`` needle after every other one: it carries no weight and
+    leaves out any session holding it. A query left with no word and no phrase
+    (only exclusions) matches nothing, like an empty one, rather than every
+    session. ``operators=False`` reads quotes and hyphens as plain text, for a
+    caller whose term is already one literal token, such as a ``title:`` term.
+
     A whitespace-only query yields ``([], "", False)``; callers treat that as
     "matches nothing" rather than "matches everything".
     """
-    parts = query.casefold().split()
-    if not parts:
+    split = (
+        split_query_operators(query)
+        if operators
+        else QueryOperators(tuple(query.split()), (), (), tuple(query.split()))
+    )
+    # One part per word, so the operator split's word indices are the parts'
+    # indices too. A fold can add whitespace inside a word (NFKC turns ``´`` into a
+    # space and a combining acute), which stays inside its part.
+    parts = [fold_text(word) for word in split.words]
+    word_run_starts = set(split.word_run_starts)
+    quoted_texts = list(dict.fromkeys(fold_text(text) for text in split.phrases))
+    if not parts and not quoted_texts:
         return ([], "", False)
-    phrase = " ".join(parts)
+    phrase = " ".join(fold_text(" ".join(split.positive)).split())
+    quoted_needles = [
+        SearchNeedle(text, 1.0, True, saturate_body=_is_short_term(text), quoted=True)
+        for text in quoted_texts
+    ]
+    # Quoted literals stay outside the mutable reference ledger so a later
+    # reference cannot widen their alternatives or remove them as lead-in text.
     required: dict[str, SearchNeedle] = {}
     extras: dict[str, SearchNeedle] = {}
     ranking: dict[str, SearchNeedle] = {}
+    verbatim: dict[str, SearchNeedle] = {}
+    # One batched segmenter call for every run the loop below may split.
+    cjk_chunks = (chunk for part in parts for chunk, is_cjk in _script_runs(part) if is_cjk)
+    han_runs = [
+        run
+        for run in dict.fromkeys(cjk_chunks)
+        if 1 < len(run) <= CJK_SEGMENT_MAX_RUN_CHARS and is_han_run(run)
+    ][:CJK_SEGMENT_MAX_RUNS]
+    cjk_words = _cjk_words(han_runs) if han_runs else {}
     forge_budget = _SEARCH_MAX_FORGE_REFS
     # One ledger keyed by the item's canonical spelling, so a slot is charged per
     # ITEM rather than per needle. "pr4411 4411" names one pull request twice — as
@@ -718,8 +1067,11 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
     # the cap. Keyed rather than counted so the order the two forms appear in
     # cannot change the outcome.
     charged: set[str] = set()
+    run_floor = 0
     for index, part in enumerate(parts):
-        lead = _forge_lead_in(parts, index)
+        if index in word_run_starts:
+            run_floor = index
+        lead = _forge_lead_in(parts, index, run_floor)
         ref = _parse_forge_ref(part, lead)
         if ref is None and not part.isdigit():
             # Built-ins always win: only a token no forge shape recognized is
@@ -856,6 +1208,14 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
             if len(run) == 1:
                 required.setdefault(run, SearchNeedle(run, 1.0, True))
                 continue
+            words = cjk_words.get(run)
+            if words is not None and any(len(word) > 1 for word in words):
+                for word in words:
+                    weight = 1.0 if len(word) > 1 else _CJK_CHAR_WEIGHT
+                    required.setdefault(word, SearchNeedle(word, weight, True, word=True))
+                if len(words) > 1:
+                    verbatim.setdefault(run, SearchNeedle(run, 0.0, False, verbatim=True))
+                continue
             for ch in run:
                 required.setdefault(ch, SearchNeedle(ch, _CJK_CHAR_WEIGHT, True))
             for i in range(len(run) - 1):
@@ -885,10 +1245,24 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
             del ranking[key]
         elif spellings != (needle.text, *needle.alts):
             ranking[key] = needle._replace(text=spellings[0], alts=spellings[1:])
-    needles = list(required.values())[:SEARCH_MAX_TOKENS]
+    # Collapse only a plain required term whose matching and scoring semantics
+    # are identical to the quoted needle. A forge reference may share its text
+    # while still carrying bounded alternative spellings that must remain.
+    quoted_equivalents = {needle._replace(quoted=False) for needle in quoted_needles}
+    required_needles = [needle for needle in required.values() if needle not in quoted_equivalents]
+    needles = (quoted_needles + required_needles)[:SEARCH_MAX_TOKENS]
     needles.extend(list(extras.values())[:_SEARCH_MAX_SCORING_EXTRAS])
+    needles.extend(list(verbatim.values())[:_SEARCH_MAX_SCORING_EXTRAS])
     needles.extend(ranking.values())
-    adjacency_floor = 0 < len(extras) <= _SEARCH_MAX_SCORING_EXTRAS
+    needles.extend(exclusion_needles(split))
+    # Bigrams arm the floor; a verbatim run is not adjacency evidence, and
+    # counting one here would arm a floor that no session could meet. A REQUIRED
+    # word of 2+ characters that survived the cut already proves adjacency in
+    # every session the AND gate admits, so it meets the floor: arming it on a
+    # kana run's bigrams alone would drop a session holding that word.
+    adjacency_floor = 0 < len(extras) <= _SEARCH_MAX_SCORING_EXTRAS and not any(
+        n.word and len(n.text) > 1 for n in needles
+    )
     return (needles, phrase, adjacency_floor)
 
 
@@ -906,18 +1280,156 @@ def snippet_needles(query: str) -> list[str]:
     A forge-reference needle contributes every spelling it carries, right after
     its canonical form: the transcript that matched may name the item any of
     those ways, and centering the snippet on the mention is the whole point.
+
+    This is :func:`snippet_needle_tiers` flattened, tier by tier.
+    """
+    return [text for tier in snippet_needle_tiers(query) for text in tier]
+
+
+def snippet_needle_tiers(query: str) -> list[list[str]]:
+    """*query*'s snippet needles grouped into tiers, best tier first.
+
+    The builders take the FIRST message holding any needle of the best tier that
+    any message holds. Within a tier the first message wins, as it always has;
+    across tiers a later message holding a better needle wins. Returns ``[]`` for
+    a whitespace-only query.
+
+    A query with no dictionary words is one tier, in :func:`snippet_needles`
+    order, so its snippet is what the first matching message gives, except that
+    its one- and two-character ASCII terms form a last tier when it also has a
+    longer term. A query with dictionary words has three tiers: the phrase and
+    each verbatim run, then the full-weight needles (words of two or more
+    characters, whole terms), then the down-weighted ones (one-character words,
+    lone characters), and the short ASCII terms after those. That is what keeps
+    a lone ``普`` in an early ``普通`` from beating ``吉普力`` later on, and an
+    ``is`` in an early ``this`` from beating the query's real words.
     """
     needles, phrase, _ = parse_search_query(query)
     if not needles:
         return []
+    return _snippet_tiers(needles, phrase)
+
+
+def _snippet_tiers(needles: Sequence[SearchNeedle], phrase: str) -> list[list[str]]:
+    """:func:`snippet_needle_tiers` from an already-parsed query."""
+    # An excluded term is absent from every matching session, and a quoted phrase
+    # is what the person asked to see, so it gets a tier of its own above the rest.
+    needles = [n for n in needles if not n.excluded]
+    quoted = [n.text for n in needles if n.quoted]
     # Stable sort on weight only: within a weight class the parse's insertion
     # order (required terms first-seen, then bigrams) is the display order.
-    ordered = sorted(needles, key=lambda n: -n.weight)
-    out: list[str] = []
-    for text in (phrase, *(t for n in ordered for t in (n.text, *n.alts))):
-        if text not in out:
-            out.append(text)
+    ordered = sorted(
+        (n for n in needles if not n.verbatim and not n.quoted), key=lambda n: -n.weight
+    )
+    # A one- or two-character ASCII term is a substring of so much incidental text
+    # (``is`` in ``this``, ``at`` in ``that``) that an early message holding only it
+    # would take the snippet from the message about the query's real words, so it
+    # anchors a snippet only when no message holds anything better.
+    terms = [n for n in ordered if not n.saturate_body]
+    short = [n for n in ordered if n.saturate_body]
+
+    def spellings(group: Iterable[SearchNeedle]) -> list[str]:
+        return [text for n in group for text in (n.text, *n.alts)]
+
+    if any(n.word or n.verbatim for n in needles):
+        tiers = [
+            [phrase, *(n.text for n in needles if n.verbatim)],
+            spellings(n for n in terms if n.weight >= 1.0),
+            spellings(n for n in terms if n.weight < 1.0),
+            spellings(short),
+        ]
+    elif terms:
+        tiers = [[phrase, *spellings(terms)], spellings(short)]
+    else:
+        # Nothing better to wait for, so the first message holding any of them
+        # still ends the read.
+        tiers = [[phrase, *spellings(short)]]
+    if quoted:
+        tiers.insert(0, [phrase, *quoted])
+    # The spellings the gate counts only outside a longer number: a digit-bounded
+    # needle's, unless an unbounded needle also spells the same text. A phrase that
+    # ends in one (``fix pr 4411``) ends where that number does, so it is one too,
+    # unless a longer unbounded spelling ends it (``x4411``). shortcut: a phrase that
+    # starts with a digit stays plain, as the tag bounds both edges and a bare leading
+    # number has none, so ``4411 pr 4412`` may anchor in ``pr 44120``; tag edges apart
+    # if that shows up.
+    unbounded = set(spellings(n for n in needles if not n.digit_bounded))
+    bounded = set(spellings(n for n in needles if n.digit_bounded)) - unbounded
+
+    def longest_end(texts: set[str]) -> int:
+        return max((len(t) for t in texts if t and phrase.endswith(t)), default=0)
+
+    if not phrase[:1].isdigit() and longest_end(bounded) > longest_end(unbounded):
+        bounded.add(phrase)
+    seen: set[str] = set()
+    out: list[list[str]] = []
+    for tier in tiers:
+        kept = []
+        for text in tier:
+            if text not in seen:
+                seen.add(text)
+                kept.append(BoundedSpelling(text) if text in bounded else text)
+        if kept:
+            out.append(kept)
     return out
+
+
+def _source_offset(text: str, folded: str, folded_pos: int) -> int:
+    """The index in *text* of the character whose fold holds ``folded[folded_pos]``.
+
+    ``folded`` is :func:`fold_text` of *text*. A fold can be longer than its
+    character (``ß`` is ``ss``) or shorter (``e`` plus U+0301 is ``é``), so past
+    the first such character an offset into the folded text points somewhere else
+    than the same offset into *text*. :func:`fold_clusters` walks both.
+    """
+    cased = text.casefold()
+    if (
+        len(cased) == len(text)
+        and unicodedata.is_normalized("NFKC", text)
+        and unicodedata.is_normalized("NFKC", cased)
+    ):
+        # Both normalizations are no-ops and the case fold keeps the length, so each
+        # character folds to exactly one. Equal total length alone proves nothing:
+        # ``ß`` plus U+0307 folds to ``ss`` plus U+0307, which recomposes to two.
+        return folded_pos
+    _folded, source_starts, folded_starts = fold_clusters(text, folded_pos)
+    return source_starts[bisect_right(folded_starts, folded_pos) - 1]
+
+
+def tiered_first_hit(
+    texts: Iterable[str], tiers: Sequence[Sequence[str]]
+) -> tuple[str, int, str] | None:
+    """``(text, position, needle)`` of the best snippet anchor in *texts*, or ``None``.
+
+    The anchor is the first text holding a needle of the best tier any text
+    holds; within that text the tier's needles are tried in order, as the flat
+    list always was. The needle is found in ``fold_text(text)``, and the
+    position is the index in ``text`` of the character it starts in, which is
+    where both callers cut their window. Reading stops at the first tier-0 hit,
+    so a one-tier query reads exactly as far as its first match. An ``OSError``
+    while reading ends the walk with the best hit so far.
+    """
+    best: tuple[int, str, int, str] | None = None
+    try:
+        for text in texts:
+            folded = fold_text(text)
+            for rank in range(best[0] if best is not None else len(tiers)):
+                hit = next(
+                    (
+                        (pos, needle)
+                        for needle in tiers[rank]
+                        if (pos := find_spelling(folded, needle)) >= 0
+                    ),
+                    None,
+                )
+                if hit is not None:
+                    best = (rank, text, _source_offset(text, folded, hit[0]), hit[1])
+                    break
+            if best is not None and best[0] == 0:
+                break
+    except OSError:
+        pass
+    return None if best is None else best[1:]
 
 
 def needles_match_text(
@@ -934,19 +1446,23 @@ def needles_match_text(
     Pass :func:`parse_search_query`'s ``adjacency_floor`` element: it is
     ``False`` when the bigram set was truncated, which WAIVES the floor here
     exactly as in ``search_sessions`` (a partial bigram set cannot prove
-    "no adjacency anywhere"). *folded_text* must already be casefolded
+    "no adjacency anywhere"), and when a required dictionary word of two or
+    more characters already proves it. *folded_text* must already be folded by :func:`fold_text`
     (needle texts are).
 
     Satisfaction is per NEEDLE, not per literal: a needle carrying alternative
     spellings (a forge reference) is satisfied by any one of them, via the
-    shared :func:`count_needle`.
+    shared :func:`count_needle`. A text holding an ``excluded`` needle fails.
     """
     if not needles:
         return False
     adjacency_hit = False
     has_adjacency = False
     for needle in needles:
-        if needle.required:
+        if needle.excluded:
+            if count_needle(needle, folded_text):
+                return False
+        elif needle.required:
             if not count_needle(needle, folded_text):
                 return False
         elif needle.adjacency:
@@ -954,3 +1470,60 @@ def needles_match_text(
             if count_needle(needle, folded_text):
                 adjacency_hit = True
     return adjacency_hit or not has_adjacency or not adjacency_floor
+
+
+#: The query prefix that scopes a search to session titles (see :func:`split_title_scope`).
+_TITLE_SCOPE_PREFIX = "title:"
+
+
+class TitleScope(NamedTuple):
+    """A query's leading ``title:`` term, split off by :func:`split_title_scope`."""
+
+    #: The title term, casefolded with its whitespace collapsed; "" when the prefix
+    #: names nothing yet (``title:`` typed on its own).
+    term: str
+    #: True for ``title:"..."``: the term must appear in the title as typed.
+    quoted: bool
+    #: The query text after the term, searched as usual (title or content).
+    rest: str
+
+    def title_filter(self) -> Callable[[str], bool]:
+        """A predicate over one session title, parsed once for the whole scan.
+
+        An unquoted term goes through :func:`parse_search_query` and
+        :func:`needles_match_text`, the one-string form of the content gate, so
+        a forge reference or a CJK term matches a title the way the same term
+        matches a title in a plain search. A quoted term is an exact substring of
+        the title, compared with whitespace collapsed on both sides.
+        """
+        term = self.term
+        if not term:
+            return lambda _title: False
+        if self.quoted:
+            return lambda title: term in fold_text(" ".join(title.split()))
+        # The term is one literal token: a leading hyphen is part of the title text.
+        needles, _phrase, adjacency_floor = parse_search_query(term, operators=False)
+        return lambda title: needles_match_text(needles, fold_text(title), adjacency_floor)
+
+
+def split_title_scope(query: str) -> TitleScope | None:
+    """Split a leading ``title:`` term off *query*, or None when it has none.
+
+    The prefix is matched case-insensitively at the start of the query only, so
+    ``title:`` later in a query stays ordinary search text. Its term is the
+    next whitespace-delimited token (``title:parity``), or a double-quoted
+    phrase (``title:"wave plan"``) whose closing quote may still be missing
+    while the user types. Whitespace after the colon is skipped, so
+    ``title: parity`` reads the same. Whatever follows the term is returned as
+    ``rest`` for the normal search (``title:parity deploy``).
+    """
+    text = query.lstrip()
+    if text[: len(_TITLE_SCOPE_PREFIX)].casefold() != _TITLE_SCOPE_PREFIX:
+        return None
+    after = text[len(_TITLE_SCOPE_PREFIX) :].lstrip()
+    if after.startswith('"'):
+        inner, _quote, rest = after[1:].partition('"')
+        return TitleScope(fold_text(" ".join(inner.split())), True, rest.strip())
+    parts = after.split(None, 1)
+    term = fold_text(parts[0]) if parts else ""
+    return TitleScope(term, False, parts[1].strip() if len(parts) > 1 else "")

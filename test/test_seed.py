@@ -20,7 +20,7 @@ from kiro_crew import seed as seed_mod
 
 
 def test_seed_empty_happy_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``kirocrew seed --fixture empty`` writes fixture.yaml into $KIROCREW_HOME."""
+    """``kirocrew gateway --seed empty`` writes fixture.yaml into $KIROCREW_HOME."""
     # copytree refuses an existing dst, so don't pre-create it.
     target = tmp_path / "home"
     monkeypatch.setenv("KIROCREW_HOME", str(target))
@@ -229,13 +229,11 @@ def test_seed_cli_flag_registered(
     assert "FIXTURE" in help_text
 
 
-# ------------------------------------------------------------------
 # SEL audit regression tests — pin the emission contract so a future
 # refactor can't silently remove the ``sel().log_api_access(...)``
 # call or swap the ``outcome`` enum values. Pattern matches
 # ``test/test_enterprise.py::test_allowlist_add_emits_audit`` and
 # ``test/test_token_auth.py::test_refresh_emits_denied_audit``.
-# ------------------------------------------------------------------
 
 
 @patch("kiro_crew.seed.sel")
@@ -256,7 +254,7 @@ def test_seed_cmd_emits_sel_audit_on_success(
     assert kw["source"] == "cli"
     assert "fixture='empty'" in kw["resources"]
     # ``target_set=True`` proves we log the presence-flag, not the raw
-    # ``$KIROCREW_HOME`` value (per pre-review finding on leakage).
+    # ``$KIROCREW_HOME`` value, so the log never leaks the path.
     assert "target_set=True" in kw["resources"]
     # Regression guard: the raw target path must NEVER appear in the
     # audit resources string. A future refactor adding
@@ -418,9 +416,7 @@ def test_seed_cmd_safe_audit_logs_warning_on_swallowed_failure(
     assert rec.exc_info[0] is OSError
 
 
-# ------------------------------------------------------------------
 # Phase 1.B: safety guardrails + --seed-replace. PRD acceptance tests 4, 5, 6.
-# ------------------------------------------------------------------
 
 
 def test_seed_main_home_rail_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -710,9 +706,7 @@ def test_seed_cmd_missing_seed_replace_attr_defaults_false(
     assert "replace=False" in kw["resources"]
 
 
-# ------------------------------------------------------------------
 # review-bot rev 11 findings — regression tests.
-# ------------------------------------------------------------------
 
 
 def test_seed_resolve_failure_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

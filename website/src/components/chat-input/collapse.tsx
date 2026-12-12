@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import { COMPOSER_EXPAND_EVENT } from '../../pages/chat/composerFocus'
-import { safeSetItem } from '../../utils/safeStorage'
+import { safeGetItem, safeSetItem } from '../../utils/safeStorage'
 import { i18nT } from '../../i18n/t'
 import { uiLocation } from '../../uiLocations/uiLocation'
 import type { ComposerControl } from '../composerControl'
+import { sliceCodePoints } from '../../utils/codePoints'
 
 /* The user-driven collapse: "put the message box away while I read". The
    composer unmounts, a bar stands where it was, and the preference persists. */
@@ -53,7 +54,7 @@ export function useComposerCollapse({ collapsible, composerControl, value }: {
     // MAIN composer wrote and comes up collapsed, which is how "hiding is not
     // collapsing" gets shipped by accident. `collapsible` is host-supplied and
     // constant for a mount, so a lazy initializer is the whole story.
-    () => collapsible && localStorage.getItem(COMPOSER_COLLAPSED_LS_KEY) === '1',
+    () => collapsible && safeGetItem(COMPOSER_COLLAPSED_LS_KEY) === '1',
   )
   const collapsedBarRef = useRef<HTMLButtonElement | null>(null)
   /** Latest-value mirror for the window listener below, which is bound once. */
@@ -150,7 +151,7 @@ export function useComposerCollapse({ collapsible, composerControl, value }: {
    */
   const collapsedDraftLine = useMemo(() => {
     const line = value.split('\n').find(l => l.trim().length > 0)?.trim() ?? ''
-    return line.length > 120 ? `${line.slice(0, 120)}…` : line
+    return line.length > 120 ? `${sliceCodePoints(line, 0, 120)}…` : line
   }, [value])
 
   return { composerCollapsed, collapsedBarRef, collapseComposer, expandComposer, collapsedDraftLine }
@@ -181,7 +182,6 @@ export function collapseMenuRowElement(onCollapse: () => void) {
       type="button"
       data-testid="composer-collapse-row"
       onClick={onCollapse}
-      title={i18nT('components.chatInput.collapse_composer')}
       className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg bg-transparent hover:bg-bg-hover transition-colors cursor-pointer text-left"
     >
       <ChevronsDownUp size={14} className="w-4 shrink-0 text-muted lucide-inline" />

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 
 import pytest
 from registry_store_art_prewarm_helpers import ART, MANIFEST, _entry, _fake_fetch, _pin_registry
+from stray_line_helpers import too_deep_to_decode
 
 from conftest import requires_symlinks
 from kiro_crew.apps import registry as reg_mod
@@ -29,10 +31,9 @@ from kiro_crew.apps.registry import (
     _prewarm_owner_tier_store_assets,
     _read_manifest_cache,
 )
+from kiro_crew.testing.wait import finished
 
-# ---------------------------------------------------------------------------
 # The rewarm-age import guard
-# ---------------------------------------------------------------------------
 
 
 class TestRewarmAgeGuard:
@@ -54,9 +55,7 @@ class TestRewarmAgeGuard:
         store_art._check_rewarm_age(200.0, 100.0)
 
 
-# ---------------------------------------------------------------------------
 # A clone-LEVEL failure backs the row off instead of stalling every fetch
-# ---------------------------------------------------------------------------
 
 
 def _failing_fetch(monkeypatch, error="git fetch failed (exit 128)"):
@@ -112,6 +111,20 @@ class TestCloneFailureBackoff:
         record.parent.mkdir(parents=True, exist_ok=True)
         record.write_text('{"at": 1' + "0" * 400 + ', "reason": "x"}', encoding="utf-8")
         assert reg_mod._read_clone_failure(entry) is None
+
+    def test_a_record_nested_past_the_decoder_stack_reads_as_absent(self, monkeypatch):
+        """A record under the size cap that nests deeply enough to exhaust the JSON
+        decoder's stack is malformed like any other: no record, not a RecursionError."""
+        _pin_registry(monkeypatch, _TRUST_OWNER)
+        entry = _entry()
+        record = reg_mod._clone_failure_path(entry)
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(too_deep_to_decode(), encoding="utf-8")
+        try:
+            failed_at = reg_mod._read_clone_failure(entry)
+        except RecursionError:
+            pytest.fail("a nested clone-failure record raised RecursionError")
+        assert failed_at is None
 
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
     def test_a_fifo_record_is_refused_without_blocking(self, monkeypatch):
@@ -239,7 +252,9 @@ class TestCloneFailureBackoff:
         monkeypatch.setattr(reg_mod, "_PREWARM_BATCH_BUDGET", 0.2)
         entry = _entry()
 
-        fetched = await asyncio.wait_for(_prewarm_owner_tier_store_assets(reg, [entry]), timeout=5)
+        fetched = await finished(
+            _prewarm_owner_tier_store_assets(reg, [entry]), "the prewarm returning at its budget"
+        )
         assert fetched == 0
         assert not reg_mod._clone_failure_path(entry).exists()
 
@@ -288,9 +303,7 @@ class TestCloneFailureBackoff:
         assert record != _manifest_cache_path(entry)
 
 
-# ---------------------------------------------------------------------------
 # _REWARM_AGE is derived from the checker's return, and non-servable is not recorded
-# ---------------------------------------------------------------------------
 
 
 class TestRewarmAgeDerivation:
@@ -331,9 +344,7 @@ class TestNonServablePathIsSkippedNotRecorded:
         assert unobtainable == frozenset()
 
 
-# ---------------------------------------------------------------------------
 # The blob cache is swept on the manifest-GC schedule
-# ---------------------------------------------------------------------------
 
 
 def _blob_gc_cutoff() -> float:
@@ -528,7 +539,16 @@ class TestBlobCacheReclaim:
             def __exit__(self, *a):
                 self._it.close()
 
-        def _spy_scandir(arg):
+        # The worker's stdlib os: count only the sweeps' own scans. (os is a name the
+        # registry's owners share, and its facade keeps every holder on one object.)
+        sweeps = {
+            reg_mod._gc_blob_cache_sweep_fd.__code__,
+            reg_mod._gc_blob_cache_sweep_lstat.__code__,
+        }
+
+        def _spy_scandir(arg="."):
+            if sys._getframe(1).f_code not in sweeps:
+                return real_scandir(arg)
             return _CountingScandir(real_scandir(arg))
 
         monkeypatch.setattr(os, "scandir", _spy_scandir)
@@ -538,7 +558,7 @@ class TestBlobCacheReclaim:
         # fewer than its 50 children before the budget stopped it. (The ``for`` loop
         # pulls one entry past the budget before the in-body check fires, so ``touched``
         # sits a hair above the cap, never near the full listing.)
-        assert touched < 50, touched
+        assert 0 < touched < 50, touched
         assert touched <= reg_mod._BLOB_CACHE_GC_MAX_ENTRIES + 2, touched
 
     def test_a_chain_deeper_than_the_ceiling_is_left_alone(self, monkeypatch, caplog):
@@ -663,4 +683,7 @@ class TestBlobCacheLstatSweep:
         assert deep.is_file()
 
     def test_a_missing_directory_is_a_no_op(self, tmp_path):
-        reg_mod._gc_blob_cache_sweep_lstat(tmp_path / "absent", time.time() - 60, [100], depth=0)
+        budget = [100]
+        reg_mod._gc_blob_cache_sweep_lstat(tmp_path / "absent", time.time() - 60, budget, depth=0)
+        assert budget == [100]
+        assert not (tmp_path / "absent").exists()

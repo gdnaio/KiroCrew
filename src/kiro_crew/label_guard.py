@@ -23,6 +23,20 @@ because the prompts differ (a title is 3-6 words, a summary is up to 18).
 
 from __future__ import annotations
 
+#: The fixed opening sentence of every session-naming prompt (the dashboard
+#: title, its refresh, and the Slack/Telegram conversation name). The offline
+#: fake backend (``kiro_crew.testing.fake_acp_backend``) recognises a naming
+#: turn by this sentence and keeps a pinned copy of it.
+NAMING_PROMPT_OPENING = "You are a session naming agent."
+
+#: Punctuation an LLM wraps a title in, or ends it with, trimmed by both
+#: session-title cleaners (the dashboard title and the channel conversation
+#: name). The full-width and CJK quote forms matter because titles are
+#: generated in the UI language: a zh/ja reply wraps in 「」 or “” and ends
+#: with 。, none of which an ASCII-only strip removes, so the title would be
+#: stored still quoted and a quoted SKIP would not read as the verdict.
+TITLE_WRAP_CHARS = "\"'“”‘’「」『』《》.。．"
+
 #: Ceiling on whitespace-separated words for a 3-6 word title. Anything
 #: materially longer is the model answering instead of naming, so the ceiling
 #: sits above any plausible real title and below a sentence.
@@ -81,9 +95,8 @@ _CLOSERS = "\"'\u201d\u2019\u300d\u300f\u300b\u00bb)\uff09"
 #: a name; four or more words closed by a terminator is a sentence.
 SENTENCE_MIN_WORDS = 4
 
-# Openers that mark the reply as prose about the model rather than a name. The
-# observed failure was a pasted URL producing "I cannot access external URLs
-# like Quip documents. Based solely on the message c…" as the session name.
+# Openers that mark the reply as prose about the model rather than a name, such
+# as "I cannot access external URLs..." in answer to a pasted link.
 PROSE_OPENERS = (
     "i cannot",
     "i can not",
@@ -123,8 +136,8 @@ PROSE_OPENERS = (
 )
 
 #: Korean refusal/prose shape. Hangul spaces its words, so the word ceiling
-#: bounds a long Korean sentence -- but a refusal is SHORT (five words in the
-#: observed case), and ``PROSE_OPENERS`` is English-only, so a short Korean
+#: bounds a long Korean sentence -- but a refusal can be SHORT (about five
+#: words), and ``PROSE_OPENERS`` is English-only, so a short Korean
 #: refusal clears every other check. Korean is SOV: the verb that marks a
 #: sentence as a sentence comes LAST, so prefix openers cannot catch it --
 #: match the sentence-final conjugation instead. The polite declarative

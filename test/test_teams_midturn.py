@@ -92,7 +92,7 @@ class _Provider:
     def has_active_turn(self) -> bool:
         return True
 
-    async def steer(self, text: str) -> bool:
+    async def steer(self, text: str, *, origin: str = "user") -> bool:
         return False
 
     async def cancel(self, *, wait_ack_timeout: float = 0) -> None:
@@ -183,6 +183,7 @@ def _dispatcher(sessions, client) -> TeamsDispatcher:
         sessions=sessions,
         ctx_builder=SimpleNamespace(hooks=SimpleNamespace(auto_approve_subagent_spawn=False)),
         cfg=_cfg(),
+        allowed_emails={_EMAIL},
     )
     d.client = client
     return d
@@ -317,7 +318,7 @@ class TestDrain:
         monkeypatch.setattr("kiro_crew.teams.transport_dispatch.drive_turn", _fake_drive)
         monkeypatch.setattr(
             "kiro_crew.teams.transport_dispatch.inbound_permitted",
-            lambda _c: _true(),
+            lambda _c, **_kw: _true(),
         )
         sessions = _Sessions(_Provider(), busy=False)
         d = _dispatcher(sessions, _Client())
@@ -360,7 +361,7 @@ class TestDrain:
         monkeypatch.setattr("kiro_crew.teams.transport_dispatch.drive_turn", _fake_drive)
         monkeypatch.setattr(
             "kiro_crew.teams.transport_dispatch.inbound_permitted",
-            lambda _c: _true(),
+            lambda _c, **_kw: _true(),
         )
         sessions = _Sessions(_Provider())
         d = _dispatcher(sessions, _Client())
@@ -389,7 +390,7 @@ class TestDrain:
         monkeypatch.setattr(TeamsDispatcher, "_drain_queue", _spy)
         monkeypatch.setattr("kiro_crew.teams.transport_dispatch.drive_turn", _fake_drive)
         monkeypatch.setattr(
-            "kiro_crew.teams.transport_dispatch.inbound_permitted", lambda _c: _true()
+            "kiro_crew.teams.transport_dispatch.inbound_permitted", lambda _c, **_kw: _true()
         )
         sessions = _Sessions(_Provider(), busy=False)
         d = _dispatcher(sessions, _Client())
@@ -441,7 +442,7 @@ class TestDrainIdentity:
         monkeypatch.setattr(TeamsDispatcher, "handle_message", _spy)
         monkeypatch.setattr("kiro_crew.teams.transport_dispatch.drive_turn", _fake_drive)
         monkeypatch.setattr(
-            "kiro_crew.teams.transport_dispatch.inbound_permitted", lambda _c: _true()
+            "kiro_crew.teams.transport_dispatch.inbound_permitted", lambda _c, **_kw: _true()
         )
         return envelopes, turns
 
@@ -988,7 +989,7 @@ class TestOnlyAFileBlocksTheSteer:
         provider = _Provider()
         provider.steered: list[str] = []  # type: ignore[attr-defined]
 
-        async def _steer(text: str) -> bool:
+        async def _steer(text: str, *, origin: str = "user") -> bool:
             provider.steered.append(text)  # type: ignore[attr-defined]
             return True
 

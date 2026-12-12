@@ -11,18 +11,22 @@ from aiohttp import web
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.files import (
         _BLOCK_STRUCTURAL_KEYS,
+        _FILE_BUSY_ERROR,
         _MAX_UPLOAD_BYTES,
         _OFFICE_PREVIEW_CAP,
         _OFFICE_PREVIEWABLE_EXT,
+        _UNC_PATH_REFUSED_ERROR,
         FILE_READ_SCHEMA,
         ValidationError,
         _open_checked_file,
         _OpenDenied,
         _PathProbeBusy,
         _probe_busy_response,
+        _project_relative_stall_path,
         _resolve_project_relative,
         _run_path_probe,
         _sel,
+        _unc_path_refused,
         extract_blocks,
         extract_slides,
         extract_text,
@@ -197,7 +201,11 @@ async def api_file_office_preview(request: web.Request) -> web.Response:
     # Off-loop: the resolution is a pair of realpath calls.
     if request.query.get("resolve") == "1":
         try:
-            raw_path, _resolve_err = await _run_path_probe(_resolve_project_relative, raw_path)
+            raw_path, _resolve_err = await _run_path_probe(
+                _resolve_project_relative,
+                raw_path,
+                stall_path=_project_relative_stall_path(raw_path),
+            )
         except _PathProbeBusy:
             return _probe_busy_response(resource=raw_path, tool_name="file_office_preview")
         if _resolve_err == "cannot_resolve":
@@ -340,7 +348,7 @@ async def api_file_office_preview(request: web.Request) -> web.Response:
         return payload
 
     try:
-        result = await _run_path_probe(_open_and_extract, transfer=True)
+        result = await _run_path_probe(_open_and_extract, transfer=True, stall_path=raw_path)
     except asyncio.CancelledError:
         # Gateway shutdown / client disconnect while the worker thread is
         # parsing: the access attempt already happened, so record it before
@@ -380,6 +388,10 @@ async def api_file_office_preview(request: web.Request) -> web.Response:
         code, res = result.code, result.path
         if code == "invalid_path":
             _log("denied", res)
+            if _unc_path_refused(res):
+                return web.json_response(
+                    {"error": _UNC_PATH_REFUSED_ERROR, "code": "unc_path_refused"}, status=400
+                )
             return web.json_response(
                 {"error": "invalid or forbidden path", "code": "forbidden_path"},
                 status=400,
@@ -410,6 +422,9 @@ async def api_file_office_preview(request: web.Request) -> web.Response:
                 },
                 status=413,
             )
+        if code == "file_busy":
+            _log("failure", res, "file_busy")
+            return web.json_response({"error": _FILE_BUSY_ERROR, "code": "file_busy"}, status=503)
         # read_failed: the residual code.
         _log("failure", res)
         return web.json_response(

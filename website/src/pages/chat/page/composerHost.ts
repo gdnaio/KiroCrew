@@ -1,11 +1,14 @@
 import { useRef, useEffect, useState, useCallback, useMemo, type MutableRefObject } from 'react'
-import { useAppSelector, type AppDispatch } from '../../../store'
+import { useAppSelector, useAppStore, type AppDispatch } from '../../../store'
 import { settingsPath } from '../../../components/settingsPath'
 import { stageToMainComposer } from '../../../store/chatSlice'
+import { takeHeldText, useHeldText } from '../../../utils/composerRestore'
 import type { ComposerHandle, ComposerVoiceOptions } from '../../../chat-core/composer/Composer'
 import { createComposerDraftStore, useComposerDraftSelector, type ComposerDraftStore, useComposerDraft } from '../../../chat-core/composer/draftStore'
-import { mergeIntoDraft, chatPageShouldConsumeHandoff, setDraft } from '../../../utils/chatDrafts'
+import { mergeIntoDraft, mergeReplyIntoDraft, chatPageShouldConsumeHandoff, setDraft } from '../../../utils/chatDrafts'
 import { focusComposer } from '../composerFocus'
+import { deliverCrewWindowTranscript } from '../crew-window/crewWindowStore'
+import { hasUrlToken } from '../../../lib/urlToken'
 
 /** Draft facts ChatPage renders from; each re-renders the page only when it flips. */
 const isNonBlank = (text: string) => text.trim() !== ''
@@ -78,10 +81,10 @@ export function useComposerDraftState({
   // re-renders only when that fact changes.
   const composerDraft = useState(() => createComposerDraftStore(activeSlot ? drafts.current[activeSlot] ?? '' : ''))[0]
   const setInput = composerDraft.set
-  // A dashboard page's reply lands in this chat's composer, merged after anything
-  // already typed; the person reviews and sends it.
+  // A dashboard page's reply lands in this chat's composer, added after anything
+  // already there (not again when already a paragraph); the person reviews and sends it.
   const insertDashboardReply = useCallback((text: string) => {
-    setInput(prev => mergeIntoDraft(prev, text))
+    setInput(prev => mergeReplyIntoDraft(prev, text))
     focusComposer()
   }, [setInput])
   const inputNonBlank = useComposerDraftSelector(composerDraft, isNonBlank)
@@ -119,9 +122,11 @@ export function useComposerIntakeRefs() {
   // True while the challenge-redirect token effect is creating/linking its
   // session. Blocks the auto-select effect from switching to a different slot
   // (which would orphan the freshly slack-linked session and break mirroring).
-  const tokenConsumingRef = useRef(
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('token'),
-  )
+  const tokenConsumingRef = useRef(hasUrlToken())
+  // Bumped when that guard is released. Clearing a ref re-runs nothing, and the
+  // gateway's answer on a signed link can land after the slots, so the
+  // auto-select effect reads this to run again once the guard is gone.
+  const [tokenReleaseTick, setTokenReleaseTick] = useState(0)
   // Holds the exact text a widget action pre-filled into the composer, so the
   // eventual user-initiated send can be tagged meta.origin='widget' for
  // forensic attribution. Set on widget pre-fill, consumed
@@ -146,7 +151,7 @@ export function useComposerIntakeRefs() {
   }, [prefillHint, prefillEdited])
   return {
     prefillHint, setPrefillHint, prefillEdited, setPrefillEdited, raisePrefillHint, autoSendRef, appLaunchSendRef, autoSendTick, setAutoSendTick, newSessionRef, tokenConsumingRef, widgetPrefillRef,
-    consumedPrefillRef,
+    consumedPrefillRef, tokenReleaseTick, setTokenReleaseTick,
   }
 }
 
@@ -211,6 +216,18 @@ export function useMainComposerHandoff({
     setInput(merged)
     raisePrefillHint()
   }, [splitMode, mainComposerAppend, activeSlot, dispatch, drafts, saveDraftsDebounced, raisePrefillHint, setInput, composerSlotRef, inputRef])
+  // Text `keepInComposer` held for this chat (the browser would not store it)
+  // enters through the one hand-off above once nothing else is staged there; in
+  // split view each grid ChatPane takes its own slot's.
+  // It reads the live store, not this render's value: a ChatPane may have staged
+  // its own held text earlier in this same commit.
+  const reduxStore = useAppStore()
+  const heldText = useHeldText(splitMode ? null : activeSlot)
+  useEffect(() => {
+    if (!activeSlot || heldText === undefined || reduxStore.getState().chat.mainComposerAppend) return
+    const text = takeHeldText(activeSlot)
+    if (text !== undefined) dispatch(stageToMainComposer({ slot: activeSlot, text }))
+  }, [activeSlot, heldText, mainComposerAppend, dispatch, reduxStore])
 }
 
 interface ComposerVoiceHostOptions {
@@ -250,7 +267,7 @@ export function useComposerVoiceHost({
   // splices a picked file token at it, and dictation splices the transcript at
   // it — so ChatPage owns the refs and hands them to the atom.
   const voiceCaretRef = useRef<{ start: number; end: number } | null>(null)
-  const voicePendingCaretRef = useRef<number | null>(null)
+  const voicePendingCaretRef = useRef<number | { start: number; end: number } | null>(null)
   // Splice into the LIVE composer only when the target slot is both the active
   // slot AND the slot the composer's `input` currently belongs to. On a slot
   // switch, activeSlotRef updates synchronously in render, but the composer's
@@ -262,6 +279,11 @@ export function useComposerVoiceHost({
   // (recoverable, shown on return). Mirrors handleOptimizeResult's cross-slot
   // routing.
   const voiceDeliverOffScreen = useCallback((target: string, append: (base: string) => string) => {
+    // A crew window's key is not a local slot: its text goes to that crew
+    // session's own draft, which the window reads, not to a local draft
+    // nothing ever shows.
+    const crewDraftKey = deliverCrewWindowTranscript(target, append)
+    if (crewDraftKey) return crewDraftKey
     const next = append(drafts.current[target] ?? '')
     setDraft(drafts.current, target, next)
     // Mid-switch guard: if the composer still belongs to `target` (activeSlot

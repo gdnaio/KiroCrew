@@ -27,11 +27,11 @@
  * text in `input`, seeded from its per-slot `drafts`), and the property under test
  * is that the composer keeps no competing copy of it.
  */
-import { describe, expect, it, beforeEach, vi } from 'vitest'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { useState } from 'react'
 import { screen, fireEvent, act, waitFor } from '@testing-library/react'
 
-// `directFilePicker = isMobile || isTouchDevice()` decides WHICH host the collapse
+// `directFilePicker = (isMobile || isTouchDevice()) && collapsible` decides WHICH host the collapse
 // row hangs off: the "+" drop-up on a pointer device, the overflow drop-up on
 // touch. Both are exercised here, so the pointer class is a per-test flag rather
 // than a fixed mock -- the touch layout having no host at all is the defect review
@@ -43,6 +43,7 @@ vi.mock('../utils/isTouchDevice', () => ({ isTouchDevice: () => flags.touch }))
 import ChatInput from '../components/ChatInput'
 import { requestComposerExpand, queryComposerOrExpand } from '../pages/chat/composerFocus'
 import { renderWithProviders } from './helpers'
+import { registerComposerUpload, unregisterComposerUpload } from '../utils/composerSendHolds'
 
 const COLLAPSED_KEY = 'mc-composer-collapsed'
 // `collapsible` is opt-in, and ChatPage's single main composer is the only caller.
@@ -58,6 +59,10 @@ const openOverflow = () => fireEvent.keyDown(
   screen.getByTestId('composer-more-trigger'), { key: 'Enter' },
 )
 const collapse = () => { openPlusMenu(); fireEvent.click(screen.getByTestId('composer-collapse-row')) }
+// The Sketch ROW inside the overflow menu (the dedicated pencil is reached by
+// its title, "Sketch"). The row carries no title; its accessible name is its
+// visible label followed by the one-line description.
+const sketchRow = () => screen.getByRole('menuitem', { name: /^Sketch\b/ })
 const composer = () => screen.queryByLabelText('Message input')
 
 /** Owns `value` the way ChatPage does, so an unmount of ChatInput cannot be what
@@ -200,14 +205,12 @@ describe('composer collapse', () => {
     renderWithProviders(<ChatInput {...base} />)
     collapse()
     const bar = await screen.findByTestId('composer-collapsed-bar')
-    await new Promise(requestAnimationFrame)
     // Not `body`: a keyboard user must not be dropped to the top of the page.
-    expect(document.activeElement).toBe(bar)
+    await waitFor(() => expect(document.activeElement).toBe(bar))
 
     fireEvent.click(bar)
     const ta = await screen.findByLabelText('Message input')
-    await new Promise(requestAnimationFrame)
-    expect(document.activeElement).toBe(ta)
+    await waitFor(() => expect(document.activeElement).toBe(ta))
   })
 
   /**
@@ -263,7 +266,10 @@ describe('composer collapse', () => {
     expect(composer()).toBeInTheDocument()
     expect(screen.queryByTestId('composer-collapsed-bar')).not.toBeInTheDocument()
     expect(screen.queryByTestId('composer-more-trigger')).not.toBeInTheDocument()
-    expect(screen.getByTitle('Sketch')).toBeInTheDocument()
+    // No overflow to host Sketch, so "+" keeps its menu on touch and Sketch
+    // is a row in it.
+    openPlusMenu()
+    expect(screen.getByRole('button', { name: /^Sketch\b/ })).toBeInTheDocument()
   })
 
   it('is reachable on touch, where the plus menu does not exist', () => {
@@ -293,7 +299,7 @@ describe('composer collapse', () => {
     // vanished, this fix would have traded one unreachable action for another.
     flags.touch = true
     renderWithProviders(<ChatInput {...base} />)
-    expect(screen.queryByTitle('Sketch')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Sketch\b/ })).not.toBeInTheDocument()
     openOverflow()
     expect(screen.getByTestId('composer-collapse-row')).toBeInTheDocument()
     // Clicked, not merely present: a row that renders its label and does nothing
@@ -302,22 +308,21 @@ describe('composer collapse', () => {
     // The open is deferred one macrotask past the menu's close commit (see the
     // component: two focus traps otherwise fight), so the wait is the production
     // behaviour rather than a test workaround.
-    fireEvent.click(screen.getByTitle('Sketch'))
+    fireEvent.click(sketchRow())
     await waitFor(() => expect(screen.getByTestId('sketch-dialog')).toBeInTheDocument())
   })
 
   /**
-   * #5744's cancel control, judged by this file's own rule.
+   * An upload in flight, judged by this file's own rule.
    *
-   * A third peer in this row is what the two findings above already removed, so
-   * the control REPLACES the attach control for the duration of the upload
-   * instead of joining it. That slot holds no action to displace while
-   * `uploading`: the touch branch drops its `htmlFor` and the pointer branch is
-   * `disabled`. Both pointer classes are asserted, because the row has a
+   * Each upload is a chip of its own above the composer, with its own cancel,
+   * so the bottom icon row neither grows nor swaps a member while one runs:
+   * "+" (or the bare file label on a collapsible touch host) stays itself and
+   * stays usable. Both pointer classes are asserted, because the row has a
    * different third member in each (Sketch on a plain surface, the overflow
    * trigger on the collapsible one) and only one of them is visible per layout.
    */
-  describe('upload cancel control', () => {
+  describe('upload in flight', () => {
     /** Every action control the bottom icon row's left group renders, by name.
      *  The cap counts controls in the visual group, so this counts them all
      *  rather than only direct children -- the attach control sits in its own
@@ -329,58 +334,56 @@ describe('composer collapse', () => {
         .map(el => el.getAttribute('aria-label') || el.getAttribute('title'))
         .filter((n): n is string => !!n)
     }
+    const slot = 'collapse-upload'
+    const live: AbortController[] = []
+    afterEach(() => { act(() => { live.splice(0).forEach(c => unregisterComposerUpload(slot, c)) }) })
+    const startUpload = (name: string) => {
+      const c = new AbortController()
+      live.push(c)
+      act(() => registerComposerUpload(slot, c, name))
+    }
 
-    /* Both `collapsible` values, because the row's THIRD member differs between
-     * them -- the overflow trigger on the opted-in composer, the Sketch pencil on
-     * a split pane or side chat -- so a test fixed at one value could pass while
-     * the other branch grew. */
     describe.each([true, false])('collapsible=%s', (collapsible) => {
-      const props = { ...base, collapsible }
+      const props = { ...base, collapsible, uploadSlot: slot }
 
-      it('replaces the attach control on touch rather than growing the row', () => {
+      it('keeps the attach control on touch and the row the same size', () => {
+        // Touch keeps the bare file label only on a collapsible host; every
+        // other host keeps the "+" menu on touch as well.
+        const attach = collapsible ? 'Attach files' : 'Add files & options'
         flags.touch = true
         const { container, unmount } = renderWithProviders(<ChatInput {...props} />)
         const idle = rowControls(container)
-        expect(idle).toContain('Attach files')
-        expect(idle).not.toContain('Cancel upload')
+        expect(idle).toContain(attach)
         unmount()
 
         flags.touch = true
-        const uploading = renderWithProviders(<ChatInput {...props} uploading onCancelUpload={vi.fn()} />)
+        startUpload('clip.mov')
+        const uploading = renderWithProviders(<ChatInput {...props} uploading />)
         const busy = rowControls(uploading.container)
-        // The cap is the assertion: same number of controls, one of them swapped.
-        expect(busy).toHaveLength(idle.length)
-        expect(busy).toContain('Cancel upload')
-        expect(busy).not.toContain('Attach files')
+        // The cap is the assertion: the same controls, none swapped.
+        expect(busy).toEqual(idle)
+        expect(screen.getByRole('button', { name: 'Cancel uploading clip.mov' })).toBeInTheDocument()
       })
 
-      it('replaces the plus control on a pointer device rather than growing the row', () => {
+      it('keeps the plus control on a pointer device and the row the same size', () => {
         const { container, unmount } = renderWithProviders(<ChatInput {...props} />)
         const idle = rowControls(container)
         expect(idle).toContain('Add files & options')
         unmount()
 
-        const uploading = renderWithProviders(<ChatInput {...props} uploading onCancelUpload={vi.fn()} />)
+        startUpload('clip.mov')
+        const uploading = renderWithProviders(<ChatInput {...props} uploading />)
         const busy = rowControls(uploading.container)
-        expect(busy).toHaveLength(idle.length)
-        expect(busy).toContain('Cancel upload')
-        expect(busy).not.toContain('Add files & options')
+        expect(busy).toEqual(idle)
+        expect(screen.getByTitle('Add files & options')).toBeEnabled()
       })
     })
 
-    it('keeps the spinner inside the control, so the wait still reads as live', () => {
-      renderWithProviders(<ChatInput {...base} uploading onCancelUpload={vi.fn()} />)
-      const control = screen.getByRole('button', { name: 'Cancel upload' })
-      // A bare X would trade the way out for the only in-progress signal the
-      // composer has; both have to be in the one control that is left.
-      expect(control.querySelector('.animate-spin')).not.toBeNull()
-    })
-
-    it('leaves the row exactly as it was when the host passes no onCancelUpload', () => {
-      const { container } = renderWithProviders(<ChatInput {...base} uploading />)
-      const busy = rowControls(container)
-      expect(busy).toContain('Add files & options')
-      expect(busy).not.toContain('Cancel upload')
+    it('puts the upload\'s spinner on its chip, so the wait still reads as live', () => {
+      startUpload('clip.mov')
+      renderWithProviders(<ChatInput {...base} uploadSlot={slot} uploading />)
+      const chip = screen.getByRole('group', { name: 'clip.mov' })
+      expect(chip.querySelector('.animate-spin')).not.toBeNull()
     })
   })
 
@@ -392,23 +395,30 @@ describe('composer collapse', () => {
     flags.touch = true
     renderWithProviders(<ChatInput {...base} uploading />)
     openOverflow()
-    const item = screen.getByTitle('Sketch')
+    const item = sketchRow()
     expect(item).toHaveAttribute('data-disabled')
+    expect(item.querySelector('.lucide-inline')).toHaveClass('group-data-[disabled]:opacity-40')
+    expect(item.querySelector('.text-text')).toHaveClass('group-data-[disabled]:opacity-40')
     // ... and the collapse stays reachable, because disabling the whole trigger
     // mid-upload would take the collapse away with it.
     expect(screen.getByTestId('composer-collapse-row')).toBeInTheDocument()
     expect(screen.getByTestId('composer-more-trigger')).not.toBeDisabled()
   })
 
-  it('leaves a surface that did not opt in exactly as it was', () => {
-    // A split pane and the side chat mount the same component without the flag.
-    // They keep their dedicated Sketch pencil and gain no overflow, so this
-    // feature costs them no change at all.
+  it('puts Sketch in the "+" menu on touch for a surface that did not opt in', async () => {
+    // The Crewmates DM, a split pane and the side chat mount the same component
+    // without the flag. They gain no overflow, and on touch "+" opens its menu
+    // rather than the bare file label, so Sketch is a row in it instead of a
+    // second pencil button on the row.
     flags.touch = true
     renderWithProviders(<ChatInput {...base} collapsible={false} />)
-    expect(screen.getByTitle('Sketch')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Sketch\b/ })).not.toBeInTheDocument()
     expect(screen.queryByTestId('composer-more-trigger')).not.toBeInTheDocument()
+    openPlusMenu()
+    expect(screen.getByText('Upload file')).toBeInTheDocument()
     expect(screen.queryByTestId('composer-collapse-row')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Sketch\b/ }))
+    await waitFor(() => expect(screen.getByTestId('sketch-dialog')).toBeInTheDocument())
   })
 
   it('never mounts a non-opted composer collapsed, whatever the shared key says', () => {

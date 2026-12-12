@@ -2,10 +2,11 @@
 
 What a card shows and checks comes from the gateway's own reads of the current state.
 These pin the small readers the card routes otherwise reach only through stubs: the
-global MCP entry a server row reads (and its fallback to the discovered servers), the
-registry facts an MCP install card displays, the server names an MCP undo plan
-removes, a crewmate's display label, a schedule's editable fields, and the preview of
-a cron expression that never runs.
+global MCP entry a server row reads (and its fallback to the discovered servers), a
+scope file that cannot be decoded reading as unreadable, the registry facts an MCP
+install card displays, the server names an MCP undo plan removes, a crewmate's display
+label, a schedule's editable fields, and the preview of a cron expression that never
+runs.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import pytest
 
 from kiro_crew import change_card_catalog as catalog
 from kiro_crew import mcp_discovery
+from kiro_crew.agent_files import ASSISTANT_DEFAULT_DISPLAY_NAME, ASSISTANT_MEMBER_NAME
 from kiro_crew.config import loader
 from kiro_crew.cron_service import schedule
 from kiro_crew.dashboard import change_cards as cards
@@ -88,6 +90,28 @@ def test_a_server_exists_when_any_scope_holds_its_spec(monkeypatch):
 
     assert cards._mcp_exists("alpha") is True
     assert cards._mcp_exists("beta") is False
+
+
+def test_a_scope_file_that_is_not_utf8_is_unreadable_not_an_error(tmp_path, monkeypatch):
+    # A hand-edited mcp.json saved in a legacy code page: the 0xe9 is a
+    # latin-1 "é" that UTF-8 cannot decode.
+    legacy, readable = tmp_path / "legacy.json", tmp_path / "readable.json"
+    legacy.write_bytes(b'{"mcpServers": {"srv": {"command": "caf\xe9"}}}')
+    readable.write_text(json.dumps({"mcpServers": {"srv": {"command": "x"}}}), encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_handlers,
+        "_uninstall_scope_files",
+        lambda: [("kiroGlobal", legacy), ("kirocrew", readable)],
+    )
+    monkeypatch.setattr(cards, "_mcp_value_key", lambda: b"k" * 32)
+
+    try:
+        scopes = cards._mcp_scopes("srv")
+    except UnicodeDecodeError as exc:
+        pytest.fail(f"an undecodable scope raised instead of reading as unreadable: {exc}")
+
+    assert scopes["kiroGlobal"] == "unreadable"
+    assert scopes["kirocrew"] not in ("", "unreadable")
 
 
 # ── the server names an MCP undo plan removes ──
@@ -214,6 +238,34 @@ def test_a_crewmate_is_labelled_by_its_display_name_else_its_key(monkeypatch):
     assert cards._crewmate_label("ada") == "Ada Lovelace"
     assert cards._crewmate_label("bob") == "bob"
     assert cards._crewmate_label("cy") == "cy"
+    assert cards._crewmate_label("zed") == "zed"
+
+
+@pytest.mark.parametrize("display_name", ["", "   ", None])
+def test_an_unnamed_first_crewmate_is_labelled_bot_not_its_key(monkeypatch, display_name):
+    # The first crewmate's key is an internal id nobody chose, so it is the one
+    # key a card must never show: every other surface reads the default label.
+    agents = {ASSISTANT_MEMBER_NAME: SimpleNamespace(display_name=display_name)}
+    monkeypatch.setattr(loader.KiroCrewConfig, "load", lambda: SimpleNamespace(agents=agents))
+
+    assert cards._crewmate_label(ASSISTANT_MEMBER_NAME) == ASSISTANT_DEFAULT_DISPLAY_NAME
+
+
+def test_a_named_first_crewmate_keeps_its_name_and_others_keep_their_key(monkeypatch):
+    agents = {
+        ASSISTANT_MEMBER_NAME: SimpleNamespace(display_name="Scout"),
+        "ada": SimpleNamespace(display_name=""),
+    }
+    monkeypatch.setattr(loader.KiroCrewConfig, "load", lambda: SimpleNamespace(agents=agents))
+
+    assert cards._crewmate_label(ASSISTANT_MEMBER_NAME) == "Scout"
+    assert cards._crewmate_label("ada") == "ada"
+
+
+def test_a_first_crewmate_missing_from_the_config_still_reads_bot(monkeypatch):
+    monkeypatch.setattr(loader.KiroCrewConfig, "load", lambda: SimpleNamespace(agents={}))
+
+    assert cards._crewmate_label(ASSISTANT_MEMBER_NAME) == ASSISTANT_DEFAULT_DISPLAY_NAME
     assert cards._crewmate_label("zed") == "zed"
 
 

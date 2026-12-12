@@ -12,12 +12,12 @@ that happening a second time in the other direction.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
@@ -40,6 +40,7 @@ from kiro_crew.providers.mirrors.opencode import (
     opencode_tool_id,
     without_stdio_tag,
 )
+from kiro_crew.testing.wait import wait_until
 
 #: What opencode 1.18.30's ``initialize`` actually answered. Two fields, because
 #: ACP's ``McpCapabilities`` has exactly two -- which is the whole point: there is
@@ -623,7 +624,8 @@ class TestPooledStubs:
         pooled = inspect.getsource(client_mod.AcpClient._pooled_mcp_servers)
         assert "self.backend in MIRRORS" in pooled
         resolve = inspect.getsource(client_mod.AcpClient._resolve_session_mcp_servers)
-        assert "stub_elements=self._pooled_broker_stubs()" in resolve
+        assert "stubs = self._pooled_broker_stubs()" in resolve
+        assert "stub_elements=stubs," in resolve
 
 
 # ── the allowlist ───────────────────────────────────────────────────────────
@@ -1122,8 +1124,36 @@ def test_the_real_adapter_guard_is_reachable_at_all(monkeypatch):
     assert os.environ.get("OPENCODE_BIN") is None or _BIN is not None
 
 
+def _record_driver_drains(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> list[tuple[object, str]]:
+    """Record the timeout and the outcome of every pipe drain on the process run as *argv*.
+
+    Records only, so every thread may pass through it; other processes' drains are untouched.
+    The entry is appended on the calling thread before the call returns or raises.
+    """
+    drains: list[tuple[object, str]] = []
+    real = subprocess.Popen.communicate
+
+    def communicate(self, *args, **kwargs):
+        if self.args != argv:
+            return real(self, *args, **kwargs)
+        try:
+            result = real(self, *args, **kwargs)
+        except subprocess.TimeoutExpired:
+            drains.append((kwargs.get("timeout"), "timed out"))
+            raise
+        drains.append((kwargs.get("timeout"), "returned"))
+        return result
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    return drains
+
+
 @pytest.mark.skipif(not hasattr(os, "getpgid"), reason="POSIX process groups only")
-def test_the_driver_runner_reaps_descendants_on_the_timeout_path():
+def test_the_driver_runner_reaps_descendants_on_the_timeout_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The leak the outer bound exists to prevent, driven end to end.
 
     ``subprocess.run(timeout=...)`` kills the driver alone. The real driver spawns
@@ -1157,9 +1187,16 @@ def test_the_driver_runner_reaps_descendants_on_the_timeout_path():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as w:
         script = Path(w) / "parent.py"
         script.write_text(parent, encoding="utf-8")
-        started = time.monotonic()
-        result = _run_driver_reaping_group([sys.executable, str(script)], timeout=5, cwd=w)
-        assert time.monotonic() - started < 90
+        argv = [sys.executable, str(script)]
+        drains = _record_driver_drains(monkeypatch, argv)
+        result = _run_driver_reaping_group(argv, timeout=5, cwd=w)
+        # The bound is the control here: the first drain runs out its 5 s, and the reap
+        # must leave no live writer on the pipes, so the second drain returns on EOF
+        # instead of waiting out its own 60 s bound.
+        assert drains == [(5, "timed out"), (60, "returned")], (
+            f"driver pipe drains were {drains}: the reap left a process holding the "
+            "driver's pipes, so draining them waited out the whole second bound"
+        )
         reported = (result.stdout or "").strip().splitlines()[0].split()
         grandchild = int(reported[0])
         assert len(reported) == 2, (
@@ -1174,12 +1211,12 @@ def test_the_driver_runner_reaps_descendants_on_the_timeout_path():
     # Windows, the sweep's caller filter recognises only the sanctioned helpers,
     # and a bare existence probe cannot tell our reaped grandchild's reissued
     # number from the grandchild itself.
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if platform_compat.get_process_start_id(grandchild) != grandchild_identity:
-            break
-        time.sleep(0.2)
-    else:  # pragma: no cover - the failure this test exists to catch
+    try:
+        wait_until(
+            lambda: platform_compat.get_process_start_id(grandchild) != grandchild_identity,
+            describe=lambda: f"pid {grandchild} still carries identity {grandchild_identity}",
+        )
+    except AssertionError:  # pragma: no cover - the failure this test exists to catch
         try:
             platform_compat.kill_pid_pinned(
                 grandchild, grandchild_identity, platform_compat.SIGKILL
@@ -1306,3 +1343,65 @@ def test_real_opencode_a_lower_source_deny_is_still_refused(tmp_path):
     assert _BIN is not None
     issue, _remedy = _real_opencode_read_back(tmp_path, {"bash": {"pwd": "deny"}})
     assert issue and "deny" in issue
+
+
+class _VersionProbeSession:
+    """The session surface the version gate's probe reads, nothing more."""
+
+    def __init__(self, work_dir):
+        self._spawn_work_dir = work_dir
+        self._extra_env = {}
+
+    def _agent_env_for_spawn(self):
+        return {}
+
+
+@pytest.mark.real_adapter
+def test_real_opencode_the_version_gate_passes_the_pinned_binary(tmp_path):
+    """ANTI-DRIFT GUARD for the fail-closed version gate, against the REAL binary.
+
+    The gate refuses every launch whose wrapped ``--version`` answer is not an
+    exit-0, dotted, in-range major -- so its premise is how the REAL binary
+    answers through the REAL sandbox mask, not through a stub. This drives
+    ``_opencode_version_refusal`` exactly as the launch does -- the adapter's
+    credential mask, the same spawn-env bindings, the wrapped child off the
+    loop -- against the binary this host resolves, and the verdict is host-class
+    specific, never assumed:
+
+    - a host where the mask applies (macOS seatbelt, a Linux with user
+      namespaces) must answer the in-range verdict for the pinned release -- a
+      release that changes where ``--version`` prints, wraps badly, or exits
+      non-zero turns this into a refusal here instead of every session being
+      refused where no one can see it;
+    - a host with NO OS sandbox backend must NOT answer in-range by silently
+      unwrapping: production refuses such a launch at the preflight, before any
+      child runs, so ``SandboxUnavailableError`` propagating IS the contract
+      there.
+    """
+    import kiro_crew.sandbox as sandbox_mod
+    from kiro_crew.acp.harness import opencode as opencode_mod
+    from kiro_crew.agent_sdk import tool_gate as acp_tool_gate
+
+    _require_opencode()
+    assert _BIN is not None
+
+    hidden = acp_tool_gate.adapter_hidden_credential_dirs(ACP_BACKEND_OPENCODE)
+    expose = acp_tool_gate.adapter_expose_files(ACP_BACKEND_OPENCODE, hidden)
+    work = tmp_path / "work"
+    work.mkdir()
+    try:
+        issue, remedy = asyncio.run(
+            opencode_mod._opencode_version_refusal(
+                _VersionProbeSession(work),
+                str(_BIN),
+                sandbox_mode="auto",
+                hidden=hidden,
+                expose=expose,
+            )
+        )
+    except sandbox_mod.SandboxUnavailableError:
+        # The launch would refuse at the preflight on this host: no child of the
+        # harness runs at all, so there is no version answer to check. What this
+        # host CAN prove is that the gate did not dodge its own mask.
+        return
+    assert (issue, remedy) == ("", ""), f"the pinned binary failed its own gate: {issue} / {remedy}"

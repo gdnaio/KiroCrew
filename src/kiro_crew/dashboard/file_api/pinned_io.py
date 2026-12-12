@@ -14,22 +14,32 @@ from aiohttp import web
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.files import (
+        _FILE_BUSY_ERROR,
         _FILE_KINDS_MAX_PATHS,
         _FILE_READ_BINARY_EXTS,
         _FILE_READ_SNIFF_BYTES,
+        _UNC_PATH_REFUSED_ERROR,
+        MEMORY_DB_FILE,
+        SQLITE_SIDECAR_SUFFIXES,
+        _path_probe_stall_key,
         _PathProbeBusy,
         _probe_busy_response,
         _probe_request_path,
         _run_path_probe,
         _sel,
+        _unc_path_refused,
         atomic_write,
+        bounded_read,
+        config_dir,
         is_sensitive_path,
         logger,
         open_access_control_source,
         pinned_fs,
         pinned_parent_replace_supported,
+        platform_compat,
         read_bounded_json,
         require_owner_dashboard_request,
+        sandbox_plan,
     )
 
 
@@ -45,16 +55,48 @@ def _open_rb_nofollow(path: str) -> int:
     produces, keeping callers' error handling identical. The window between
     lstat and open is acceptable defence-in-depth there -- path containment
     was already enforced by the caller's validation, and creating a symlink
-    on Windows requires elevated or developer-mode privileges. ``O_BINARY``
-    keeps the CRT from text-mode translating file bytes on Windows; it is 0
-    elsewhere.
+    on Windows requires elevated or developer-mode privileges.
+
+    The Windows open is ``platform_compat.open_file_for_shared_read``, not the
+    CRT ``os.open``: the CRT grants no ``FILE_SHARE_DELETE``, and Word and
+    Excel hold every open document with delete access, so a CRT open of a
+    document open in either is a sharing violation. Granting delete sharing
+    leaves the guard as it was: the guard is the ``lstat`` above, the window
+    after it is the same, and another program renaming or deleting the name
+    cannot change which file this descriptor reads. The helper opens in
+    binary, so the CRT does not text-mode translate the bytes.
     """
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if not nofollow:
-        st = os.lstat(path)
-        if _stat_mod.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0:
-            raise OSError(errno.ELOOP, "symlinks not allowed", path)
-    return os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_BINARY", 0))
+    if nofollow:
+        return os.open(path, os.O_RDONLY | nofollow)
+    st = os.lstat(path)
+    if _stat_mod.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0:
+        raise OSError(errno.ELOOP, "symlinks not allowed", path)
+    return platform_compat.open_file_for_shared_read(path)
+
+
+def _is_live_memory_store_file(path: str) -> bool:
+    """Whether *path* is the Global V1 ``memory.db`` or one of its SQLite sidecars.
+
+    The gateway holds that database open through its memory store, and closing ANY
+    descriptor of a file releases every POSIX record lock the process holds on it.
+    SQLite locks the database and its ``-shm`` that way, so one plain open and close
+    here leaves the store writing with no lock another process can see; that
+    process's next close may delete the ``-wal`` the store still writes through, and
+    the database splits. Compared by file identity, so a case variant of the name on
+    a case-insensitive volume is the same file. Named stores need no check:
+    ``memory_stores/`` is on the sensitive-path floor.
+    """
+    try:
+        target = os.stat(path)
+    except OSError:
+        return False
+    store = os.path.join(config_dir(), MEMORY_DB_FILE)
+    for name in (store, *(store + suffix for suffix in SQLITE_SIDECAR_SUFFIXES)):
+        with contextlib.suppress(OSError):
+            if os.path.samestat(target, os.stat(name)):
+                return True
+    return False
 
 
 class _TextRead(NamedTuple):
@@ -62,7 +104,8 @@ class _TextRead(NamedTuple):
 
     ``kind`` is the verdict the endpoint maps onto its status and audit outcome:
     ``invalid`` (validation refused), ``dir`` / ``missing`` (nothing to read),
-    ``file`` (``content`` is the capped text) or ``read_failed``. ``path`` is the
+    ``file`` (``content`` is the capped text), ``busy`` (another program holds
+    the file without sharing it) or ``read_failed``. ``path`` is the
     validated path, or ``""`` for ``invalid`` -- the raw input is the caller's to
     log, as before. ``lossy`` says the UTF-8 decode had to substitute
     replacement characters, so ``content`` is not the file as written.
@@ -125,6 +168,8 @@ def _read_request_path(raw: str, read_cap: int) -> _TextRead:
             return _TextRead("dir" if os.path.isdir(checked.path) else "missing", checked.path, "")
         if checked.code in ("invalid_path", "sensitive_path"):
             return _TextRead("invalid", "", "")
+        if checked.code == "file_busy":
+            return _TextRead("busy", checked.path, "")
         # symlink_refused (the final component became a link inside this
         # transaction), read_failed, file_too_large: the read did not happen.
         return _TextRead("read_failed", checked.path, "")
@@ -168,7 +213,8 @@ class _OpenDenied(NamedTuple):
 
     ``code`` uses the machine vocabulary the streaming endpoint already
     exposes (``invalid_path`` / ``sensitive_path`` / ``not_found`` /
-    ``symlink_refused`` / ``file_too_large`` / ``read_failed``); each adopter
+    ``symlink_refused`` / ``file_too_large`` / ``file_busy`` /
+    ``read_failed``); each adopter
     maps it onto its own SEL outcome and response body, which is where the
     endpoints legitimately differ. ``path`` is the raw input for
     ``invalid_path`` (validation produced nothing) and the validated path
@@ -201,7 +247,8 @@ def _open_checked_file(
 ) -> _CheckedFile | _OpenDenied:
     """The open-and-check half of the file-serving security prefix.
 
-    validate -> sensitive-path check -> is-file -> ``_open_rb_nofollow`` ->
+    validate -> sensitive-path check (the floor, and the live memory store files
+    of :func:`_is_live_memory_store_file`) -> is-file -> ``_open_rb_nofollow`` ->
     fstat (cap enforced only when *fstat_cap* is passed), then RETURNS the
     checked open file object. What happens to the bytes afterwards is
     per-endpoint POLICY and stays with the caller: the whole-read envelope
@@ -230,6 +277,9 @@ def _open_checked_file(
     that traceback (its 500 is the only signal); the streaming and sheet
     endpoints answer a coded refusal instead and pass False, so a request
     loop against a known-unreadable path cannot amplify into the log.
+    ``file_busy`` (another program holds the file without sharing it) logs
+    one warning line, no traceback, whatever this says: it names a cause the
+    operator can act on, and it ends when that program closes the file.
 
     Synchronous by design -- callers run it on a worker thread. Refusals are
     returned as typed codes, not responses: SEL logging and the HTTP body
@@ -245,7 +295,7 @@ def _open_checked_file(
         path = None
     if not path:
         return _OpenDenied("invalid_path", raw_path)
-    if is_sensitive_path(path):
+    if is_sensitive_path(path) or _is_live_memory_store_file(path):
         return _OpenDenied("sensitive_path", path)
     if not os.path.isfile(path):
         return _OpenDenied("not_found", path)
@@ -256,6 +306,16 @@ def _open_checked_file(
     except OSError as exc:
         if exc.errno == errno.ELOOP:  # symlink with O_NOFOLLOW
             return _OpenDenied("symlink_refused", path)
+        # A Windows sharing or lock violation (ERROR_SHARING_VIOLATION 32,
+        # ERROR_LOCK_VIOLATION 33): another program holds the file without
+        # sharing it for reading. It clears when that program closes the file,
+        # so it is a retryable answer, not a read failure. The codes are
+        # literals because this body runs on the handlers module's namespace.
+        if getattr(exc, "winerror", None) in (32, 33):
+            logger.warning(
+                "%s could not open %s: another program has the file open", tool_name, path
+            )
+            return _OpenDenied("file_busy", path)
         if log_open_failure:
             # The only traceback for a failed open: adopters map the code
             # onto an outcome, and SEL records outcome, not cause.
@@ -289,6 +349,67 @@ class _OpenedFile(NamedTuple):
 
     path: str
     data: bytes
+
+
+def _open_refusal(denied: _OpenDenied, *, tool_name: str) -> _OpenRefusal:
+    """Audit one :func:`_open_checked_file` refusal and build its response.
+
+    The one mapping of the open-and-check codes onto the whole-read envelope's
+    SEL vocabulary and response bodies, shared by :func:`_open_checked` and by
+    the streamed ``/api/file-download``, so the two cannot drift apart.
+    """
+
+    def _log(outcome: str, res: str, error: str = "") -> None:
+        kw = {"error": error} if error else {}
+        _sel().log_tool_invocation(
+            session_key="dashboard",
+            tool_name=tool_name,
+            outcome=outcome,
+            resources=res,
+            **kw,
+        )
+
+    code, res = denied.code, denied.path
+    if code == "invalid_path":
+        _log("denied", res)
+        if _unc_path_refused(res):
+            return _OpenRefusal(
+                web.json_response(
+                    {"error": _UNC_PATH_REFUSED_ERROR, "code": "unc_path_refused"}, status=400
+                )
+            )
+        return _OpenRefusal(web.json_response({"error": "invalid or forbidden path"}, status=400))
+    if code == "sensitive_path":
+        _log("denied", res, "sensitive_path")
+        return _OpenRefusal(web.json_response({"error": "sensitive path blocked"}, status=403))
+    if code == "not_found":
+        _log("not_found", res)
+        return _OpenRefusal(web.json_response({"error": "not found"}, status=404))
+    if code == "symlink_refused":
+        _log("denied", res, "symlink_rejected")
+        return _OpenRefusal(web.json_response({"error": "symlinks not allowed"}, status=403))
+    if code == "file_too_large":
+        # Reachable only through a caller that passes fstat_cap; mapped so
+        # a policy refusal can never masquerade as the 500 below.
+        _log("denied", res, "file_too_large")
+        return _OpenRefusal(
+            web.json_response({"error": "file too large", "code": "file_too_large"}, status=413)
+        )
+    if code == "file_busy":
+        # Retryable: the same request succeeds once the other program closes
+        # the file, so it is a 503 rather than the read failure below.
+        _log("failure", res, "file_busy")
+        return _OpenRefusal(
+            web.json_response({"error": _FILE_BUSY_ERROR, "code": "file_busy"}, status=503)
+        )
+    # read_failed: the residual code. (The whole-read envelope's own size
+    # guard is its bounded read, because an fstat pre-check races a
+    # concurrent writer while reading at most cap+1 bytes bounds memory
+    # unconditionally -- the same shape as _load_sheet_payload's guard.)
+    _log("failure", res)
+    return _OpenRefusal(
+        web.json_response({"error": "cannot read file", "code": "read_failed"}, status=500)
+    )
 
 
 def _open_checked(
@@ -337,41 +458,12 @@ def _open_checked(
 
     checked = _open_checked_file(raw_path, tool_name=tool_name)
     if isinstance(checked, _OpenDenied):
-        code, res = checked.code, checked.path
-        if code == "invalid_path":
-            _log("denied", res)
-            return _OpenRefusal(
-                web.json_response({"error": "invalid or forbidden path"}, status=400)
-            )
-        if code == "sensitive_path":
-            _log("denied", res, "sensitive_path")
-            return _OpenRefusal(web.json_response({"error": "sensitive path blocked"}, status=403))
-        if code == "not_found":
-            _log("not_found", res)
-            return _OpenRefusal(web.json_response({"error": "not found"}, status=404))
-        if code == "symlink_refused":
-            _log("denied", res, "symlink_rejected")
-            return _OpenRefusal(web.json_response({"error": "symlinks not allowed"}, status=403))
-        if code == "file_too_large":
-            # Reachable only through a caller that passes fstat_cap; mapped so
-            # a policy refusal can never masquerade as the 500 below.
-            _log("denied", res, "file_too_large")
-            return _OpenRefusal(
-                web.json_response({"error": "file too large", "code": "file_too_large"}, status=413)
-            )
-        # read_failed: the residual code. (This envelope's own size guard is
-        # the bounded read below, because an fstat pre-check races a
-        # concurrent writer while reading at most cap+1 bytes bounds memory
-        # unconditionally -- the same shape as _load_sheet_payload's guard.)
-        _log("failure", res)
-        return _OpenRefusal(
-            web.json_response({"error": "cannot read file", "code": "read_failed"}, status=500)
-        )
+        return _open_refusal(checked, tool_name=tool_name)
 
     path = checked.path
     try:
         with checked.file as f:
-            data = f.read(max_bytes + 1)
+            data = bounded_read(f, max_bytes + 1)
     except OSError:
         # Keep the traceback for a failed read: this 500 is the only signal,
         # and SEL records outcome, not cause.
@@ -407,9 +499,40 @@ def _resolve_project_relative(raw: str) -> tuple[str, str | None]:
         return "", "cannot_resolve"
     candidate = os.path.realpath(os.path.join(proj, raw))
     resolved_proj = os.path.realpath(proj)
-    if not (candidate == resolved_proj or candidate.startswith(resolved_proj + os.sep)):
+    # ``path_within``, not ``resolved_proj + os.sep``: a project at a drive root
+    # (``H:\``, or ``/``) keeps its trailing separator through ``realpath``, and
+    # the doubled separator would put every path below it outside.
+    if not sandbox_plan.path_within(candidate, resolved_proj):
         return "", "outside_project"
     return candidate, None
+
+
+def _project_relative_stall_path(raw: str) -> str:
+    """The path :func:`_resolve_project_relative` touches for *raw*, for the probe's stall key.
+
+    A path it passes through unchanged is its own key, as before. A relative
+    one is resolved inside the project directory, so it is charged to that
+    directory: two resolves stuck on a dead project mount then refuse the next
+    one. ``""`` (no key) when no project directory is set, since that answer
+    touches no filesystem. Lexical, so it runs on the event loop.
+    """
+    if not raw or raw.startswith(("/", "~", "\\")) or ntpath.splitdrive(raw)[0]:
+        return raw
+    return os.environ.get("KIROCREW_PROJECT_DIR", "")
+
+
+def _batch_stall_path(raws: list[str]) -> str:
+    """The stall path for :func:`_classify_request_paths` over *raws*, or ``""``.
+
+    The batch is keyed only when every path in it falls under ONE stall key;
+    then that key is exactly the mount the hop can wedge on. A batch spanning
+    several mounts gets no key: keying it on any one path (the first, say)
+    would let two batches stuck on a dead mount listed third refuse a healthy
+    mount listed first, on every route. Such a batch stays bounded by the pool.
+    """
+    paths = [_project_relative_stall_path(raw) for raw in raws]
+    keys = {_path_probe_stall_key((p,)) for p in paths}
+    return paths[0] if len(keys) == 1 else ""
 
 
 def _classify_request_paths(raws: list[str]) -> list[tuple[str, str, str]]:
@@ -489,7 +612,9 @@ async def api_file_kinds(request: web.Request) -> web.Response:
     if not unique:
         return web.json_response({"kinds": {}})
     try:
-        verdicts = await _run_path_probe(_classify_request_paths, unique)
+        verdicts = await _run_path_probe(
+            _classify_request_paths, unique, stall_path=_batch_stall_path(unique)
+        )
     except _PathProbeBusy:
         return _probe_busy_response(resource=f"{len(unique)} paths", tool_name="file_read")
     sel = _sel()
@@ -568,12 +693,18 @@ def _file_write_blocking(path: str, content: str) -> str | None:
         # the replace installs a fresh inode. The
         # carry is allowlisted to the ACL and user.* names -- it must NOT replay a
         # privilege-bearing security.capability onto caller-supplied content.
+        # newline="" writes the editor's text byte for byte: the read side
+        # decodes the file's own endings unchanged, so the default translation
+        # would turn LF into CRLF on Windows and add a CR per line to a CRLF
+        # file on every save.
         atomic_write(
             path,
             content,
+            newline="",
             mode=_stat_mod.S_IMODE(src_stat.st_mode),
             preserve_access_control_from=src_fd,
             parent_dir_fd=dir_fd,
+            preserve_windows_dacl=True,
         )
     finally:
         for fd in (src_fd, dir_fd):
