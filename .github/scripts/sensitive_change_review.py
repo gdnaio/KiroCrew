@@ -9,6 +9,14 @@ HEAD. Either of two records counts:
   current head SHA (the author did the checks, so the author writes them down);
 - a human approval on the current head whose review body carries the template.
 
+The author's comment may be an agent sign-off: an AI agent posting it from the
+author's own account, labelled with `<!-- agent-signoff on_behalf_of=<author>
+grant=<link> -->` and a visible "Agent sign-off on behalf of @<author>." line.
+It counts only when the link names a decision entry on the default branch that
+grants agent sign-off for the author (agent_signoff.py), and the verdict says it
+is an agent sign-off. A malformed or unbacked marker never counts as the
+author's own record, and a marker in a review never counts as an approval.
+
 A bare "Approve" click does not count. The gate checks format only: it cannot
 judge whether the reasoning is right, it only makes sure someone wrote it down.
 Merging still needs a second person's approval; GitHub's branch rules enforce
@@ -20,7 +28,7 @@ and drives it green there.
 
 On a same-repository PR the gate also keeps one sticky PR comment up to date,
 with the sensitive files and the template to paste into the approval. A fork
-PR's token cannot write, so a fork gets the job summary only.
+PR gets the job summary only: its sensitive change is refused whatever is pasted.
 
 Deterministic on purpose: no model, no sandbox run. It reads the PR, its file
 list and its reviews through `gh api` and answers one question.
@@ -37,7 +45,19 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
+from pathlib import Path
 from typing import Any, Callable
+
+# agent_signoff.py sits beside this file; the workflow checks out both from the
+# default branch.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agent_signoff  # noqa: E402
+
+# The checkout this file runs from: the default branch, so a grant entry read
+# here is one that is merged.
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Paths whose change can break every command, leak a secret, or lock a user
 # out. `*` in fnmatch also matches `/`, so a directory glob covers subdirs.
@@ -58,10 +78,12 @@ SENSITIVE_GLOBS: tuple[str, ...] = (
     "src/kiro_crew/builtin_skills/security-conductor/rules-of-engagement.json",
     "src/kiro_crew/builtin_skills/security-conductor/golden-paths.json",
     "src/kiro_crew/security_posture.py",
+    "src/kiro_crew/security_posture_*.py",
     "src/kiro_crew/computer_use/gate.py",
     "src/kiro_crew/dashboard/handlers/*redaction*.py",
     ".github/workflows/sensitive-change-review*.yml",
     ".github/scripts/sensitive_change_review.py",
+    ".github/scripts/agent_signoff.py",
 )
 
 HEADING = "## Sensitive change review"
@@ -260,6 +282,8 @@ def _approval_problems(
     why: list[str] = []
     if user.get("type") == "Bot" or login.endswith("[bot]"):
         why.append("bots do not count")
+    if agent_signoff.has_marker(review.get("body") or ""):
+        why.append("an agent sign-off never counts as an approval")
     if login == author:
         why.append("the PR author cannot approve their own change")
     if review.get("commit_id") != head:
@@ -279,8 +303,40 @@ def names_head(body: str, head: str) -> bool:
     return bool(head) and any(head.startswith(t) for t in _SHA_RE.findall((body or "").lower()))
 
 
+def read_grant_file(path: str) -> str | None:
+    """The text of a grant entry in this checkout, or None when there is none."""
+    target = (REPO_ROOT / path).resolve()
+    if REPO_ROOT / "docs" / "decisions" not in target.parents or not target.is_file():
+        return None
+    return target.read_text(encoding="utf-8")
+
+
+def agent_marker_problems(
+    body: str, author: str, pr: dict, read_grant: Callable[[str], str | None]
+) -> tuple[bool, list[str], str]:
+    """``(is agent sign-off, why it does not count, grant path)`` for one author comment."""
+    base_repo = (pr.get("base") or {}).get("repo") or {}
+    marker = agent_signoff.parse_marker(
+        body, author, base_repo.get("full_name") or "", base_repo.get("default_branch") or ""
+    )
+    if not marker["present"]:
+        return False, [], ""
+    if not marker["ok"]:
+        return True, [marker["notice"]], ""
+    path = marker["grant_path"]
+    text = read_grant(path)
+    if text is None:
+        return True, [f"the grant entry `{path}` is not on the default branch"], path
+    return True, agent_signoff.grant_problems(text, author), path
+
+
 def _author_comment_problems(
-    comment: dict, author: str, head: str, permission_of: Callable[[str], str]
+    comment: dict,
+    author: str,
+    head: str,
+    permission_of: Callable[[str], str],
+    pr: dict | None = None,
+    read_grant: Callable[[str], str | None] = read_grant_file,
 ) -> list[str]:
     """Why one PR-author comment does not count ([] when it does).
 
@@ -288,9 +344,14 @@ def _author_comment_problems(
     """
     why: list[str] = []
     body = comment.get("body") or ""
+    is_agent, marker_why, _ = agent_marker_problems(body, author, pr or {}, read_grant)
+    why.extend(marker_why)
     if not names_head(body, head):
         why.append(f"does not name the current head {head[:12]}; post it again for this head")
-    why.extend(template_problems(body))
+    # On an agent sign-off the sign-off lines are metadata, never an answer to a template field.
+    # A person's record is judged on its own text, as before.
+    template_body = agent_signoff.without_signoff_lines(body) if is_agent else body
+    why.extend(template_problems(template_body))
     if not why and permission_of(author) not in WRITE_PERMISSIONS:
         why.append("the author has no write access")
     return why
@@ -318,6 +379,7 @@ def evaluate(
     permission_of: Callable[[str], str],
     head: str | None = None,
     comments: list[dict] | None = None,
+    read_grant: Callable[[str], str | None] = read_grant_file,
 ) -> Verdict:
     """Decide the gate for `head` (defaults to the PR's head).
 
@@ -350,15 +412,20 @@ def evaluate(
 
     owned = _author_comments(comments or [], author)
     for comment in owned:
-        if not _author_comment_problems(comment, author, head, permission_of):
-            return Verdict(
-                ok=True,
-                sensitive=hits,
-                head=head,
-                messages=[f"@{author} posted a complete reasoning template for {head[:12]}."],
+        if not _author_comment_problems(comment, author, head, permission_of, pr, read_grant):
+            is_agent, _, grant = agent_marker_problems(
+                comment.get("body") or "", author, pr, read_grant
             )
+            text = f"@{author} posted a complete reasoning template for {head[:12]}."
+            if is_agent:
+                text = (
+                    f"Agent sign-off on behalf of @{author} (grant `{grant}`): a complete "
+                    f"reasoning template for {head[:12]}, posted by an AI agent from that "
+                    "account. It is not an approval."
+                )
+            return Verdict(ok=True, sensitive=hits, head=head, messages=[text])
     if owned:
-        latest = _author_comment_problems(owned[0], author, head, permission_of)
+        latest = _author_comment_problems(owned[0], author, head, permission_of, pr, read_grant)
         note = f" ({len(owned)} comments checked, none complete)" if len(owned) > 1 else ""
         messages.append(f"@{author} comment{note}: " + "; ".join(latest))
 
@@ -386,12 +453,54 @@ class PermissionReadError(RuntimeError):
     """The permission API did not answer; distinct from answering "no"."""
 
 
+# Waits between attempts of one API read. A read that still fails after the
+# last one raises, so the caller fails closed exactly as it would have.
+# GitHub's 503s can last a minute, so the waits grow to a 30 s cap and add up
+# to 97 s per read, well inside the job's 25-minute timeout.
+READ_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0, 30.0)
+_sleep: Callable[[float], None] = time.sleep
+
+
+def _is_transient(exc: subprocess.CalledProcessError) -> bool:
+    """A server error, a rate limit or no HTTP status at all (a dropped
+    connection) may pass on a second try. Any other 4xx is the API's answer,
+    and a 404 is one that permission_of reads as "not a collaborator"."""
+    err = str(exc.stderr or "")
+    match = re.search(r"\bHTTP (\d{3})\b", err)
+    if match is None:
+        return True
+    status = int(match.group(1))
+    return status >= 500 or status == 429 or "rate limit" in err.lower()
+
+
+def _gh_run(cmd: list[str]) -> str:
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+
+def _gh_read(cmd: list[str]) -> str:
+    for delay in READ_RETRY_DELAYS:
+        try:
+            return _gh_run(cmd)
+        except subprocess.CalledProcessError as exc:
+            if not _is_transient(exc):
+                raise
+            print(f"::warning::{' '.join(cmd[:3])} failed ({_first_line(exc)}); retrying.")
+            _sleep(delay)
+    return _gh_run(cmd)
+
+
+def _first_line(exc: BaseException) -> str:
+    """The first line of a failed command's stderr, capped, or the error type."""
+    err = str(getattr(exc, "stderr", "") or "").strip()
+    return err.splitlines()[0][:200] if err else type(exc).__name__
+
+
 def _gh_json(path: str, paginate: bool = False) -> Any:
     cmd = ["gh", "api", path]
     if paginate:
         # --slurp wraps each page's array into one outer array.
         cmd += ["--paginate", "--slurp"]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    out = _gh_read(cmd)
     data = json.loads(out)
     if paginate:
         return [item for page in data for item in page]
@@ -439,15 +548,20 @@ def _summary(verdict: Verdict) -> str:
 
 
 def _gh_write(method: str, path: str, body: str) -> None:
-    payload = json.dumps({"body": body})
-    subprocess.run(
-        ["gh", "api", "-X", method, path, "--input", "-"],
-        input=payload,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    # A file, not stdin: the job's rate-limit wrapper re-runs a rate-limited
+    # call, and a retry fed on stdin would send an empty body.
+    # The file is closed before gh opens it, which Windows requires.
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = os.path.join(tmp, "body.json")
+        with open(payload, "w", encoding="utf-8") as out:
+            json.dump({"body": body}, out)
+        subprocess.run(
+            ["gh", "api", "-X", method, path, "--input", payload],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
 
 
 def comment_body(verdict: Verdict) -> str:
@@ -498,9 +612,10 @@ def main() -> int:
         comments = _gh_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
     except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError, TypeError) as exc:
         # A read failure is not a passing PR: fail closed and say why.
-        print(
-            f"::error::Could not read the PR from the API ({type(exc).__name__}); re-run this job."
-        )
+        detail = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError):
+            detail += f": {_first_line(exc)}"
+        print(f"::error::Could not read the PR from the API ({detail}); re-run this job.")
         return 2
 
     # An incomplete file list is not a list with no sensitive file in it.
@@ -543,7 +658,7 @@ def main() -> int:
         return 2
     text = _summary(verdict)
     print(text)
-    # A fork's token is read-only, so only a same-repository PR gets the comment.
+    # Only a same-repository PR gets the comment: a fork is refused regardless.
     # With no sensitive file left, an existing comment is refreshed (so it stops
     # asking for an approval) but no new one is created.
     if not is_fork(pr):

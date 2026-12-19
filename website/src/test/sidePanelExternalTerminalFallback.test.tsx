@@ -21,8 +21,10 @@ vi.mock('../pages/chat/FolderPanel', () => ({ default: () => null }))
 vi.mock('../components/WebPreviewPanel', () => ({ default: () => null }))
 vi.mock('../components/McpAppFrame', () => ({ default: () => null }))
 vi.mock('../components/MarkdownPanel', () => ({ default: () => null }))
-vi.mock('../components/CliPanel', () => ({
+vi.mock('../components/LazyCliPanel', () => ({
   default: () => <div data-testid="cli-panel" />,
+}))
+vi.mock('../components/terminalSessions', () => ({
   disposeTerminalSession: vi.fn(),
   useDeleteTerminalSession: () => ({ mutate: vi.fn() }),
 }))
@@ -30,7 +32,6 @@ vi.mock('../utils/terminalRegistry', () => ({
   useTerminalEnabled: () => true,
   useTerminalTitle: () => 'Terminal',
 }))
-vi.mock('../hooks/useDevMode', () => ({ useDevMode: () => false }))
 vi.mock('../hooks/useIsMobile', () => ({ useIsMobile: () => false }))
 vi.mock('../hooks/useBranding', () => ({
   useBranding: () => ({ botName: 'Test', avatar: '', directLocal: true }),
@@ -95,10 +96,11 @@ describe('side panel: the external terminal fallback note', () => {
     __resetPanelTabs()
     vi.spyOn(api, 'projectTree').mockResolvedValue({ root: '/repo', paths: [], repo: true })
     vi.spyOn(api, 'projectGitStatus').mockResolvedValue({ repo: true, files: [] })
+    vi.spyOn(api, 'chatSlotEnvironment').mockResolvedValue({ profile: null, profiles: [] } as never)
     vi.spyOn(api, 'kirocrewConfig').mockResolvedValue({ dashboard: { terminal: { external_app: 'kitty' } } } as never)
     ;(window as { externalTerminalAPI?: unknown }).externalTerminalAPI = {
       detect: vi.fn().mockResolvedValue({ apps: [{ id: 'kitty', label: 'kitty' }], capable: true }),
-      open: vi.fn().mockResolvedValue({ ok: false, error: 'launch-failed' }),
+      open: vi.fn().mockResolvedValue({ ok: false, error: 'no-grant' }),
     }
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
@@ -120,14 +122,15 @@ describe('side panel: the external terminal fallback note', () => {
     fireEvent.click(await screen.findByText('Open in kitty (separate window)', undefined, EXTERNAL_ROW_WAIT))
 
     const note = await screen.findByTestId('side-panel-external-terminal-fallback', undefined, EXTERNAL_ROW_WAIT)
-    expect(note).toHaveTextContent("kitty didn't start, so the built-in terminal opened in a new tab instead.")
+    expect(note).toHaveTextContent('kitty did not open. Choose Open in kitty on the Files tab to try again.')
     // The launch failed, so the note is the shared error surface even though a
     // terminal did open (errors-use-error-notice).
     expect(note).toHaveAttribute('role', 'alert')
     // This note sends the user nowhere, so it carries no Settings link.
     expect(screen.queryByTestId('side-panel-external-terminal-settings')).toBeNull()
     await waitFor(() => expect(screen.getByTestId('cli-panel')).toBeInTheDocument(), EXTERNAL_ROW_WAIT)
-    expect(screen.queryByLabelText('Project actions')).toBeNull()
+    // The Files tab stays mounted behind the terminal, out of view.
+    expect(screen.getByLabelText('Project actions')).not.toBeVisible()
 
     fireEvent.click(within(note).getByRole('button', { name: /dismiss/i }))
     expect(screen.queryByTestId('side-panel-external-terminal-fallback')).toBeNull()

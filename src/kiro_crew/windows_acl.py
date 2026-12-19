@@ -98,11 +98,15 @@ __all__ = [
     "ComponentSecurity",
     "WELL_KNOWN_TRUSTED_SIDS",
     "Writer",
+    "apply_carried_dacl",
     "apply_owner_only",
+    "dacl_grants_only",
     "owner_only_dacl_matches",
     "owner_only_dacl_matches_parsed",
     "describe",
     "owner_is_trusted_allocator",
+    "read_carried_dacl",
+    "read_owner_and_dacl",
     "volume_is_local",
     "volume_is_remote",
 ]
@@ -345,6 +349,13 @@ def _install_prototypes(advapi32: _DLL, kernel32: _DLL) -> None:  # pragma: no c
     ]
     # Returns a Win32 error code directly, NOT a BOOL -- 0 is the only success.
     advapi32.SetNamedSecurityInfoW.restype = W.DWORD
+    # The DACL carry (read_carried_dacl / apply_carried_dacl).
+    advapi32.GetSecurityDescriptorLength.argtypes = [C.c_void_p]
+    advapi32.GetSecurityDescriptorLength.restype = W.DWORD
+    advapi32.SetFileSecurityW.argtypes = [W.LPCWSTR, W.DWORD, C.c_void_p]
+    advapi32.SetFileSecurityW.restype = W.BOOL
+    advapi32.SetSecurityDescriptorControl.argtypes = [C.c_void_p, W.WORD, W.WORD]
+    advapi32.SetSecurityDescriptorControl.restype = W.BOOL
 
 
 def _load() -> tuple[_DLL, _DLL]:
@@ -775,30 +786,92 @@ def _owner_only_dacl_matches(
             descriptor, C.byref(control), C.byref(revision)
         ):
             return False
-        parsed: list[tuple[int, int, int, str]] = []
-        for index in range(int(dacl.contents.AceCount)):
-            ace_pointer = C.c_void_p()
-            if not advapi32.GetAce(dacl, index, C.byref(ace_pointer)):
-                return False
-            ace = C.cast(ace_pointer, C.POINTER(_ACCESS_ACE)).contents
-            base = ace_pointer.value
-            if base is None:  # pragma: no cover - GetAce contract
-                return False
-            sid_pointer = C.c_void_p(base + _ACCESS_ACE.SidStart.offset)
-            parsed.append(
-                (
-                    int(ace.Header.AceType),
-                    int(ace.Header.AceFlags),
-                    int(ace.Mask),
-                    _sid_to_string(advapi32, kernel32, sid_pointer),
-                )
-            )
+        parsed = _dacl_entries(advapi32, kernel32, dacl)
+        if parsed is None:
+            return False
         return owner_only_dacl_matches_parsed(
             control=int(control.value), aces=parsed, inherit=inherit, sids=sids
         )
     finally:
         if descriptor:
             kernel32.LocalFree(descriptor)
+
+
+def _dacl_entries(
+    advapi32: _DLL, kernel32: _DLL, dacl: Any
+) -> list[tuple[int, int, int, str]] | None:
+    """Each ACE of a non-NULL *dacl* as ``(ace_type, ace_flags, mask, sid)``, in ACL order.
+
+    The SID is read only for the allow and deny types, whose layout this module
+    knows; any other type carries ``""``. ``None`` when an ACE cannot be fetched.
+    """
+    parsed: list[tuple[int, int, int, str]] = []
+    for index in range(int(dacl.contents.AceCount)):
+        ace_pointer = C.c_void_p()
+        if not advapi32.GetAce(dacl, index, C.byref(ace_pointer)):
+            return None
+        ace = C.cast(ace_pointer, C.POINTER(_ACCESS_ACE)).contents
+        base = ace_pointer.value
+        if base is None:  # pragma: no cover - GetAce contract
+            return None
+        ace_type = int(ace.Header.AceType)
+        sid = ""
+        if ace_type in (ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE):
+            sid_pointer = C.c_void_p(base + _ACCESS_ACE.SidStart.offset)
+            sid = _sid_to_string(advapi32, kernel32, sid_pointer)
+        parsed.append((ace_type, int(ace.Header.AceFlags), int(ace.Mask), sid))
+    return parsed
+
+
+def dacl_grants_only(aces: Sequence[tuple[int, int, int, str]], sids: tuple[str, ...]) -> bool:
+    """Whether *aces* allow no one outside *sids*. Platform-independent.
+
+    *aces* is :func:`read_owner_and_dacl`'s shape. Inherited, explicit and
+    inherit-only entries count alike: an inherit-only grant on a directory is
+    handed to what is created in it. A deny entry only narrows and is skipped. An
+    entry of any other type answers False, since its grant is not read.
+    """
+    return all(
+        ace_type == ACCESS_DENIED_ACE_TYPE or (ace_type == ACCESS_ALLOWED_ACE_TYPE and sid in sids)
+        for ace_type, _flags, _mask, sid in aces
+    )
+
+
+def read_owner_and_dacl(
+    path: str | os.PathLike,
+) -> tuple[str, list[tuple[int, int, int, str]] | None]:
+    """*path*'s owner SID and its DACL entries (:func:`_dacl_entries`); ``None`` for a NULL DACL.
+
+    Unlike :func:`describe` it looks up no account name, which can cost a
+    round trip to a domain controller, so it is cheap enough for every start.
+    Raises :class:`AclUnavailable` when the descriptor cannot be read.
+    """
+    advapi32, kernel32 = _load()
+    owner = C.c_void_p()
+    dacl = C.POINTER(_ACL)()
+    descriptor = C.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        os.fspath(path),
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        C.byref(owner),
+        None,
+        C.byref(dacl),
+        None,
+        C.byref(descriptor),
+    )
+    if rc != 0:
+        raise AclUnavailable(f"cannot read the security descriptor (error {rc})")
+    try:
+        owner_sid = _sid_to_string(advapi32, kernel32, owner)
+        if not dacl:
+            return owner_sid, None
+        aces = _dacl_entries(advapi32, kernel32, dacl)
+        if aces is None:
+            raise AclUnavailable("cannot read an entry of the access list")
+        return owner_sid, aces
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def apply_owner_only(
@@ -883,3 +956,66 @@ def apply_owner_only(
         # successfully parsed must be freed even on the failure paths above.
         for psid in granted:
             kernel32.LocalFree(psid)
+
+
+# ---------------------------------------------------------------------------
+# Carry: reproducing a file's own DACL on its replacement
+# ---------------------------------------------------------------------------
+
+_ERROR_FILE_NOT_FOUND = 2
+_SE_DACL_AUTO_INHERIT_REQ = 0x0100
+_SE_DACL_AUTO_INHERITED = 0x0400
+
+
+def read_carried_dacl(path: str | os.PathLike) -> bytes | None:
+    """Snapshot *path*'s DACL, as a self-relative descriptor, for :func:`apply_carried_dacl`.
+
+    ``None`` means nothing to carry: *path* does not exist, or its DACL is NULL
+    (everyone allowed), which no folder's inherited DACL is wider than. Raises
+    ``OSError`` when the descriptor cannot be read.
+    """
+    advapi32, kernel32 = _load()
+    dacl = C.POINTER(_ACL)()
+    descriptor = C.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        os.fspath(path),
+        _SE_FILE_OBJECT,
+        _DACL_SECURITY_INFORMATION,
+        None,
+        None,
+        C.byref(dacl),
+        None,
+        C.byref(descriptor),
+    )
+    if rc == _ERROR_FILE_NOT_FOUND:
+        return None
+    if rc != 0:
+        raise OSError(f"GetNamedSecurityInfoW failed (error {rc})")
+    try:
+        if not dacl:
+            return None
+        return C.string_at(descriptor, int(advapi32.GetSecurityDescriptorLength(descriptor)))
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def apply_carried_dacl(path: str | os.PathLike, snapshot: bytes) -> None:
+    """Write a :func:`read_carried_dacl` snapshot onto *path*, exactly. Raises ``OSError``.
+
+    ``SetFileSecurityW``, not ``SetNamedSecurityInfoW``: the latter recomputes the
+    inherited entries from the folder, which widens a file moved in from a
+    narrower one. This copies every entry and the protected bit as they were.
+    """
+    advapi32, _kernel32 = _load()
+    buffer = C.create_string_buffer(snapshot, len(snapshot))
+    control = W.WORD()
+    revision = W.DWORD()
+    if not advapi32.GetSecurityDescriptorControl(buffer, C.byref(control), C.byref(revision)):
+        raise OSError(f"GetSecurityDescriptorControl failed (error {_last_error()})")
+    # SetFileSecurityW drops SE_DACL_AUTO_INHERITED unless asked to keep it.
+    if control.value & _SE_DACL_AUTO_INHERITED and not advapi32.SetSecurityDescriptorControl(
+        buffer, _SE_DACL_AUTO_INHERIT_REQ, _SE_DACL_AUTO_INHERIT_REQ
+    ):
+        raise OSError(f"SetSecurityDescriptorControl failed (error {_last_error()})")
+    if not advapi32.SetFileSecurityW(os.fspath(path), _DACL_SECURITY_INFORMATION, buffer):
+        raise OSError(f"SetFileSecurityW failed (error {_last_error()})")

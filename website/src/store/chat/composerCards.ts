@@ -35,7 +35,14 @@ export const isAnsweredQuestionEnding = (reason: unknown): boolean =>
  *  only trusted before the first live snapshot (see its call site). Declining,
  *  by contrast, writes nothing server-side, so a decline stays window-local
  *  and other windows age their copy out (FOLDER_SUGGESTION_MAX_TURNS) — the
- *  offer is still answerable there. */
+ *  offer is still answerable there.
+ *
+ *  An APPLIED card (auto-apply already filed the session) reports a filing
+ *  rather than offering one, so a row naming that same folder keeps it, and a
+ *  row naming another folder retires it. An unfiled row retires nothing, for
+ *  either kind, so a stale list cannot take the card away; after a move back
+ *  to the top elsewhere it lingers until answered or aged, and both its
+ *  buttons are then no-ops (Undo files to the top, Keep only dismisses). */
 export const clearFiledFolderSuggestions = (
   state: ChatState,
   payload: readonly { key: string; folder_id?: string }[],
@@ -44,8 +51,11 @@ export const clearFiledFolderSuggestions = (
   for (const s of payload) {
     if (!s.folder_id) continue
     // Both spellings, same as evictSlotState: some writers key through safeKey().
-    delete state.folderSuggestions[s.key]
-    delete state.folderSuggestions[safeKey(s.key)]
+    for (const key of [s.key, safeKey(s.key)]) {
+      const card = state.folderSuggestions[key]
+      if (card?.applied && card.folderId === s.folder_id) continue
+      delete state.folderSuggestions[key]
+    }
   }
 }
 
@@ -177,6 +187,16 @@ export const composerCardReducers = {
       prev !== undefined &&
       prev.ask_id === action.payload.ask_id &&
       JSON.stringify(prev.questions) === JSON.stringify(action.payload.questions)
+    // The gateway keeps each ask a newer card replaces (bar stateless over stateless).
+    // Remember it per slot with its draft, re-seeded when it returns; the socket
+    // hook re-reads the listing once the slot is left with no card.
+    const prevId = prev?.ask_id || prev?.serverCardId
+    const held = state.displacedQuestions?.[key]
+    const back = identity ? held?.[identity]?.draftAnswers : undefined
+    if (identity) delete held?.[identity]
+    if (prevId && prevId !== identity && (prev?.ask_id || action.payload.ask_id)) {
+      ((state.displacedQuestions ??= {})[key] ??= {})[prevId] = { draftAnswers: prev?.draftAnswers, ...(prev?.ask_id ? { ask: true as const } : {}) }
+    }
     state.pendingQuestions[key] = {
       slot: action.payload.slot,
       ask_id: action.payload.ask_id,
@@ -190,7 +210,17 @@ export const composerCardReducers = {
       ...(action.payload.native ? { native: true } : {}),
       ...(sameShape && prev.draftActive === true ? { draftActive: true } : {}),
       ...(sameShape && prev.draftAnswers ? { draftAnswers: prev.draftAnswers } : {}),
+      ...(back ? { draftActive: true, draftAnswers: back } : {}),
     }
+  },
+  /** Remember a listed card a newer live card keeps off screen, as `setQuestionCard` would. */
+  noteDisplacedQuestion(state: ChatState, action: PayloadAction<{ slot: string; ask_id?: string; card_id?: string }>) {
+    const id = action.payload.ask_id || action.payload.card_id
+    if (!id || isUnsafeKey(action.payload.slot) || isUnsafeKey(id)) return
+    const key = safeKey(action.payload.slot)
+    const shown = state.pendingQuestions?.[key]
+    if (!shown || (shown.ask_id || shown.serverCardId) === id || !(shown.ask_id || action.payload.ask_id)) return
+    ((state.displacedQuestions ??= {})[key] ??= {})[id] ??= {}
   },
   /** Take a slot's card off screen, optionally only if it is still the card
    *  named by `card_id` (its server identity). The identity guard is for the
@@ -271,6 +301,8 @@ export const composerCardReducers = {
   resolveQuestionCard(state: ChatState, action: PayloadAction<{ ask_id?: string; card_id?: string; settled?: boolean; restored_notice?: string }>) {
     const { ask_id: askId, card_id: cardId, settled, restored_notice: restoredNotice } = action.payload
     if (!askId && !cardId) return
+    // A replaced card retired while off screen has nothing left to bring back.
+    for (const held of Object.values(state.displacedQuestions ?? {})) delete held[(askId || cardId) as string]
     for (const [slotKey, card] of Object.entries(state.pendingQuestions ?? {})) {
       const hit = askId ? card?.ask_id === askId : card?.serverCardId === cardId
       if (!hit) continue
@@ -295,7 +327,7 @@ export const composerCardReducers = {
     if (!state.followups) state.followups = {}
     state.followups[slot] = { items, ts: ts ?? Date.now() / 1000 }
   },
-  // `ts` guards the async case: "Start in new worktree" clears the card only
+  // `ts` guards the async case: "Start in a separate copy" clears the card only
   // after its request resolves, and a NEWER card may have arrived for the same
   // slot meanwhile. Passing the ts the action started with means the newer card
   // survives instead of being clobbered by the older action's completion.
@@ -307,11 +339,18 @@ export const composerCardReducers = {
     if (ts != null && card.ts !== ts) return
     delete state.followups[slot]
   },
-  // Skip ONE suggestion without discarding the others. The card disappears
-  // only once its last item is gone, so skipping the first of three does not
-  // silently throw away the other two.
-  dismissFollowupItem(state: ChatState, action: PayloadAction<{ slot: string; index: number; ts?: number }>) {
-    const { slot, index, ts } = action.payload
+  // Remove ONE suggestion without discarding the others: Skip, and every action
+  // that uses an item (Start, Add to this session), come through here. The card
+  // disappears only once its last item is gone, so using the first of three
+  // does not silently throw away the other two.
+  //
+  // `item`, when given, is the suggestion the caller rendered at `index`. A
+  // Start resolves after an await, and by then another removal on the same card
+  // (a Skip from a remounted card) may have shifted the indices; the item is
+  // then looked up by content, and nothing is removed if it is already gone.
+  dismissFollowupItem(state: ChatState, action: PayloadAction<{ slot: string; index: number; ts?: number; item?: FollowupItem }>) {
+    const { slot, ts, item } = action.payload
+    let { index } = action.payload
     if (isUnsafeKey(slot)) return
     const card = state.followups?.[slot]
     if (!card) return
@@ -319,18 +358,24 @@ export const composerCardReducers = {
     // between render and click, and an unqualified dismiss would delete that
     // index from a card the user has not seen.
     if (ts != null && card.ts !== ts) return
+    if (item) {
+      const same = (c: FollowupItem) => c.title === item.title && c.description === item.description
+        && c.prompt === item.prompt && c.branch === item.branch
+      if (!card.items[index] || !same(card.items[index])) index = card.items.findIndex(same)
+      if (index < 0) return
+    }
     const items = card.items.filter((_, i) => i !== index)
     if (items.length) state.followups[slot] = { ...card, items }
     else delete state.followups[slot]
   },
-  setFolderSuggestion(state: ChatState, action: PayloadAction<{ slot: string; folderId: string; folderName: string; breadcrumb: string; ts?: number }>) {
-    const { slot, folderId, folderName, breadcrumb, ts } = action.payload
+  setFolderSuggestion(state: ChatState, action: PayloadAction<{ slot: string; folderId: string; folderName: string; breadcrumb: string; ts?: number; applied?: boolean }>) {
+    const { slot, folderId, folderName, breadcrumb, ts, applied } = action.payload
     if (!slot || !folderId || !folderName) return
     if (isUnsafeKey(slot)) return  // never index a state map with __proto__/constructor/prototype
     // Defensive: a partial preloaded slice (tests, older persisted state) can
     // arrive without this key.
     if (!state.folderSuggestions) state.folderSuggestions = {}
-    state.folderSuggestions[slot] = { folderId, folderName, breadcrumb, ts: ts ?? Date.now() / 1000, turns: 0 }
+    state.folderSuggestions[slot] = { folderId, folderName, breadcrumb, ts: ts ?? Date.now() / 1000, turns: 0, ...(applied ? { applied: true } : {}) }
   },
   // Both answers land here — accepting the move and declining it clear the same
   // way, because the backend keeps no state to resolve and offers at most one

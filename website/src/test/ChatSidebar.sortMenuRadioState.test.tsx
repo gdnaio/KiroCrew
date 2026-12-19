@@ -36,7 +36,14 @@ vi.mock('framer-motion', async () => {
       }
       return React.createElement(tag, { ...clean, ref }, props.children as React.ReactNode)
     })
-  const motion = new Proxy({}, { get: (_t, tag: string) => make(tag) })
+  // One component per tag: a fresh type on every read would remount the subtree.
+  const byTag = new Map<string, ReturnType<typeof make>>()
+  const motion = new Proxy({}, {
+    get: (_t, tag: string) => {
+      if (!byTag.has(tag)) byTag.set(tag, make(tag))
+      return byTag.get(tag)
+    },
+  })
   return {
     motion,
     AnimatePresence: ({ children }: { children?: React.ReactNode }) => React.createElement(React.Fragment, null, children),
@@ -150,9 +157,10 @@ describe('chat sidebar — sort-and-filter menu announces the checked row (#1417
     // The session-sort rows carry no test ids, so find them by their visible
     // labels among the menuitemradios. Exactly the active sort is checked.
     const radios = getAllByRole('menuitemradio')
-    // Ten mutually exclusive rows in all: seven session sorts (Manual among
-    // them) + three folder orders.
-    expect(radios.length).toBe(10)
+    // Twelve mutually exclusive rows in all: nine session sorts (Manual,
+    // "In progress, then newest" and "Unread, then newest" among them) + three
+    // folder orders.
+    expect(radios.length).toBe(12)
     const checked = radios.filter(r => r.getAttribute('aria-checked') === 'true')
     // One per group: the active session sort and the (default) custom folder order.
     expect(checked.length).toBe(2)
@@ -160,6 +168,8 @@ describe('chat sidebar — sort-and-filter menu announces the checked row (#1417
     // The chosen session sort ("A → Z") announces checked; another sort does not.
     expect(radioStateByText(getAllByRole, 'A → Z')).toBe('true')
     expect(radioStateByText(getAllByRole, 'Oldest')).toBe('false')
+    expect(radioStateByText(getAllByRole, 'In progress, then newest')).toBe('false')
+    expect(radioStateByText(getAllByRole, 'Unread, then newest')).toBe('false')
   })
 
   it('the visible check mark is hidden from assistive tech (aria-checked carries the state)', async () => {

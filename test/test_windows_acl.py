@@ -351,6 +351,54 @@ class TestRemoteVolumesAreRefused:
         )
 
 
+# ── the provider walks reach the volume root ─────────────────────────────────
+
+
+class TestProviderWalksAtTheVolumeRoot:
+    """Every gh install sits under a drive root, and a secondary NTFS volume's
+    stock ACL grants Authenticated Users Modify on its root: ``DELETE`` but not
+    ``FILE_DELETE_CHILD``. The walks must judge that node, and only that node,
+    as a volume root."""
+
+    @pytest.mark.parametrize("grant_on", ["root", "install"])
+    @pytest.mark.parametrize("walk", ["executable", "directory"])
+    def test_a_delete_only_grant_passes_on_the_volume_root_alone(
+        self, monkeypatch, tmp_path, walk, grant_on
+    ) -> None:
+        install = tmp_path.resolve() / "GitHub CLI"
+        install.mkdir()
+        gh = install / "gh.exe"
+        gh.write_text("rem\n")
+        gh.chmod(0o755)
+        granted = _security(owner=SYSTEM, writers=(_writer(AUTHENTICATED_USERS, "DELETE"),))
+        clean = _security(owner=SYSTEM, writers=(_writer(SYSTEM), _writer(ADMINS)))
+        node = Path(install.anchor) if grant_on == "root" else install
+        monkeypatch.setattr(
+            windows_acl, "describe", lambda path: granted if path == node else clean
+        )
+        monkeypatch.delenv(runner.STRICT_PROVIDER_BIN_ENV, raising=False)
+        monkeypatch.setattr(runner.sys, "platform", "win32")
+        monkeypatch.setattr(runner.platform_compat, "current_user_sid", lambda: ME)
+        monkeypatch.setattr(runner, "agent_writable_roots", lambda: ())
+        validate, target = (
+            (runner.validate_provider_executable, gh)
+            if walk == "executable"
+            else (runner.validate_provider_directory, install)
+        )
+
+        if grant_on == "install":
+            # DELETE on a folder that is an entry of its parent lets the holder
+            # rename it aside and put another in its place.
+            with pytest.raises(ValueError, match="can be replaced by"):
+                validate(str(target))
+            return
+        try:
+            accepted = validate(str(target))
+        except ValueError as exc:
+            pytest.fail(f"a DELETE-only writer on the volume root refused the walk: {exc}")
+        assert accepted == str(target)
+
+
 # ── candidate discovery ──────────────────────────────────────────────────────
 
 
@@ -540,11 +588,31 @@ class TestCandidateDiscoveryIgnoresTheProcessCwd:
         self._only_wanted(monkeypatch, wanted, os.path.join(".", "gh"))
 
         found = runner.provider_executable_candidates("gh")
-        # Assert against the CWD path specifically. The returned tuple is always
+        # Assert against the CWD path specifically. On POSIX the returned tuple is
         # seeded with the static well-known absolute paths, so a blanket "nothing
         # outside `wanted`" assertion would trip on those instead of on the hit
         # under test.
         assert os.path.abspath(str(tmp_path / "gh")) not in found
+
+
+class TestDriveLessPosixDirsAreLeftOutOnWindows:
+    """On Windows ``/usr/bin/gh`` resolves against the current drive.
+
+    Any local account can create that folder. Kept here, not in
+    `test_github_runner.py`, so the Windows shard runs it too.
+    """
+
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_only_posix_hosts_seed_the_posix_dirs(self, monkeypatch, platform) -> None:
+        monkeypatch.setattr(runner.sys, "platform", platform)
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.delenv(runner.STRICT_PROVIDER_BIN_ENV, raising=False)
+        for variable in runner.WINDOWS_PROGRAM_ROOT_VARS:
+            monkeypatch.delenv(variable, raising=False)
+
+        posix = runner.PROVIDER_EXECUTABLE_CANDIDATES["gh"]
+        expected = () if platform == "win32" else posix
+        assert runner.provider_executable_candidates("gh") == expected
 
 
 # ── provider output decoding ─────────────────────────────────────────────────
@@ -888,6 +956,32 @@ class TestDescribeParsesARealAcl:
         buf = _build_acl(((windows_acl.ACCESS_ALLOWED_ACE_TYPE, 0, 0x10000, b"\x07"),))
         reader(_FakeDlls(acl_buf=buf, sids={_OWNER_PTR: SYSTEM, 7: ME}, names={7: ("local", "")}))
         assert windows_acl.describe(Path("C:/x")).writers[0].name == "local"
+
+    def test_the_owner_and_dacl_read_keeps_every_entry_and_looks_up_no_name(self, reader) -> None:
+        """A read-only, inherit-only or unknown-type entry is kept, unlike describe's writers."""
+        buf = _build_acl(
+            (
+                (windows_acl.ACCESS_ALLOWED_ACE_TYPE, 0x10, 0x1, b"\x07aa"),
+                (windows_acl.ACCESS_DENIED_ACE_TYPE, windows_acl.INHERIT_ONLY_ACE, 0x2, b"\x08"),
+                (9, 0, 0x10000, b"\x09c"),
+            )
+        )
+        fake = reader(_FakeDlls(acl_buf=buf, sids={_OWNER_PTR: ME, 7: ADMINS, 8: SYSTEM}))
+        fake.LookupAccountSidW = lambda *a: pytest.fail("looked up an account name")
+
+        assert windows_acl.read_owner_and_dacl(Path("C:/x")) == (
+            ME,
+            [
+                (windows_acl.ACCESS_ALLOWED_ACE_TYPE, 0x10, 0x1, ADMINS),
+                (windows_acl.ACCESS_DENIED_ACE_TYPE, windows_acl.INHERIT_ONLY_ACE, 0x2, SYSTEM),
+                (9, 0, 0x10000, ""),
+            ],
+        )
+        reader(_FakeDlls(null_dacl=True, sids={_OWNER_PTR: ME}))
+        assert windows_acl.read_owner_and_dacl(Path("C:/x")) == (ME, None)
+        reader(_FakeDlls(rc=5))
+        with pytest.raises(windows_acl.AclUnavailable):
+            windows_acl.read_owner_and_dacl(Path("C:/x"))
 
 
 class TestDescribeFailsClosed:
@@ -1261,3 +1355,89 @@ class TestApplyOwnerOnlyOffWindows:
         monkeypatch.setattr(windows_acl, "_load", _boom)
         with pytest.raises(windows_acl.AclWriteFailed, match="no grants"):
             windows_acl.apply_owner_only("C:\\config.json", inherit=False, sids=())
+
+
+class TestCarriedDaclOffWindows:
+    """The DACL carry (read_carried_dacl / apply_carried_dacl) through the same `_load` seam."""
+
+    _DESCRIPTOR = bytes(range(20))
+
+    @staticmethod
+    def _fake(*, rc: int = 0, null_dacl: bool = False, control: int = 0, set_ok: bool = True):
+        backing = ctypes.create_string_buffer(TestCarriedDaclOffWindows._DESCRIPTOR, 20)
+
+        class _Fake:
+            def __init__(self) -> None:
+                self.freed: list[object] = []
+                self.control_set: list[tuple[int, int]] = []
+                self.applied: list[tuple[str, int, bytes]] = []
+
+            def LocalFree(self, handle):
+                self.freed.append(handle)
+
+            def GetNamedSecurityInfoW(self, _path, _obj, _info, _o, _g, dacl_ref, _s, sd_ref):
+                if rc:
+                    return rc
+                sd_ref._obj.value = ctypes.addressof(backing)
+                if not null_dacl:
+                    ctypes.cast(ctypes.byref(dacl_ref._obj), ctypes.POINTER(ctypes.c_void_p))[0] = (
+                        ctypes.addressof(backing)
+                    )
+                return 0
+
+            def GetSecurityDescriptorLength(self, _sd):
+                return 20
+
+            def GetSecurityDescriptorControl(self, _sd, control_ref, _rev_ref):
+                control_ref._obj.value = control
+                return 1
+
+            def SetSecurityDescriptorControl(self, _sd, mask, bits):
+                self.control_set.append((mask, bits))
+                return 1
+
+            def SetFileSecurityW(self, path, info, sd):
+                self.applied.append((path, info, ctypes.string_at(sd, 20)))
+                return 1 if set_ok else 0
+
+        return _Fake()
+
+    def _install(self, monkeypatch, **kw):
+        fake = self._fake(**kw)
+        monkeypatch.setattr(windows_acl, "_load", lambda: (fake, fake))
+        return fake
+
+    def test_a_missing_file_has_nothing_to_carry(self, monkeypatch) -> None:
+        self._install(monkeypatch, rc=2)
+        assert windows_acl.read_carried_dacl("x") is None
+
+    def test_any_other_read_failure_refuses(self, monkeypatch) -> None:
+        self._install(monkeypatch, rc=5)
+        with pytest.raises(OSError):
+            windows_acl.read_carried_dacl("x")
+
+    def test_a_null_dacl_has_nothing_to_carry_and_is_freed(self, monkeypatch) -> None:
+        fake = self._install(monkeypatch, null_dacl=True)
+        assert windows_acl.read_carried_dacl("x") is None
+        assert len(fake.freed) == 1
+
+    def test_the_whole_descriptor_is_copied_out_before_it_is_freed(self, monkeypatch) -> None:
+        fake = self._install(monkeypatch)
+        assert windows_acl.read_carried_dacl("x") == self._DESCRIPTOR
+        assert len(fake.freed) == 1
+
+    def test_apply_keeps_the_auto_inherited_bit(self, monkeypatch) -> None:
+        fake = self._install(monkeypatch, control=0x0400)
+        windows_acl.apply_carried_dacl("x", self._DESCRIPTOR)
+        assert fake.control_set == [(0x0100, 0x0100)]
+        assert fake.applied == [("x", windows_acl.DACL_SECURITY_INFORMATION, self._DESCRIPTOR)]
+
+    def test_apply_leaves_a_descriptor_without_the_bit_alone(self, monkeypatch) -> None:
+        fake = self._install(monkeypatch, control=0x1000)
+        windows_acl.apply_carried_dacl("x", self._DESCRIPTOR)
+        assert fake.control_set == []
+
+    def test_an_apply_failure_refuses(self, monkeypatch) -> None:
+        self._install(monkeypatch, set_ok=False)
+        with pytest.raises(OSError):
+            windows_acl.apply_carried_dacl("x", self._DESCRIPTOR)

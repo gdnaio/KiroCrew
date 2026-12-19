@@ -15,6 +15,8 @@ import importlib
 import logging
 import os
 
+from kiro_crew import verdict_log
+
 logger = logging.getLogger("kiro_crew.mcp_discovery")
 
 
@@ -30,6 +32,7 @@ _MANAGED_SERVER_SUBCOMMANDS = {
     "kirocrew-panel": "mcp-panel",
     "kirocrew-guide": "mcp-guide",
     "kirocrew-mate": "mcp-mate",
+    "kirocrew-secrets": "mcp-secrets",
 }
 _MANAGED_SERVER_NAMES = set(_MANAGED_SERVER_SUBCOMMANDS)
 
@@ -47,6 +50,7 @@ _MANAGED_SERVER_TOOL_MODULES = {
     "kirocrew-panel": "kiro_crew.mcp_panel",
     "kirocrew-guide": "kiro_crew.mcp_guide",
     "kirocrew-mate": "kiro_crew.mcp_mate",
+    "kirocrew-secrets": "kiro_crew.mcp_secrets",
 }
 
 
@@ -92,6 +96,7 @@ _MANAGED_SERVERS_CALLER_AWARE: frozenset[str] = frozenset(
         "kirocrew-panel",
         "kirocrew-guide",
         "kirocrew-mate",
+        "kirocrew-secrets",
     }
 )
 
@@ -202,6 +207,45 @@ def _managed_tools_in_process(name: str) -> list[str] | None:
     return [n for t in tools if isinstance(t, dict) and (n := t.get("name"))]
 
 
+def managed_tool_names_for_policy(name: str) -> list[str] | None:
+    """Every tool *name* a managed server can EVER expose, ignoring feature gates.
+
+    Like :func:`_managed_tools_in_process`, but for building a managed-tool
+    DENY policy (``managedToolPolicy.exclude``) rather than for discovery's
+    "what is live right now" listing. The difference matters for a server that
+    HIDES its tools behind a runtime enable: ``mcp_computer._list_tools()``
+    returns ``[]`` while computer use is off, so the discovery read reports no
+    computer tool -- but a deny-list built from that would omit every
+    ``computer_*`` name, and the moment the operator turns computer use on
+    (which does not re-materialize app agent specs) an app that never declared
+    those tools could call them. A policy universe has to name a gated tool
+    WHILE it is gated, so the exclusion is already in place when the gate opens.
+
+    So this prefers a module's unconditional ``_tool_definitions()`` and only falls
+    back to the gated ``_list_tools()`` / ``_list_tool_names()`` path for a module
+    that does not expose one. Returns ``None`` on the same terms as
+    :func:`_managed_tools_in_process` (unmanaged name, or an unreadable module);
+    the caller logs that server and leaves it out of the universe.
+    """
+    module_name = _MANAGED_SERVER_TOOL_MODULES.get(name)
+    if module_name is None:
+        return None
+    try:
+        module = importlib.import_module(module_name)
+        definitions = getattr(module, "_tool_definitions", None)
+        if callable(definitions):
+            tools = definitions()
+            if isinstance(tools, list):
+                return [n for t in tools if isinstance(t, dict) and (n := t.get("name"))]
+            return None
+    except Exception:
+        logger.debug("unconditional tool read failed for %s", name, exc_info=True)
+        return None
+    # No unconditional accessor: this module's _list_tools() is not feature-gated
+    # (only kirocrew-computer is), so its live listing IS its full declaration.
+    return _managed_tools_in_process(name)
+
+
 # Cached resolved (command, args) — avoids subprocess.run on every list_servers() call.
 _resolved_managed_invocation: dict[str, tuple[str, list[str]]] = {}
 
@@ -244,6 +288,10 @@ def _fix_stale_managed_command(name: str, spec: dict) -> None:
     alone (the old behavior) silently dropped the args and spawned a bare
     ``kirocrew`` that isn't on PATH (Windows: ``command not found: kirocrew``;
     the built-in cron/core tools then never load).
+
+    The rewrite is made in memory on every listing, so a stored spec that names
+    another command is rewritten again each time. The line saying so goes to INFO
+    once per process and again when the rewrite changes (:mod:`kiro_crew.verdict_log`).
     """
     subcommand = _MANAGED_SERVER_SUBCOMMANDS.get(name)
     if subcommand is None:
@@ -259,8 +307,13 @@ def _fix_stale_managed_command(name: str, spec: dict) -> None:
             return
         _resolved_managed_invocation[name] = invocation
     command, args = invocation
-    if spec.get("command") != command or spec.get("args") != args:
-        logger.info(
+    verdict = ("managed invocation", name)
+    if spec.get("command") == command and spec.get("args") == args:
+        verdict_log.end(logger, verdict)
+    else:
+        verdict_log.say(
+            logger,
+            verdict,
             "Re-resolved %s invocation: %s %s → %s %s",
             name,
             spec.get("command"),
@@ -301,7 +354,11 @@ def _is_first_party_managed_argv(
     invocation = _cached_managed_invocation(name)
     try:
         # circular import: agent is loaded during package init
-        from kiro_crew.agent import _kirocrew_mcp_invocation, _managed_mcp_env
+        from kiro_crew.agent import (
+            POLICY_MARKER_KEYS,
+            _kirocrew_mcp_invocation,
+            _managed_mcp_env,
+        )
 
         expected_env = _managed_mcp_env()
         if invocation is None:
@@ -317,8 +374,9 @@ def _is_first_party_managed_argv(
     # neither form removes the child's CWD from sys.path, so a planted
     # ``kiro_crew/`` tree in the gateway's cwd could still shadow the installed
     # package and run unconfined. Only a resolved console-script binary, whose
-    # entrypoint imports from its own install, qualifies. Keep recognizing both
-    # fallback forms defensively.
+    # entrypoint imports from its own install, or an interpreter form carrying
+    # ``-P`` (the bundle shim's and the ``-OO`` chat servers'), qualifies. Keep
+    # recognizing both fallback forms defensively.
     if expected_args[:2] == ["-m", "kiro_crew"] or expected_args[:3] == [
         "-s",
         "-m",
@@ -328,5 +386,9 @@ def _is_first_party_managed_argv(
     return (
         command == expected_command
         and list(args) == list(expected_args)
-        and dict(env or {}) == expected_env
+        # A spec's copy of the cache-only policy markers never runs: ``probe_server``
+        # strips Kiro Crew's reserved names and re-derives the markers. So a spec
+        # written before the host's central policy changed still names the same code.
+        and {k: v for k, v in (env or {}).items() if k not in POLICY_MARKER_KEYS}
+        == {k: v for k, v in expected_env.items() if k not in POLICY_MARKER_KEYS}
     )

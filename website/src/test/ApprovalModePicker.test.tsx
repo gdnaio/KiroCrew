@@ -1,17 +1,25 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 vi.mock("@radix-ui/react-dropdown-menu", async () => await import("./__mocks__/@radix-ui/react-dropdown-menu"))
 vi.mock('../api/client', () => ({
-  api: { chatMode: vi.fn().mockResolvedValue({}) },
+  api: {
+    chatMode: vi.fn().mockResolvedValue({}),
+    chatAllChatsMode: vi.fn().mockResolvedValue({ ok: true, mode: 'normal', applied: 1 }),
+    dashboardConfig: vi.fn().mockResolvedValue({}),
+    viewerOwnerOk: vi.fn().mockResolvedValue(null),
+  },
 }))
 
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { act, render, screen, fireEvent, cleanup, createEvent, waitFor, within } from '@testing-library/react'
 import { Provider } from 'react-redux'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import ApprovalModePicker from '../components/ApprovalModePicker'
 import { createTestStore } from './helpers'
 import { api } from '../api/client'
 import { isTrustRootTarget } from '../guide/findTargetPolicy'
+import { queryClient } from '../api/queryClient'
+import { sharedCrewKeys } from '../hooks/sharedCrew/sharedCrewSocket'
+import { slotApprovalMode } from '../utils/slotApprovalMode'
 
 function renderPicker(mode = 'normal', compact = false) {
   const store = createTestStore()
@@ -26,16 +34,27 @@ function renderPicker(mode = 'normal', compact = false) {
   return store
 }
 
-describe('ApprovalModePicker', () => {
-  beforeEach(() => {
-    localStorage.clear()
-    vi.mocked(api.chatMode).mockClear()
-  })
+/** A row's description: off the row, in the element the row is described by. */
+function describedBy(row: HTMLElement): string {
+  return document.getElementById(row.getAttribute('aria-describedby') ?? '')?.textContent ?? ''
+}
 
+// Every case starts from the mock defaults above, empty storage and an empty
+// cache, so no case passes only because of the order the cases ran in.
+beforeEach(() => {
+  localStorage.clear()
+  queryClient.clear()
+  vi.mocked(api.chatMode).mockReset().mockResolvedValue({})
+  vi.mocked(api.chatAllChatsMode).mockReset().mockResolvedValue({ ok: true, mode: 'normal', applied: 1 })
+  vi.mocked(api.dashboardConfig).mockReset().mockResolvedValue({})
+  vi.mocked(api.viewerOwnerOk).mockReset().mockResolvedValue(null)
+})
+
+describe('ApprovalModePicker', () => {
   it('renders trigger with current mode label', () => {
     renderPicker('trust')
     expect(screen.getByText('Trust')).toBeInTheDocument()
-    expect(screen.queryByText('YOLO mode is an app-wide setting')).not.toBeInTheDocument()
+    expect(screen.queryByText('Turn on YOLO?')).not.toBeInTheDocument()
   })
 
   it('marks its trigger as the agent\'s own ceiling, so no guide resolves or points at it', () => {
@@ -50,14 +69,122 @@ describe('ApprovalModePicker', () => {
     expect(trigger.textContent).not.toContain('Normal')
   })
 
-  it('opens with all four modes and marks the current one', () => {
+  it('opens with Normal, Reads and Trust, and no YOLO row', () => {
     renderPicker('trust_reads')
     fireEvent.click(screen.getByLabelText('Approval mode: Reads'))
     const items = screen.getAllByRole('menuitem')
-    expect(items).toHaveLength(4)
+    expect(items).toHaveLength(3)
     const texts = items.map(i => i.textContent || '')
     expect(texts.some(t => t.includes('Normal'))).toBe(true)
-    expect(texts.some(t => t.includes('YOLO'))).toBe(true)
+    expect(texts.some(t => t.includes('YOLO'))).toBe(false)
+  })
+
+  it('says Reads and Trust also cover the sessions this chat starts', () => {
+    renderPicker('normal')
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const [, reads, trust] = screen.getAllByRole('menuitem').map(describedBy)
+    expect(reads).toContain('the sessions it starts')
+    expect(trust).toContain('the sessions it starts')
+  })
+
+  // Read-only shell commands are auto-approved in every mode, so Normal must not
+  // promise to ask first and Reads must not claim them as its difference.
+  it('says Normal runs read-only shell commands on its own', () => {
+    renderPicker('normal')
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const [normal, reads] = screen.getAllByRole('menuitem').map(describedBy)
+    expect(normal).toContain('read-only shell commands')
+    expect(normal).not.toContain('before doing anything')
+    expect(reads).not.toContain('read-only shell commands')
+  })
+
+  it('shows a row as icon, name and info mark, with its description off the row', () => {
+    renderPicker('trust')
+    fireEvent.click(screen.getByLabelText('Approval mode: Trust'))
+    const rows = screen.getAllByRole('menuitem')
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) {
+      expect(within(row).getByTestId('approval-mode-info')).toBeInTheDocument()
+      // Described while no bubble shows: the text is in the DOM, hidden, and
+      // none of it is the row's own text.
+      expect(describedBy(row)).not.toBe('')
+      expect(document.getElementById(row.getAttribute('aria-describedby') as string)).not.toBeVisible()
+      expect(row.textContent).not.toContain(describedBy(row))
+      expect(row).toHaveTextContent(/^[^.]*$/)
+    }
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('shows the description of the row that has keyboard focus', () => {
+    renderPicker('normal')
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const [normal, reads] = screen.getAllByRole('menuitem')
+    // The stub's rows are plain elements; Radix's take focus.
+    normal.tabIndex = -1
+    reads.tabIndex = -1
+    // A press focuses a row too: no bubble for that focus.
+    fireEvent.pointerDown(screen.getByRole('menu'))
+    act(() => { normal.focus() })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    act(() => { normal.blur() })
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'ArrowDown' })
+    // The menu focuses the row a mouse moves onto, even after a key: no bubble
+    // follows the mouse down the rows.
+    fireEvent.pointerMove(normal, { pointerType: 'mouse' })
+    act(() => { normal.focus() })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    act(() => { normal.blur() })
+    act(() => { normal.focus() })
+    expect(screen.getByRole('tooltip')).toHaveTextContent(describedBy(normal))
+    expect(normal).toHaveAccessibleDescription(describedBy(normal))
+    act(() => { reads.focus() })
+    expect(screen.getByRole('tooltip')).toHaveTextContent(describedBy(reads))
+    act(() => { reads.blur() })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('a mouse resting on the info mark shows the description, and a click there picks nothing', async () => {
+    renderPicker('normal')
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const trust = screen.getAllByRole('menuitem')[2]
+    const mark = within(trust).getByTestId('approval-mode-info')
+    fireEvent.pointerEnter(mark, { pointerType: 'mouse' })
+    fireEvent.mouseEnter(mark)
+    // The bubble opens after InstantTip's short intent delay.
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(describedBy(trust))
+    fireEvent.click(mark)
+    expect(api.chatMode).not.toHaveBeenCalled()
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    fireEvent.mouseLeave(mark)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('a tap on the info mark shows the description and does not change the mode', () => {
+    renderPicker('normal')
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const yolo = screen.getAllByRole('menuitem')[2]
+    const mark = within(yolo).getByTestId('approval-mode-info')
+    fireEvent.pointerDown(mark, { pointerType: 'touch' })
+    fireEvent.pointerUp(mark, { pointerType: 'touch' })
+    fireEvent.click(mark)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(describedBy(yolo))
+    expect(api.chatMode).not.toHaveBeenCalled()
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    // A press on the bubble stays in the bubble: it keeps focus where it is,
+    // and the bubble stays up, so the release cannot land on a row under it.
+    const layer = screen.getByRole('tooltip').firstElementChild as HTMLElement
+    fireEvent.pointerDown(layer, { pointerType: 'touch' })
+    const press = createEvent.mouseDown(layer)
+    fireEvent(layer, press)
+    fireEvent.mouseUp(layer)
+    fireEvent.click(layer)
+    expect(press.defaultPrevented).toBe(true)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(describedBy(yolo))
+    expect(api.chatMode).not.toHaveBeenCalled()
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    // A press anywhere else closes the bubble.
+    fireEvent.pointerDown(screen.getByRole('menu'), { pointerType: 'touch' })
+    expect(screen.queryByRole('tooltip')).toBeNull()
   })
 
   it('selecting a non-yolo mode dispatches changeApprovalMode with the slot', () => {
@@ -67,59 +194,6 @@ describe('ApprovalModePicker', () => {
     expect(api.chatMode).toHaveBeenCalledWith('trust', 'dashboard:1')
   })
 
-  it('selecting YOLO without ack shows the confirm card and does not dispatch', () => {
-    renderPicker('normal')
-    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3]) // YOLO
-    expect(screen.getByText('YOLO mode is an app-wide setting')).toBeInTheDocument()
-    expect(api.chatMode).not.toHaveBeenCalled()
-  })
-
-  it('Enable in the confirm card dispatches yolo; ack persisted only when checkbox ticked', () => {
-    renderPicker('normal')
-    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3])
-    // no checkbox tick -> Enable must NOT persist the ack
-    fireEvent.click(screen.getByText('Enable'))
-    expect(api.chatMode).toHaveBeenCalledWith('yolo', 'dashboard:1')
-    expect(localStorage.getItem('mc-yolo-ack')).toBeNull()
-  })
-
-  it("ticking Don't show again then Enable persists mc-yolo-ack", () => {
-    renderPicker('normal')
-    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3])
-    fireEvent.click(screen.getByRole('checkbox'))
-    fireEvent.click(screen.getByText('Enable'))
-    expect(localStorage.getItem('mc-yolo-ack')).toBe('1')
-  })
-
-  it('check-then-Cancel does NOT persist the ack (gate cannot be silently disabled)', () => {
-    renderPicker('normal')
-    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3])
-    fireEvent.click(screen.getByRole('checkbox'))
-    fireEvent.click(screen.getByText('Cancel'))
-    expect(localStorage.getItem('mc-yolo-ack')).toBeNull()
-    expect(api.chatMode).not.toHaveBeenCalled()
-  })
-
-  it('with stored ack, selecting YOLO dispatches immediately without confirm card', () => {
-    localStorage.setItem('mc-yolo-ack', '1')
-    renderPicker('normal')
-    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3])
-    expect(screen.queryByText('YOLO mode is an app-wide setting')).not.toBeInTheDocument()
-    expect(api.chatMode).toHaveBeenCalledWith('yolo', 'dashboard:1')
-  })
-
-  it('selecting YOLO while already in yolo mode is a no-op', () => {
-    renderPicker('yolo')
-    fireEvent.click(screen.getByLabelText('Approval mode: YOLO'))
-    fireEvent.click(screen.getAllByRole('menuitem')[3])
-    expect(api.chatMode).not.toHaveBeenCalled()
-    expect(screen.queryByText('YOLO mode is an app-wide setting')).not.toBeInTheDocument()
-  })
 })
 
 /** The trigger pill is CHROME: "Normal" / "Reads" / "Trust" / "YOLO" are labels,
@@ -127,8 +201,6 @@ describe('ApprovalModePicker', () => {
  *  Tailwind's `font-mono` resolves to `var(--mono)`, a token that setting never
  *  writes, so a `font-mono` here would pin JetBrains Mono in every mode. */
 describe('ApprovalModePicker — trigger follows the Font Family setting', () => {
-  beforeEach(() => { localStorage.clear() })
-
   it('does not pin the trigger to font-mono in any mode', () => {
     for (const [mode, label] of [['normal', 'Normal'], ['trust_reads', 'Reads'], ['trust', 'Trust'], ['yolo', 'YOLO']] as const) {
       renderPicker(mode)
@@ -149,8 +221,6 @@ describe('ApprovalModePicker — trigger follows the Font Family setting', () =>
  *  so hiding that row too would show "Trust" on the button with no Trust row and
  *  no checkmark anywhere — a control contradicting itself with no explanation. */
 describe('ApprovalModePicker — policy-disabled modes are hidden, not greyed', () => {
-  beforeEach(() => { localStorage.clear() })
-
   function renderWithDisabled(disabled: string[], mode = 'normal') {
     const store = createTestStore({
       dashboard: { status: { disabled_approval_modes: disabled } } as never,
@@ -179,10 +249,10 @@ describe('ApprovalModePicker — policy-disabled modes are hidden, not greyed', 
     expect(screen.queryByText(/Disabled by your organization/i)).not.toBeInTheDocument()
   })
 
-  it('shows all four modes when disabled_approval_modes is empty', () => {
+  it('shows every mode row when disabled_approval_modes is empty', () => {
     renderWithDisabled([])
     fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
-    expect(screen.getAllByRole('menuitem')).toHaveLength(4)
+    expect(screen.getAllByRole('menuitem')).toHaveLength(3)
   })
 
   it('leaves only Normal selectable when every auto-approve mode is denied', () => {
@@ -205,6 +275,13 @@ describe('ApprovalModePicker — policy-disabled modes are hidden, not greyed', 
     expect(texts.some(t => t.includes('YOLO'))).toBe(false)
     // The reason is on the row, and the row cannot be chosen.
     expect(screen.getByText(/Disabled by your organization/i)).toBeInTheDocument()
+    // It is the row's own visible text. A blocked row takes no pointer, so it
+    // has no info mark to hold it; the rows that can be picked have one.
+    const blockedRow = items.find(i => (i.textContent || '').includes('Trust'))!
+    expect(blockedRow).toHaveTextContent(/^Trust\s*Disabled by your organization's security policy$/)
+    expect(within(blockedRow).queryByTestId('approval-mode-info')).toBeNull()
+    expect(within(items[0]).getByTestId('approval-mode-info')).toBeInTheDocument()
+    expect(items[0]).toHaveTextContent(/^Normal$/)
     // And it cannot be chosen. Asserted behaviorally rather than on Radix's
     // `data-disabled`, because this suite stubs @radix-ui/react-dropdown-menu —
     // the stub forwards `disabled` without Radix's pointer-events handling, so
@@ -228,5 +305,203 @@ describe('ApprovalModePicker — policy-disabled modes are hidden, not greyed', 
     const reads = screen.getAllByRole('menuitem').find(i => (i.textContent || '').includes('Reads'))!
     fireEvent.click(reads)
     expect(await screen.findByText(/Disabled by your organization/i)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['mode_not_saved', /could not be saved, so it did not change/i],
+    ['pick_superseded', /A newer mode pick in this chat replaced this one/i],
+  ])('says so when the gateway refuses a pick with %s', async (code, text) => {
+    const { ApiError } = await import('../api/apiError')
+    vi.mocked(api.chatMode).mockRejectedValueOnce(
+      new ApiError(code === 'mode_not_saved' ? 503 : 409, 'refused', JSON.stringify({ code })),
+    )
+    renderWithDisabled([])
+    fireEvent.click(screen.getByLabelText('Approval mode: Normal'))
+    const reads = screen.getAllByRole('menuitem').find(i => (i.textContent || '').includes('Reads'))!
+    fireEvent.click(reads)
+    expect(await screen.findByText(text)).toBeInTheDocument()
+  })
+})
+
+
+/** The All chats pills and where YOLO applies (Settings > Security). The pills
+ *  and the per-chat YOLO row are the machine owner's; a remote session has
+ *  neither, and whole-gateway YOLO locks the menu. */
+function Where() {
+  return <div data-testid="where">{useLocation().pathname}</div>
+}
+
+describe('ApprovalModePicker — All chats pills and the YOLO scope', () => {
+  const OWNER_KEY = [...sharedCrewKeys.viewer, 'owner-ok']
+  beforeEach(() => {
+    vi.mocked(api.viewerOwnerOk).mockResolvedValue(true)
+  })
+  afterEach(() => {
+    cleanup()
+    queryClient.clear()
+  })
+
+  function renderScoped({ mode = 'normal', status = {}, approveForMe, remote, slots }: {
+    mode?: string
+    status?: Record<string, unknown>
+    approveForMe?: boolean
+    remote?: boolean
+    slots?: unknown[]
+  } = {}) {
+    const store = createTestStore({
+      dashboard: { status, slots: slots ?? [] } as never,
+    })
+    render(
+      <Provider store={store}>
+        <MemoryRouter initialEntries={['/chat']}>
+          <ApprovalModePicker
+            mode={mode}
+            slotKey="dashboard:1"
+            approveForMe={approveForMe}
+            remote={remote ? { write: vi.fn().mockResolvedValue({}), trustScoped: false, note: '' } : undefined}
+          />
+          <Where />
+        </MemoryRouter>
+      </Provider>,
+    )
+    return store
+  }
+  const ownerAnswered = () => waitFor(() => expect(queryClient.getQueryState(OWNER_KEY)?.status).toBe('success'))
+  const open = (label: string) => fireEvent.click(screen.getByLabelText(`Approval mode: ${label}`))
+  const modeRows = () => screen.getAllByRole('menuitem').filter(i => !i.dataset.testid?.startsWith('approval-mode-all-chats-'))
+
+  it('shows four mode rows, each with an All chats pill, and fills the pill of the All chats mode', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'trust' } as never)
+    renderScoped({ approveForMe: false })
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'trust' }))
+    open('Normal')
+    expect(modeRows().map(r => r.textContent)).toEqual(['Normal', 'Reads', 'Approve for me', 'Trust'])
+    for (const k of ['normal', 'trust_reads', 'approve_for_me', 'trust']) {
+      expect(screen.getByTestId(`approval-mode-all-chats-${k}`)).toHaveTextContent('All chats')
+    }
+    expect(screen.getByTestId('approval-mode-all-chats-trust')).toHaveAttribute('aria-label', 'Trust is on all chats')
+    expect(screen.getByTestId('approval-mode-all-chats-trust').querySelector('svg')).not.toBeNull()
+    expect(screen.getByTestId('approval-mode-all-chats-normal')).toHaveAttribute('aria-label', 'Use Normal on all chats')
+    expect(screen.getByTestId('approval-mode-all-chats-normal').querySelector('svg')).toBeNull()
+  })
+
+  it('a pill press sets All chats through its own route, never the chat-only pick', async () => {
+    renderScoped()
+    await ownerAnswered()
+    open('Normal')
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-trust'))
+    expect(api.chatAllChatsMode).toHaveBeenCalledWith('trust', 'dashboard:1')
+    expect(api.chatMode).not.toHaveBeenCalled()
+  })
+
+  it('a refused pill press re-opens the menu and says so', async () => {
+    const { ApiError } = await import('../api/apiError')
+    vi.mocked(api.chatAllChatsMode).mockRejectedValueOnce(new ApiError(500, 'down', '{}'))
+    renderScoped()
+    await ownerAnswered()
+    open('Normal')
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-trust'))
+    expect(await screen.findByText('Could not set the mode for all chats. Try again.')).toBeInTheDocument()
+  })
+
+  it('says so in the menu when the All chats mode could not be read', async () => {
+    queryClient.setQueryDefaults(['dashboardConfig'], { retry: false })
+    vi.mocked(api.dashboardConfig).mockRejectedValue(new Error('down'))
+    renderScoped()
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryState(['dashboardConfig'])?.status).toBe('error'))
+    open('Normal')
+    expect(screen.getAllByText('Could not load the mode for all chats. Close this menu and open it again.').length).toBeGreaterThan(0)
+  })
+
+  it('hides the Approve for me pill with its row, and says so when All chats is on Approve for me', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'approve_for_me' } as never)
+    renderScoped()
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toBeDefined())
+    open('Normal')
+    expect(modeRows().map(r => r.textContent)).toEqual(['Normal', 'Reads', 'Trust'])
+    expect(screen.queryByTestId('approval-mode-all-chats-approve_for_me')).toBeNull()
+    expect(screen.getByTestId('approval-mode-afm-unavailable')).toHaveTextContent(
+      'This chat uses Normal because Approve for me is not available here.',
+    )
+  })
+
+  it('offers no pill until the gateway confirms the owner', async () => {
+    vi.mocked(api.viewerOwnerOk).mockResolvedValue(false)
+    renderScoped({ status: { yolo_scope: 'chat' } })
+    await ownerAnswered()
+    open('Normal')
+    expect(screen.queryByTestId('approval-mode-all-chats-normal')).toBeNull()
+    expect(modeRows().some(r => r.textContent?.includes('YOLO'))).toBe(false)
+  })
+
+  it('per chat, offers a red YOLO row under a separator that turns on YOLO for this chat only', async () => {
+    renderScoped({ status: { yolo_scope: 'chat' } })
+    await ownerAnswered()
+    open('Normal')
+    const yolo = modeRows().find(r => r.textContent === 'YOLO') as HTMLElement
+    expect(yolo.querySelector('.text-danger.font-medium')?.textContent).toBe('YOLO')
+    expect(screen.queryByTestId('approval-mode-all-chats-yolo')).toBeNull()
+    expect(describedBy(yolo)).toContain('Approves everything in this chat with no card, including deny rules you turned on.')
+    expect(describedBy(yolo)).toContain('rules you set to the YOLO stop')
+    fireEvent.click(yolo)
+    expect(api.chatMode).toHaveBeenCalledWith('yolo', 'dashboard:1')
+  })
+
+  it('offers no YOLO row with YOLO off, and none and no pill on a remote session', async () => {
+    renderScoped({ status: { yolo_scope: 'off' } })
+    await ownerAnswered()
+    open('Normal')
+    expect(modeRows().some(r => r.textContent?.includes('YOLO'))).toBe(false)
+    cleanup()
+    renderScoped({ status: { yolo_scope: 'chat' }, remote: true })
+    open('Normal')
+    expect(modeRows().some(r => r.textContent?.includes('YOLO'))).toBe(false)
+    expect(screen.queryByTestId('approval-mode-all-chats-normal')).toBeNull()
+  })
+
+  it('a chat in its own YOLO shows only a red YOLO on the trigger and checks the YOLO row', async () => {
+    renderScoped({ mode: 'yolo', status: { yolo_scope: 'chat' } })
+    await ownerAnswered()
+    const trigger = screen.getByLabelText('Approval mode: YOLO')
+    expect(trigger.textContent).toBe('YOLO')
+    expect(Array.from(trigger.querySelectorAll('.text-danger')).some(e => e.textContent === 'YOLO')).toBe(true)
+    open('YOLO')
+    fireEvent.click(modeRows().find(r => r.textContent === 'YOLO') as HTMLElement)
+    expect(api.chatMode).not.toHaveBeenCalled()
+  })
+
+  it('whole gateway, the trigger says only YOLO and the open menu is locked with a link to Settings', async () => {
+    renderScoped({ mode: 'yolo', status: { yolo_scope: 'gateway', yolo: true } })
+    await ownerAnswered()
+    expect(screen.getByLabelText('Approval mode: YOLO').textContent).toBe('YOLO')
+    open('YOLO')
+    expect(screen.getByTestId('approval-mode-gateway-yolo')).toHaveTextContent('YOLO is on for the whole gateway.')
+    expect(screen.queryByTestId('approval-mode-all-chats-normal')).toBeNull()
+    const trust = modeRows().find(r => r.textContent === 'Trust') as HTMLElement
+    fireEvent.click(trust)
+    expect(api.chatMode).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('Open Settings'))
+    expect(screen.getByTestId('where')).toHaveTextContent('/settings/security/approval')
+  })
+
+  it('with Trust on all chats the closed trigger shows only the mode name', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'trust' } as never)
+    renderScoped({ mode: 'trust' })
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toBeDefined())
+    expect(screen.getByLabelText('Approval mode: Trust').textContent).toBe('Trust')
+    expect(screen.queryByText(/all chats/i)).toBeNull()
+  })
+})
+
+describe('slotApprovalMode — a chat in its own YOLO', () => {
+  it('reads YOLO while the chat has its own YOLO, and the chat mode otherwise', () => {
+    expect(slotApprovalMode(undefined, { trust: true, chat_yolo_remaining_secs: 120 })).toBe('yolo')
+    expect(slotApprovalMode(undefined, { chat_yolo_remaining_secs: -1 })).toBe('yolo')
+    expect(slotApprovalMode(undefined, { trust: true, chat_yolo_remaining_secs: 0 })).toBe('trust')
+    expect(slotApprovalMode('yolo', { chat_yolo_remaining_secs: 0 })).toBe('yolo')
   })
 })

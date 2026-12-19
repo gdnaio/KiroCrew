@@ -1,4 +1,4 @@
-"""CLI server lifecycle commands — update, stop, token, logout, status, gateway, run."""
+"""CLI server lifecycle commands (update, stop, logout, gateway, run) and their facade."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -28,7 +29,6 @@ from typing import TYPE_CHECKING, NoReturn
 
 import kiro_crew._facade_mirror as _facade_mirror
 from kiro_crew import __version__, dep_sync, platform_compat
-from kiro_crew.app_lifecycle_client import _deadline_expired
 from kiro_crew.beacon import distribution, is_default_home
 from kiro_crew.config import KiroCrewConfig
 from kiro_crew.config.loader import (
@@ -40,14 +40,13 @@ from kiro_crew.config.loader import (
 )
 from kiro_crew.context import ContextBuilder
 from kiro_crew.dashboard import tailnet_serve
-from kiro_crew.dashboard.handlers.core import DASHBOARD_HTML_NOT_FOUND_MARKER
 from kiro_crew.dashboard.origin import (
     dashboard_origin,
     resolve_dashboard_host,
 )
 from kiro_crew.dashboard.tailnet import is_governance_pinned_off, tailnet_origin
 from kiro_crew.dashboard.token_auth import parse_duration
-from kiro_crew.dashboard.urls import dashboard_socket_path
+from kiro_crew.dashboard.urls import DASHBOARD_HTML_NOT_FOUND_MARKER, dashboard_socket_path
 from kiro_crew.embeddings import (
     make_sync_embed_fn,
     model_file_present,
@@ -112,7 +111,6 @@ from kiro_crew.service.common import (
 from kiro_crew.session import SessionManager
 from kiro_crew.skill_usage import register_skill_read_observer
 from kiro_crew.skills import SkillsLoader
-from kiro_crew.slack.gateway import run_gateway
 from kiro_crew.subprocess_utf8 import UTF8_TEXT
 from kiro_crew.taskrunner import TaskRunner
 from kiro_crew.vector_memory import VectorMemoryStore
@@ -123,152 +121,22 @@ from kiro_crew.vector_memory import VectorMemoryStore
 # (no-new-work-on-gateway-boot-path).
 
 
-def _file_delivery_approve() -> None:
-    """Approve a flagged-file delivery consent armed from the dashboard.
+async def run_gateway(*args, **kwargs):
+    """``slack.gateway.run_gateway``, imported when the gateway starts.
 
-    Same step-up shape as :func:`_update_approve`: the proof of host identity is
-    READING THE NONCE FILE, which lives on the keystone floor with owner-only
-    permissions, so presenting its nonce back to the gateway demonstrates
-    filesystem access as the gateway's own user -- the step an owner-authenticated
-    but agent-DRIVEN browser cannot perform, which is the hole this closes. The
-    gateway records the grant only after the nonce validates.
+    ``slack.gateway`` pulls the dashboard handlers, numpy and the channel adapters, which
+    ``kirocrew stop``, ``logs`` and the other commands that share this module never use. The name stays a patch seam of this module.
     """
-    from kiro_crew.file_delivery_consent import read_pending_grant
+    from kiro_crew.slack.gateway import run_gateway as _run_gateway
 
-    print("👻 Approving the pending flagged-file delivery consent…\n")
-    pending = read_pending_grant()
-    if pending is None:
-        print("❌ No armed grant request (it may have expired).")
-        print("   Confirm from the dashboard's Security panel first, then re-run this.")
-        sys.exit(1)
-    print(f"  📦 {pending.destination_class}, expires in {pending.expires_in}s")
-
-    port = resolve_client_port(None)
-    url = f"http://127.0.0.1:{port}/api/file-delivery/consent/approve"
-    payload = json.dumps({"nonce": pending.nonce}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    # Same local-secret / unix-socket authentication as _update_approve: reading
-    # the secret is itself host-local evidence, and an absent secret still works
-    # on a default loopback install where no token auth runs.
-    secret = read_local_secret(port, dial_host="127.0.0.1")
-    if secret:
-        headers["X-Internal-Secret"] = secret
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    try:
-        from kiro_crew.dashboard.urls import (  # noqa: F811 - header import serves owners
-            dashboard_socket_path,
-        )
-
-        socket_path: str | None = str(dashboard_socket_path(port))
-    except Exception:
-        socket_path = None
-    try:
-        # NOT `loopback_urlopen`: this request carries the single-use nonce AND
-        # the local secret, and that opener's own contract says a caller whose
-        # request carries a credential another process could capture on the port
-        # wants `unix_socket_urlopen` instead. Its TCP fallback fires on a STALE
-        # socket -- exactly the dead-gateway case in which a foreign process may
-        # hold the loopback port -- so falling back would hand both credentials
-        # to whatever answers. A gateway that is gone is reported as not running
-        # rather than retried on a port nothing trustworthy is holding.
-        #
-        # TCP stays the transport only where there is no unix socket to prefer
-        # (native Windows has no `AF_UNIX`): there the port IS the only local
-        # transport, so no fallback decision exists to get wrong.
-        if socket_path is not None and hasattr(socket, "AF_UNIX"):
-            approve_resp = unix_socket_urlopen(req, 15, socket_path=socket_path)
-        else:
-            approve_resp = loopback_urlopen(req, timeout=15)
-        with approve_resp as resp:
-            body = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        try:
-            detail = json.loads(e.read()).get("error", "")
-        except Exception:
-            detail = ""
-        print(
-            f"❌ Gateway refused the approval (HTTP {e.code})" + (f": {detail}" if detail else "")
-        )
-        sys.exit(1)
-    except (urllib.error.URLError, OSError):
-        print("❌ Gateway is not running — start it, then re-run: kirocrew file-delivery approve")
-        sys.exit(1)
-    grant = body.get("grant") if isinstance(body, dict) else None
-    dest = grant.get("destination_class") if isinstance(grant, dict) else pending.destination_class
-    print(f"\n✅ Confirmed delivery to {dest}. The dashboard now shows it as confirmed.")
-
-
-def _status(args: argparse.Namespace) -> None:
-    """Query the running gateway for stats, or print offline message."""
-    port = resolve_client_port(getattr(args, "port", None))
-    url = f"http://127.0.0.1:{port}/api/status"
-    try:
-        with loopback_urlopen(url, timeout=3) as resp:
-            data = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            print("Kiro Crew gateway is running (token auth enabled).")
-            print("  For detailed stats, see the Overview page in the dashboard.")
-        else:
-            print(f"Kiro Crew gateway is running but returned HTTP {e.code}.")
-        return
-    except (urllib.error.URLError, OSError):
-        print("Kiro Crew gateway is not running.")
-        print("  Start it with: kirocrew gateway")
-        return
-    except Exception:
-        print("Kiro Crew gateway is running but returned an unexpected response.")
-        return
-
-    print(f"Kiro Crew v{__version__} 👻\n")
-    print(f"  Uptime:      {data.get('uptime', '—')}")
-    print(f"  Sessions:    {data.get('sessions', 0)}")
-    print(f"  Messages:    {data.get('messages', 0)}")
-    print(f"  Tool calls:  {data.get('tool_calls', 0)}")
-    print(f"  Subagents:   {data.get('subagents', 0)}")
-    print(f"  Cron jobs:   {_format_count(data, 'cron_jobs')}")
-    print(f"  Lessons:     {_format_count(data, 'lessons')}")
-    print(f"  Memory:      {_format_memory_line(data)}")
-
-
-def _format_count(data: dict, key: str) -> str:
-    """One of the two cached counts from a status payload, or a dash for unknown.
-
-    ``/api/status`` serves ``cron_jobs`` and ``lessons`` from the gateway-wide
-    count cache (``dashboard/status_counts.py``) and publishes ``null`` while
-    that cache has not refreshed yet or the store is failing — the same
-    unknown the dashboard renders as a loading skeleton. A dash keeps the CLI
-    from printing ``None`` or fabricating a zero for a count nobody measured;
-    an older gateway that omits the key prints the same dash.
-    """
-    value = data.get(key)
-    return "—" if value is None else str(value)
-
-
-def _format_memory_line(data: dict) -> str:
-    """``<gateway rss> MiB rss, session ceiling <n> MiB`` from a status payload.
-
-    Reads the two fields ``/api/status`` publishes for exactly this line
-    (``gateway_rss_mb`` / ``watchdog_rss_max_mb``). An older gateway that does
-    not publish them prints a dash rather than a fabricated zero, and a ceiling
-    of ``0`` is spelled out as disabled so "0 MiB" cannot read as a bound.
-    """
-    rss = data.get("gateway_rss_mb")
-    ceiling = data.get("watchdog_rss_max_mb")
-    rss_text = f"{rss} MiB rss" if isinstance(rss, (int, float)) and rss > 0 else "— rss"
-    if not isinstance(ceiling, (int, float)):
-        ceiling_text = "session ceiling —"
-    elif ceiling > 0:
-        ceiling_text = f"session ceiling {int(ceiling)} MiB"
-    else:
-        ceiling_text = "session ceiling disabled (session.watchdog_rss_max_mb = 0)"
-    return f"{rss_text}, {ceiling_text}"
+    return await _run_gateway(*args, **kwargs)
 
 
 def _should_reconcile_launchd_launcher() -> bool:
     """Whether this gateway may repair the shared launchd launcher.
 
-    Only a production instance running outside the desktop bundle may.
+    Only a production instance may. On the desktop bundle's interpreter the
+    repair is narrower (:func:`_launchd_launcher_restore_allowed`).
 
     ``LIVE_PROGRAM`` is a per-user path under Application Support that
     ``KIROCREW_HOME`` does not scope, so a dev, pod, or worktree gateway
@@ -278,27 +146,34 @@ def _should_reconcile_launchd_launcher() -> bool:
     ``is_default_home`` is reused rather than re-derived so the two cannot drift
     on what counts as the real home.
 
-    A bundled interpreter is excluded for a different reason: the launchd agent is
-    a ``service install`` artifact belonging to a source or pip install, while a
-    packaged app manages its own backend lifecycle and supplies environment its
-    interpreter needs — notably ``PYTHONPYCACHEPREFIX``, which keeps bytecode out
-    of the signed bundle. A launcher naming the bundled executable would be run by
-    launchd WITHOUT that environment, so the interpreter would write
-    ``__pycache__`` inside the app and invalidate its signature. The packaged app
-    has no business owning this artifact at all. The bundle is identified by its
-    interpreter's location (:func:`platform_compat.is_bundled_interpreter`), which
-    is the one runtime reading of the packaging layout.
     """
-    return (
-        sys.platform == "darwin"
-        and not platform_compat.is_bundled_interpreter()
-        and is_default_home()
-    )
+    return sys.platform == "darwin" and is_default_home()
+
+
+def _launchd_launcher_restore_allowed() -> bool:
+    """Whether the repair may write a launcher that names this install.
+
+    Not on the desktop bundle's interpreter. The packaged app supplies
+    environment its interpreter needs, notably ``PYTHONPYCACHEPREFIX``, which
+    keeps bytecode out of the signed bundle. A launcher naming the bundled
+    executable would be run by launchd WITHOUT that environment, so the
+    interpreter would write ``__pycache__`` inside the app and invalidate its
+    signature. The bundle is identified by its interpreter's location
+    (:func:`platform_compat.is_bundled_interpreter`), which is the one runtime
+    reading of the packaging layout.
+
+    The bundle may still move a launcher off a Toolbox version folder onto the
+    Toolbox launcher: that writes no bundled path, and a Toolbox install on
+    macOS runs this bundle, so it is the only gateway that can heal its own
+    service after an update removed the folder.
+    """
+    return not platform_compat.is_bundled_interpreter()
 
 
 async def _gateway(
     *,
     no_dashboard: bool = False,
+    headless: bool = False,
     no_crons: bool = False,
     no_tunnel: bool = False,
     no_open: bool = False,
@@ -319,6 +194,11 @@ async def _gateway(
             "Activated mise at gateway start (updated %s)", ", ".join(_mise_changed)
         )
 
+    # Developer switch, off unless its variable is set on an isolated home.
+    from kiro_crew.usage_limit_dev_fakes import install_usage_fake
+
+    install_usage_fake()
+
     # Ensure Node >= 16 so frontend builds work (avoids legacy fallback).
     from kiro_crew.cli import _ensure_node, _node_ok  # circular import: cli -> cli_server -> cli
 
@@ -335,7 +215,7 @@ async def _gateway(
         logging.getLogger(__name__).warning(
             "Dashboard dist/ not found — the dashboard will show the "
             "'not built' guidance page until the SPA is bundled. "
-            "Run `npm ci && npm run build` in the website/ directory to build "
+            "Run `npm ci`, then `npm run build`, in the website/ directory to build "
             "the full dashboard."
         )
 
@@ -346,7 +226,7 @@ async def _gateway(
     # rather than in the service installer keeps a hand-customized plist intact.
     if _should_reconcile_launchd_launcher():
         try:
-            svc_macos.ensure_live_program()
+            svc_macos.ensure_live_program(restore_missing=_launchd_launcher_restore_allowed())
         except OSError as exc:
             logging.getLogger(__name__).warning(
                 "Could not restore the launchd live-gateway launcher: %s", exc
@@ -354,6 +234,14 @@ async def _gateway(
 
     if not config_path().exists():
         cfg = KiroCrewConfig()
+        # Boot has installed the context, so an edition's default STT provider is
+        # known here; seeding the field default would persist ``local`` as a choice.
+        from kiro_crew import speech_providers
+
+        if speech_providers.edition_default_stt() is not None:
+            from kiro_crew.config.sections_stt import default_stt_provider
+
+            cfg.stt.provider = default_stt_provider()
         # _gateway is a coroutine, so this runs on the event loop: save() takes
         # the sidecar advisory flock and a contended wait (another
         # process writing config at boot) must block a worker thread, not the
@@ -364,9 +252,17 @@ async def _gateway(
         print(f"👻 Created default config: {config_path()}")
 
     cfg = KiroCrewConfig.load()
+    # Local recording is on by default; the start says so in one stderr line,
+    # once per notice version. On a daemon thread, so it neither runs on
+    # the loop nor holds the boot back. Imported here: this module's import list
+    # is a frozen facade inventory.
+    from kiro_crew.metrics import notice as usage_notice
+
+    usage_notice.print_notice_in_background(cfg)
     await run_gateway(
         cfg,
         no_dashboard=no_dashboard,
+        headless=headless,
         no_crons=no_crons,
         no_tunnel=no_tunnel,
         no_open=no_open,
@@ -385,7 +281,16 @@ async def _run_task(args: argparse.Namespace) -> None:
         print(f"❌ Spec file not found: {spec_path}", file=sys.stderr)
         sys.exit(1)
 
+    # A stored Kiro CLI pick runs on KAS where kiro-cli offers v3; this process
+    # never ran the gateway's KAS floor, so establish that evidence before the
+    # load reads the pick. Probes only for a Kiro CLI pick; off the event loop.
+    from kiro_crew.agent_sdk.backends import ensure_kiro_cli_kas_verdict
+
+    await asyncio.to_thread(ensure_kiro_cli_kas_verdict)
     cfg = KiroCrewConfig.load()
+    from kiro_crew.metrics import notice as usage_notice
+
+    usage_notice.print_notice_in_background(cfg)
     factory = build_provider_factory(cfg)
     sessions = SessionManager(cfg, provider_factory=factory)  # type: ignore[arg-type]
 
@@ -405,11 +310,15 @@ async def _run_task(args: argparse.Namespace) -> None:
     # and would stall the loop.
     await asyncio.to_thread(vector_memory.init)
     # Embeddings are always-on: wire the factory; bind embed_fn when the model
-    # is already present. Deliberately NO download kick here — `kirocrew run`
-    # is a one-shot CLI and must not start a 610MB download it will abandon at
-    # exit; the long-lived gateway owns the background download.
+    # is already present, or when an Ollama server makes the vectors (no model
+    # file). Deliberately NO download kick here — `kirocrew run` is a one-shot
+    # CLI and must not start a 610MB download it will abandon at exit; the
+    # long-lived gateway owns the background download.
+    # Imported here so the facade keeps its frozen import inventory.
+    from kiro_crew.embeddings import ollama_backend_selected
+
     vector_memory.embed_fn_factory = make_sync_embed_fn
-    if model_file_present():
+    if model_file_present() or ollama_backend_selected():
         vector_memory.embed_fn = make_sync_embed_fn()
     else:
         print(
@@ -436,11 +345,13 @@ async def _run_task(args: argparse.Namespace) -> None:
     conv_log = ConversationLog()
     conv_log.init()
     lessons = LessonStore()
-    # Constructed on a running loop, so construction-time sync skips itself;
-    # standalone `kirocrew run` has no gateway to own the sync, so run the
-    # explicit seam in a worker thread (mirrors gateway startup). A failed
-    # sync must not gate the task: continue with the skills already on disk.
-    skills = SkillsLoader(install_builtins=False)
+    # Built in a worker thread (the constructor resolves every
+    # `skills.extra_paths` root, which blocks on a slow or network mount) and
+    # without the builtin sync: standalone `kirocrew run` has no gateway to own
+    # it, so run the explicit seam in a worker thread too (mirrors gateway
+    # startup). A failed sync must not gate the task: continue with the skills
+    # already on disk.
+    skills = await asyncio.to_thread(lambda: SkillsLoader(install_builtins=False))
     try:
         await asyncio.to_thread(skills.sync_builtins)
     except Exception:
@@ -469,10 +380,17 @@ async def _run_task(args: argparse.Namespace) -> None:
         judge_model=cfg.skills.judge_model,
     )
 
+    # Local: this module's top-level imports are a frozen facade inventory.
+    from kiro_crew.terminal_safe import safe_terminal_line
+
+    def _plain(text: str) -> str:
+        """*text* line by line with no terminal control codes: a model wrote its parts."""
+        return "\n".join(safe_terminal_line(line) for line in text.split("\n"))
+
     async def _cli_notify(title: str, body: str, task_id: str = "") -> None:
-        print(f"\n{title}")
+        print(f"\n{_plain(title)}")
         if body:
-            print(f"  {body}")
+            print(f"  {_plain(body)}")
 
     # Opt-out state is sourced from the keystone denied_commands.json, not
     # config.json's hooks section (the agent cannot write the keystone file).
@@ -506,290 +424,42 @@ async def _run_task(args: argparse.Namespace) -> None:
     else:
         print(f"👻 Running spec: {spec_path}")
     task_name = getattr(args, "name", "")
-    result = await runner.run(spec_path, name=task_name)
+    # Local: this module's top-level imports are a frozen facade inventory.
+    from kiro_crew.hooks import FileTooLargeError
+    from kiro_crew.taskrunner_parts.run_reporting import live_error
 
-    label = result.name or result.task_id
-    if result.status == "completed":
-        print(f"\n✅ Task completed — {label} ({len(result.tasks)} steps)")
-    elif result.status == "failed":
-        print(f"\n❌ Task failed ({label}): {result.error}", file=sys.stderr)
-        sys.exit(1)
-    elif result.status == "cancelled":
-        print("\n⚠️  Task cancelled")
-        sys.exit(1)
-
-    await sessions.close_all()
-
-
-def _service_cmd(args: argparse.Namespace) -> int:
-    """Dispatch ``kirocrew service {install,uninstall,status}``.
-
-    Wraps :mod:`kiro_crew.service.controller` so that platform detection
-    and the underlying systemctl/launchctl calls live there. The CLI
-    layer only handles argument parsing, audit logging, and exit codes.
-    """
-    action = getattr(args, "service_action", None)
-    if action == "install":
-        rc = service_controller.install_service()
-        sel().log_api_access(
-            caller="cli",
-            operation="service_install",
-            outcome="allowed" if rc == 0 else "error",
-            source="cli",
-            resources=f"rc={rc}",
-        )
-        return rc
-    if action == "uninstall":
-        rc = service_controller.uninstall_service()
-        sel().log_api_access(
-            caller="cli",
-            operation="service_uninstall",
-            outcome="allowed" if rc == 0 else "error",
-            source="cli",
-            resources=f"rc={rc}",
-        )
-        return rc
-    if action == "status":
-        rc = service_controller.service_status()
-        sel().log_api_access(
-            caller="cli",
-            operation="service_status",
-            outcome="allowed" if rc == 0 else "error",
-            source="cli",
-            resources=f"rc={rc}",
-        )
-        return rc
-    print("Usage: kirocrew service {install|uninstall|status}", file=sys.stderr)
-    return 2
-
-
-def _sandbox_cmd(args: argparse.Namespace) -> int:
-    """Dispatch ``kirocrew sandbox {install-profile,remove-profile,status}``.
-
-    Mirrors :func:`_service_cmd`: platform detection and the privileged calls
-    live in :mod:`kiro_crew.service.controller`, and this layer only parses
-    arguments, writes the audit record, and returns an exit code.
-
-    Installing an AppArmor profile is a privileged, security-relevant change to
-    the host, so it is audited exactly like a service install.
-    """
-    action = getattr(args, "sandbox_action", None)
-    path = getattr(args, "path", None)
-    if action == "install-profile":
-        rc = service_controller.install_launcher_profile(path)
-        sel().log_api_access(
-            caller="cli",
-            operation="sandbox_profile_install",
-            outcome="allowed" if rc == 0 else "error",
-            source="cli",
-            resources=f"rc={rc} path={path or '$APPIMAGE'}",
-        )
-        return rc
-    if action == "remove-profile":
-        rc = service_controller.remove_launcher_profile()
-        sel().log_api_access(
-            caller="cli",
-            operation="sandbox_profile_remove",
-            outcome="allowed" if rc == 0 else "error",
-            source="cli",
-            resources=f"rc={rc}",
-        )
-        return rc
-    if action == "status":
-        # Read-only, so no audit record — it changes nothing and is expected to
-        # be polled by the desktop app on every launch.
-        return service_controller.sandbox_profile_status(path)
-    print(
-        "Usage: kirocrew sandbox {install-profile|remove-profile|status}",
-        file=sys.stderr,
-    )
-    return 2
-
-
-def _logs_cmd(args: argparse.Namespace) -> None:
-    """Tail gateway logs from the most appropriate source.
-
-    Order of preference:
-      1. the USER journal (``journalctl --user``) when the per-user unit — the
-         SELinux remedy's gateway — is the one running, or the only one installed
-      2. systemd journal (if the system service is installed on Linux)
-      3. launchd stdout file (macOS)
-      4. ``~/.kiro/crew/gateway.log`` (foreground gateway)
-    """
-    follow = bool(getattr(args, "follow", False))
-    lines = int(getattr(args, "lines", 100) or 100)
-    plat = current_platform()
-    unit = f"{SERVICE_NAME}.service"
-
-    # Audit before any os.execvp branch — the exec replaces this process
-    # so a post-exec audit call would never run.
-    sel().log_api_access(
-        caller="cli",
-        operation="logs",
-        outcome="allowed",
-        source="cli",
-        resources=f"follow={follow} lines={lines} platform={plat.value}",
-    )
-
-    system_unit = plat == Platform.SYSTEMD and svc_linux.UNIT_PATH.exists()
-    user_unit = plat == Platform.SYSTEMD and svc_linux.user_unit_installed()
-    # A gateway running as the per-user unit (what the SELinux refusal hands the
-    # operator) logs to the account's OWN journal, which the system-scope arm
-    # below never opens — and that arm always execs or exits once the system unit
-    # file exists, so on a host where a stopped system unit was left beside the
-    # running user unit it would tail the dead unit's journal. The user journal
-    # therefore goes first whenever its unit is the running one (or the only
-    # one). `journalctl --user` reads it without privilege, so there is no sudo
-    # rung here: an empty probe means the user journal holds nothing readable
-    # (no persistent journal, or none for this unit yet), and the next source is
-    # the honest fallback rather than a password prompt. `--quiet` matters: a
-    # journal with no matching entries prints `-- No entries --` on STDOUT with
-    # exit 0 (systemd 252), which would pass the emptiness check and exec a tail
-    # of nothing; quiet suppresses that notice so an empty journal reads empty.
-    if user_unit and (not system_unit or svc_linux.user_unit_active()):
-        base = ["journalctl", "--user", "--no-pager", "-u", unit, "-n", str(lines)]
-        probe = subprocess.run(
-            ["journalctl", "--user", "--quiet", "-u", unit, "-n", "1", "--no-pager"],
-            capture_output=True,
-            check=False,
-            **UTF8_TEXT,
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            if follow:
-                base.append("-f")
-            os.execvp("journalctl", base)
-
-    if system_unit:
-        # Try journalctl unprivileged first — it works if the user is in
-        # the `systemd-journal` or `adm` group. Only fall back to sudo
-        # journalctl if the unprivileged probe returns no rows. Without
-        # this fall-through, `kirocrew logs` would hang on hosts without
-        # passwordless sudo, which is a surprising failure mode for a
-        # read-only log-viewer.
-        base = ["journalctl", "--no-pager", "-u", unit, "-n", str(lines)]
-        probe = subprocess.run(
-            ["journalctl", "-u", unit, "-n", "1", "--no-pager"],
-            capture_output=True,
-            check=False,
-            **UTF8_TEXT,
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            if follow:
-                base.append("-f")
-            os.execvp("journalctl", base)
-        # Refuse to invoke sudo without a TTY: in non-interactive
-        # contexts (cron, piped scripts, systemd ExecStartPre) the sudo
-        # password prompt would block forever with no way to cancel.
-        if not sys.stdin.isatty():
-            print(
-                "👻 Insufficient permissions to read the journal without sudo, "
-                "and stdin is not a TTY so sudo can't prompt.\n"
-                "   Add your user to the `systemd-journal` or `adm` group, or run:\n"
-                f"   sudo journalctl -u {unit} -f",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        # Fall back to sudo journalctl. `--no-pager` prevents the pager
-        # (`less`) from taking over after exec, which behaves badly in
-        # piped/non-interactive contexts.
-        sudo_cmd = ["sudo", *base]
-        if follow:
-            sudo_cmd.append("-f")
-        os.execvp("sudo", sudo_cmd)
-
-    # Both guards mirror checks the systemd arm above already makes on its own
-    # branch. current_platform() returns LAUNCHD for any macOS host whether or
-    # not the agent is installed, so without PLIST_PATH this arm captures `logs`
-    # even when the gateway runs in the foreground; and a 0-byte STDOUT_LOG from
-    # an install that never started the agent still satisfies exists().
-    #
-    # Either miss is silent and total: this arm os.execvp()s, so there is no
-    # fall-through to the config_dir() log below and `kirocrew logs` exits 0
-    # having printed nothing.
-    if (
-        plat == Platform.LAUNCHD
-        and svc_macos.PLIST_PATH.exists()
-        and svc_macos.STDOUT_LOG.exists()
-        and svc_macos.STDOUT_LOG.stat().st_size > 0
-    ):
-        cmd = ["tail", "-n", str(lines)]
-        if follow:
-            cmd.append("-f")
-        cmd.append(str(svc_macos.STDOUT_LOG))
-        os.execvp("tail", cmd)
-
-    fallback = config_dir() / "gateway.log"
-    if not fallback.exists():
-        print(
-            "👻 No gateway logs found. Either install the service "
-            "(`kirocrew service install`) or start the gateway "
-            "(`kirocrew gateway`).",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    if plat == Platform.UNSUPPORTED:
-        try:
-            _tail_log_file(fallback, lines, follow)
-        except OSError as exc:
-            print(
-                f"Unable to read gateway log: {exc}. "
-                "Check file access or retry `kirocrew logs` if the log is rotating.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        return
-    cmd = ["tail", "-n", str(lines)]
-    if follow:
-        cmd.append("-f")
-    cmd.append(str(fallback))
-    os.execvp("tail", cmd)
-
-
-def _tail_log_file(path: Path, lines: int, follow: bool) -> None:
-    """Follow the log by name, allowing the writer to rotate it during reads."""
-    identity: tuple[int, int] | None = None
-    offset = 0
-    first = True
-    decoder = io.IncrementalNewlineDecoder(
-        codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
-    )
     try:
-        while True:
-            try:
-                fd = platform_compat.open_log_file_for_tail(path)
-            except FileNotFoundError:
-                if not follow:
-                    raise
-            else:
-                with os.fdopen(fd, "rb") as log:
-                    info = os.fstat(log.fileno())
-                    current_identity = (info.st_dev, info.st_ino)
-                    if current_identity != identity or info.st_size < offset:
-                        offset = 0
-                        decoder.reset()
-                    if first:
-                        data = b"".join(deque(log, maxlen=abs(lines)))
-                        first = False
-                    else:
-                        log.seek(offset)
-                        data = log.read()
-                    offset = log.tell()
-                    identity = current_identity
-                # Close before output or sleep can block. Rotation after open
-                # is picked up by name on the next poll, without a retry loop.
-                sys.stdout.write(decoder.decode(data, final=not follow))
-                sys.stdout.flush()
-            if not follow:
-                return
-            time.sleep(0.2)
-    except KeyboardInterrupt:
-        return
+        try:
+            result = await runner.run(spec_path, name=task_name)
+        except (ValueError, OSError, FileTooLargeError) as exc:
+            # The runner's own spec checks (an empty spec, one the file gate
+            # refuses, one that is not UTF-8 or too large) and its workspace
+            # writes. Reported like the missing-spec case above, not as a
+            # traceback; the reason names which.
+            print(f"❌ Could not run {spec_path}: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        label = result.name or result.task_id
+        if result.status == "completed":
+            print(f"\n✅ Task completed — {label} ({len(result.tasks)} steps)")
+        elif result.status == "failed":
+            print(f"\n❌ Task failed ({label}): {_plain(live_error(result))}", file=sys.stderr)
+            sys.exit(1)
+        elif result.status == "cancelled":
+            print("\n⚠️  Task cancelled")
+            sys.exit(1)
+        elif result.status == "paused":
+            # A step ended by asking the user to choose; nothing here can answer it.
+            print(f"\n⏸️  Task paused ({label}): {_plain(live_error(result))}", file=sys.stderr)
+            sys.exit(1)
+    finally:
+        await sessions.close_all()
 
 
 # ── The split-out owners ──
-# This module keeps the file-delivery approval, status, gateway, run, service, sandbox and logs
-# commands; the gateway peer proof, the token, logout and update-approve requests, ``stop``,
-# ``restart`` and ``update`` live in the owners below. Every name an owner defines still resolves as
+# This module keeps the gateway and run commands; the gateway peer proof, the token, logout
+# and update-approve requests, ``status``, ``stop``, ``restart``, ``update``, and the service,
+# sandbox and logs commands live in the owners below. Every name an owner defines still resolves as
 # ``kiro_crew.cli_server.<name>``, and a write through this module (``monkeypatch.setattr``,
 # ``mock.patch``) reaches every owner holding the name (``kiro_crew._facade_mirror``). No owner
 # imports this module; a higher owner imports a lower one. The owners log as
@@ -798,9 +468,11 @@ def _tail_log_file(path: Path, lines: int, follow: bool) -> None:
 _OWNERS = (
     "kiro_crew.cli_server_peer",
     "kiro_crew.cli_server_requests",
+    "kiro_crew.cli_server_status",
     "kiro_crew.cli_server_stop",
     "kiro_crew.cli_server_restart",
     "kiro_crew.cli_server_update",
+    "kiro_crew.cli_server_service",
 )
 for _owner in _OWNERS:
     _importlib.import_module(_owner)
@@ -811,6 +483,8 @@ sys.modules[__name__].__class__ = _facade_mirror.MirroredModule
 #: What a star import binds: every public name of the unsplit module's namespace.
 __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("_"))
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
+    from kiro_crew import update_next_start  # noqa: F401
+    from kiro_crew._bootstrap import _source_checkout_root  # noqa: F401
     from kiro_crew.cli_server_peer import (  # noqa: F401
         _CLI_LOOPBACK,
         _PEER_RESOLVE_RETRY_INTERVAL,
@@ -819,6 +493,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _audit_peer_allowed,
         _audit_peer_denied,
         _connected_peer_verdict,
+        _connected_tcp_peer_pid,
         _connected_unix_peer_is_recorded_gateway,
         _ConnectedPeerVerdict,
         _existing_dashboard_socket,
@@ -828,17 +503,29 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     )
     from kiro_crew.cli_server_requests import (  # noqa: F401
         _GATEWAY_NOT_LISTENING_HINT,
+        _TOKEN_REFUSAL_REMEDIES,
         _TOKEN_REQUEST_TIMEOUT,
+        EMBED_FORWARD_PORT_ENV,
+        _embed_query,
         _emit_session_urls,
+        _grants,
         _logout,
+        _print_gateway_id_line,
         _probe_dashboard_health,
         _token,
+        _token_refusal_message,
         _update_approve,
     )
     from kiro_crew.cli_server_restart import (  # noqa: F401
+        _POLL_EXITED,
+        _POLL_EXPIRED,
+        _POLL_HANDED_OFF,
+        _POLL_SERVED,
         _READY_DIED,
+        _READY_HANDED_OFF,
         _READY_OK,
         _READY_TIMEOUT,
+        _READY_UNCONFIRMED,
         _RESTART_AUDIT_KIND,
         _RESTART_LOG_RELAY_BYTES,
         _RESTART_LOG_RELAY_LINE_CHARS,
@@ -852,11 +539,21 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _RESTART_STOP_TIMEOUT,
         _RESTART_TOKEN_TTL,
         _RESTART_TOKEN_WAIT,
+        _desktop_update_log,
+        _died_replacement_message,
         _gateway_log_lines_since,
         _gateway_log_mark,
         _GatewayLogMark,
         _incumbent_from_lock_holder,
+        _launcher_in_current_tree,
+        _now,
         _own_console_script,
+        _parent_pid,
+        _poll_until_serving,
+        _PollResult,
+        _print_applying_update,
+        _print_resume_hint,
+        _print_running_cron_runs,
         _print_still_starting,
         _print_token_url,
         _probe_gateway_ready,
@@ -864,17 +561,43 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _replacement_is_serving,
         _resolve_restart_ready_timeout,
         _restart,
+        _signing_key_refusal_lines,
         _spawn_detached_gateway,
-        _wait_for_pids_exit,
         _wait_gateway_ready,
         _warn_restart_ready_override,
     )
+    from kiro_crew.cli_server_service import (  # noqa: F401
+        _logs_cmd,
+        _sandbox_cmd,
+        _service_cmd,
+        _tail_log_file,
+    )
+    from kiro_crew.cli_server_status import (  # noqa: F401
+        _format_count,
+        _format_memory_line,
+        _format_version_line,
+        _owner_get,
+        _owner_status,
+        _status,
+    )
     from kiro_crew.cli_server_stop import (  # noqa: F401
+        _HELD_OFF_ASK_TIMEOUT_SECS,
         _MAX_ECHOED_NAME_LEN,
         _SHUTDOWN_RESPONSE_MAX_BYTES,
+        _STOP_TREE_TIMEOUT_SECS,
+        _SUPERVISOR_SEARCH_DEPTH,
+        EXIT_HELD_OFF,
+        HELD_OFF_WORK,
+        _config_dir_owner,
+        _desktop_supervisor_pid,
+        _force_stop_command,
         _gateway_pid,
         _manual_stop_command,
         _pid_exited,
+        _process_path,
+        _refuse_desktop_supervised,
+        _refuse_if_gateway_outlived_service_stop,
+        _refuse_if_held_off,
         _refuse_if_lock_held,
         _refuse_lock_holder,
         _refuse_service_alias,
@@ -885,12 +608,32 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _stop_mcp_gateway_daemon,
         _terminal_safe_name,
         _verified_loopback_gateway_pids,
+        _wait_for_pids_exit,
+        desktop_app_supervisor,
     )
     from kiro_crew.cli_server_update import (  # noqa: F401
+        _DETACHED_BRANCH_ORDER,
+        _detached_upstream_branch,
+        _gateway_holds_update_lock,
+        _head_oid,
+        _is_release_tag,
+        _is_shallow_clone,
         _refresh_agent_config,
+        _release_tag_checkout,
+        _release_update_tag,
+        _remote_refs_present,
+        _report_already_latest,
         _revalidate_gateway_update_check,
         _snapshot_memory_or_exit,
+        _untracked_collisions,
         _update,
         _update_managed_venv,
         _update_wheel,
     )
+    from kiro_crew.dashboard.tailnet import POLICY_OFF_DETAIL, policy_off  # noqa: F401
+    from kiro_crew.env import node_augmented_path, node_bin_dirs  # noqa: F401
+    from kiro_crew.gateway_lock import LockHolder  # noqa: F401
+    from kiro_crew.gateway_shutdown_budget import TOTAL_SHUTDOWN_BUDGET_SECS  # noqa: F401
+    from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S, reap_stale_tmp_packs  # noqa: F401
+    from kiro_crew.loopback_http import stale_socket_refused  # noqa: F401
+    from kiro_crew.platform import release_apply  # noqa: F401

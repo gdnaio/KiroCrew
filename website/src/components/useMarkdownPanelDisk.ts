@@ -1,15 +1,17 @@
 import { useState, useEffect, useMemo, useRef, useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import { useQuery, type QueryClient } from '@tanstack/react-query'
+import { invalidateFileDiffs, invalidateFileDiffSummaries } from './largeDiff/fileDiffQueries'
 import { useVisibleTabCatchUp, settleCatchUp, type CatchUpLatch } from '../hooks/useVisibleTabCatchUp'
 import type { FileWatchFrame } from '../hooks/useFileWatch'
 import { api } from '../api/client'
-import { downloadFileName } from '../utils/fileReadUrl'
-import { downloadBlob } from '../utils/download'
-import { fetchFileRead, fileReadQueryKey, isPartialRead } from '../utils/fileReadQuery'
+import { downloadFileName, partialDownloadName } from '../utils/fileReadUrl'
+import { saveBlob } from '../utils/download'
+import { fetchFileRead, fileReadQueryKey, partialReadCause, type PartialCause } from '../utils/fileReadQuery'
 import { documentBodyEpochNow } from '../hooks/usePanelTabs'
 import { copyToClipboard } from '../utils/clipboard'
 import { i18nT } from '../i18n/t'
 import type { ReportError } from './useMarkdownPanelFileState'
+import type { FileDiffView } from '../api/fileDiffTypes'
 
 /**
  * `MarkdownPanel`'s two answers about the file behind the buffer.
@@ -28,7 +30,7 @@ import type { ReportError } from './useMarkdownPanelFileState'
  *  `superseded` means a newer read of this panel started before this one
  *  answered, or the panel moved to another path: apply nothing, say nothing. */
 type DiskRead =
-  | { kind: 'ok'; text: string; binary: boolean; partial: boolean }
+  | { kind: 'ok'; text: string; binary: boolean; partial: PartialCause | false }
   /** The file is not on disk (404): a real answer, rendered as the same
    *  placeholder the chip click and the cold-tab hydration show for it. */
   | { kind: 'missing' }
@@ -44,10 +46,10 @@ export const MISSING_FILE_RETRY_MS = 1_000
  *  30 s, not every second, until the tab is hidden or the file is back. */
 export const MISSING_FILE_RETRY_MAX_MS = 30_000
 
-export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveWatch, editing, dirty, dirtyRef, active, qc, onDiskContent, onContentChange, reportActionError }: {
-  filePath: string; content: string; binary?: boolean; partial?: boolean; liveWatch?: boolean
+export function useMarkdownPanelDisk({ filePath, content, binary, partial, placeholder, liveWatch, editing, dirty, dirtyRef, active, qc, onDiskContent, onContentChange, reportActionError }: {
+  filePath: string; content: string; binary?: boolean; partial?: PartialCause | false; placeholder?: boolean; liveWatch?: boolean
   editing: boolean; dirty: boolean; dirtyRef: MutableRefObject<boolean>; active: boolean; qc: QueryClient
-  onDiskContent?: (c: string, binary?: boolean, partial?: boolean) => void
+  onDiskContent?: (c: string, binary?: boolean, partial?: PartialCause | false) => void
   onContentChange: (c: string) => void
   reportActionError: ReportError
 }) {
@@ -57,6 +59,8 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
   contentRef.current = content
   const binaryRef = useRef(!!binary)
   binaryRef.current = !!binary
+  const placeholderRef = useRef(!!placeholder)
+  placeholderRef.current = !!placeholder
   /** Read the file as it is now, with the verdict the read produced.
    *
    * ALWAYS a fresh fetch of the disk. That is the one rule every read of this
@@ -106,7 +110,7 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
       const r = await fetchFileRead(filePath, ac.signal)
       if (ac.signal.aborted || documentBodyEpochNow() !== epoch) return { kind: 'superseded' }
       if (r.ok) {
-        const partial = isPartialRead(r)
+        const partial = partialReadCause(r)
         // A partial buffer's diff is git's patch of the file, and the file can
         // change past the cut while the cut body stays equal. So the patch
         // is owed from this read on; useMarkdownPanelDiff fetches it (see
@@ -137,37 +141,46 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
    *  by any read that finds the file, and by a re-target of the tab. */
   const [missingOnDisk, setMissingOnDisk] = useState(false)
   useEffect(() => { setMissingOnDisk(false) }, [filePath])
-  /** Whether the buffer holds only PART of the file: the read that filled it
-   *  was cut at the gateway's cap or had credentials redacted. The verdict is
-   *  the host's (`partial`), stamped from the read's headers by whichever read
-   *  filled the buffer -- the opening read before this panel mounted as much as
-   *  the panel's own -- and never guessed from the body: a whole file may quote
-   *  the redaction tag, and a guess about it could only be wrong. Such a buffer
-   *  is not the whole file: the banner and the close prompt say so instead of
-   *  calling it the file's remaining contents, and a download of it is named
-   *  `.partial`. That is ALL the verdict changes -- words and a file name. The
-   *  guard, the banner and the exits stand for a partial buffer exactly as for
-   *  a whole one: it is the most of the file that survives. */
-  const partialCopy = !!partial
+  // A file that is gone, or found again, changes its comparison (a deletion, or none any
+  // more). Every read that moves the flag does it through this state, the explicit
+  // Refresh and the retry as well as the catch-up, so the paged summary is marked stale here.
+  const missingSeenRef = useRef(false)
+  useEffect(() => {
+    if (missingSeenRef.current === missingOnDisk) return
+    missingSeenRef.current = missingOnDisk
+    invalidateFileDiffSummaries(qc, filePath)
+  }, [missingOnDisk, qc, filePath])
+  /** Whether the buffer holds only PART of the file, and why: the read that
+   *  filled it was cut at the gateway's cap, had credentials redacted, or was
+   *  not valid UTF-8. The verdict is the host's (`partial`), stamped from the
+   *  read's headers by whichever read filled the buffer -- the opening read
+   *  before this panel mounted as much as the panel's own -- and never guessed
+   *  from the body: a whole file may quote the redaction tag, and a guess about
+   *  it could only be wrong. Such a buffer is not the whole file: the banner and
+   *  the close prompt say so, naming the cause, instead of calling it the
+   *  file's remaining contents, and a download of it carries a
+   *  `.partial` tag before the extension (`notes.partial.md`). That is ALL the
+   *  verdict changes -- words and a file name. The guard, the banner and the
+   *  exits stand for a partial buffer exactly as for a whole one: it is the
+   *  most of the file that survives. */
+  const partialCopy: PartialCause | false = partial || false
   const partialCopyRef = useRef(partialCopy)
   partialCopyRef.current = partialCopy
   /** Whether the buffer IS a copy worth keeping once the file is gone: text the
    *  disk once vouched for. Not the "file not found" sentence the host seeds
-   *  into a tab opened on a path already missing (`openFile`, the cold-tab
-   *  hydration), not a binary tab's empty text buffer, not an empty file --
+   *  into a tab opened on a path already missing (the tab's `placeholder`
+   *  flag), not a binary tab's empty text buffer, not an empty file --
    *  a banner over those would offer to download the placeholder prose, or
    *  nothing, under the file's name. Judged by the buffer, not by whether THIS
    *  panel instance has seen a successful read: a panel remounted after the
    *  side panel was collapsed carries the tab store's copy of a file deleted
    *  meanwhile -- a real last copy with no successful read behind it here. */
   const bufferIsLastCopy = useCallback(() =>
-    !binaryRef.current && contentRef.current !== '' &&
-    contentRef.current !== i18nT('pages.chatPage.file_not_found_on_disk_it_may_have_been_moved_or'), [])
+    !binaryRef.current && !placeholderRef.current && contentRef.current !== '', [])
   /** The banner and the close guard: the file is gone AND the buffer is a copy
    *  worth keeping. Rendered as a banner OVER the document, never in the
    *  buffer: `content` and its saved baseline keep the last text on screen. */
-  const lastCopy = missingOnDisk && !binary && content !== '' &&
-    content !== i18nT('pages.chatPage.file_not_found_on_disk_it_may_have_been_moved_or')
+  const lastCopy = missingOnDisk && !binary && !placeholder && content !== ''
   /** The banner's two exits, on the BUFFER: a gone file has no path to fetch,
    *  so the browser is handed the text on screen, under the file's name. The
    *  copy answers: "Copied" on the button for a moment, or the panel's action
@@ -176,8 +189,12 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
   const downloadLastCopy = useCallback(() => {
     // A partial copy goes out under a name that says so, never under the
     // file's own: with the original gone, that would pass a prefix off as it.
-    downloadBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), downloadFileName(filePath) + (partialCopy ? '.partial' : ''))
-  }, [content, filePath, partialCopy])
+    // The suffix sits before the extension (`notes.partial.md`) so the OS still
+    // reads the file by its real type.
+    // saveBlob rejects only when an in-app browser's hand-off fails.
+    saveBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), partialCopy ? partialDownloadName(filePath) : downloadFileName(filePath))
+      .catch(() => reportActionError(i18nT('components.markdownPanel.download_failed')))
+  }, [content, filePath, partialCopy, reportActionError])
   const [lastCopyCopied, setLastCopyCopied] = useState(false)
   const lastCopyCopiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => () => clearTimeout(lastCopyCopiedTimer.current), [])
@@ -198,7 +215,7 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
 
   /** Apply a disk read to the tab: buffer, saved baseline and verdict together,
    *  with the cache entry dropped. A body landed, so the file is there. */
-  const applyDiskRead = useCallback((disk: { text: string; binary: boolean; partial: boolean }) => {
+  const applyDiskRead = useCallback((disk: { text: string; binary: boolean; partial: PartialCause | false }) => {
     evictFileRead()
     setMissingOnDisk(false)
     if (onDiskContent) onDiskContent(disk.text, disk.binary, disk.partial)
@@ -282,6 +299,11 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
     // buffer is the only place those edits exist.
     if (disk.kind === 'missing') setMissingOnDisk(true)
     else if (disk.kind === 'ok') setMissingOnDisk(false)
+    // The paged diff is computed from the disk, not from this buffer, so a read
+    // that found other bytes (and any binary read, whose bytes no text compare
+    // sees) marks its summary stale, dirty buffer or not. A partial buffer's
+    // writes past the cut reach it through the owed patch (useMarkdownPanelDiff).
+    if (disk.kind === 'ok' && (disk.binary || disk.text !== contentRef.current || disk.binary !== binaryRef.current)) invalidateFileDiffSummaries(qc, filePath)
     if (dirtyRef.current) { catchUpRef.current = 'due'; return disk.kind }
     if (disk.kind === 'failed') {
       settleCatchUp(catchUpRef)
@@ -295,7 +317,7 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
     if (disk.kind === 'ok' && (disk.text !== contentRef.current || disk.binary !== binaryRef.current || disk.partial !== partialCopyRef.current)) applyDiskRead(disk)
     settleCatchUp(catchUpRef)
     return disk.kind
-  }, [applyDiskRead, evictFileRead, readFromDisk, reportActionError, dirtyRef])
+  }, [applyDiskRead, evictFileRead, readFromDisk, reportActionError, dirtyRef, qc, filePath])
   const adoptDiskRef = useRef(adoptDisk)
   adoptDiskRef.current = adoptDisk
 
@@ -431,7 +453,7 @@ export function useMarkdownPanelDisk({ filePath, content, binary, partial, liveW
 }
 
 export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partial, editing, dirty, diffMode, content, initialDiffMode, onDiffModeChange, setDiffMode, diskTickRef, diffStartTickRef, patchOwedTick, qc }: {
-  filePath: string; isRichType: boolean; canTextDiff: boolean; partial?: boolean; editing: boolean; dirty: boolean; diffMode: boolean; content: string
+  filePath: string; isRichType: boolean; canTextDiff: boolean; partial?: PartialCause | false; editing: boolean; dirty: boolean; diffMode: boolean; content: string
   initialDiffMode?: boolean; onDiffModeChange?: (diffMode: boolean) => void; setDiffMode: Dispatch<SetStateAction<boolean>>
   /** The disk hook's read/fetch ordering (see readFromDisk): each diff fetch
    *  records the read tick it started at. */
@@ -456,7 +478,7 @@ export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partia
   // fetches whatever came due while it was off.
   useEffect(() => {
     if (!diffMode || diffChecking || diffStartTickRef.current >= patchOwedTick) return
-    void qc.invalidateQueries({ queryKey: ['file-diff', filePath] })
+    invalidateFileDiffs(qc, filePath)
   }, [diffMode, diffChecking, patchOwedTick, filePath, qc, diffStartTickRef])
   const originalContent = diffData?.original ?? ''
   // `original` has LF line endings only: the gateway reads git's output with
@@ -478,7 +500,22 @@ export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partia
   // count, view) reads it. It stays null until diff data has arrived: a fetch
   // still out or failed must not swap the editor for an empty patch (the diff
   // error notice reports a failure).
-  const gitPatch = partial && !dirty && diffData ? (diffData.diff ?? '') : null
+  // The gateway sends both bodies only while the pair fits the in-panel
+  // renderer; past that it answers `reason: 'too_large'` with no bodies, and a
+  // byte-backed type has no text body at all. Either way the paged view reads
+  // the diff from the gateway (`PagedFileDiff`) in place of the pair. Unsaved
+  // edits are not on disk, so a dirty editor keeps its own view.
+  const tooLarge = diffData?.reason === 'too_large'
+  // A repo whose named driver git must not run has no patch here either; the
+  // paged view names that reason and offers the download.
+  const gatewayOnly = tooLarge || diffData?.reason === 'unsafe_repo_driver'
+  // A side that is not UTF-8 (`lossy`) decodes two different bytes to one
+  // replacement character, so the pair can hide the change git saw; the paged
+  // view draws each such byte as its escape. Its bodies still come, so a dirty
+  // editor keeps them as its baseline.
+  const lossyPair = diffData?.lossy === true
+  const pagedDiff = diffMode && (!canTextDiff || gatewayOnly || lossyPair) && !(editing && dirty)
+  const gitPatch = partial && !dirty && diffData && !gatewayOnly ? (diffData.diff ?? '') : null
   // The backend reports WHY there is nothing to diff against. `not_git` means
   // the file is outside any git work tree, so there is no baseline at all —
   // rendering the diff would present the whole file as added against a
@@ -489,16 +526,43 @@ export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partia
   // refetch (window refocus past staleTime) keeps the cached data while
   // isFetching is true, and collapsing this state mid-refetch would flash the
   // exact all-added rendering this branch exists to suppress.
-  const diffUnavailable = diffMode && (diffData?.status === 'not_git' || diffData?.status === 'error')
+  const diffUnavailable = diffMode && !gatewayOnly && (diffData?.status === 'not_git' || diffData?.status === 'error')
     ? diffData.status as 'not_git' | 'error' : null
+  // The editor's verdict (`onLiveDiffDegraded`), for the file and baseline it
+  // was given; any other file or baseline counts as none.
+  const [liveDiff, setLiveDiff] = useState<{ filePath: string; base: string; swap: boolean } | null>(null)
+  const filePathRef = useRef(filePath)
+  filePathRef.current = filePath
+  const originalContentRef = useRef(originalContent)
+  originalContentRef.current = originalContent
+  const reportLiveDiffDegraded = useCallback((degraded: boolean) => {
+    const path = filePathRef.current
+    const base = originalContentRef.current
+    setLiveDiff(prev => (prev?.filePath === path && prev.base === base && prev.swap === degraded ? prev : { filePath: path, base, swap: degraded }))
+  }, [])
+  // Diff view or editing off ends the session; the next one asks again.
+  const liveDiffSession = diffMode && editing
+  useEffect(() => {
+    if (!liveDiffSession) setLiveDiff(null)
+  }, [liveDiffSession])
+  // Unsaved edits in this session: the reader is typing here, so a later
+  // save never swaps this editor away.
+  useEffect(() => {
+    if (dirty && liveDiff?.swap) setLiveDiff({ ...liveDiff, swap: false })
+  }, [dirty, liveDiff])
+  // An editor that dropped its over-budget live diff shows no change, so a
+  // clean buffer gets the diff view, once the real baseline has arrived.
+  const editorDiffSwap = diffMode && editing && gitPatch == null && !diffUnavailable
+    && diffData != null && !dirty
+    && liveDiff?.filePath === filePath && liveDiff.base === originalContent && liveDiff.swap
   // Diff mode draws the diff view, not the editor: always in the viewer, and
   // in the editor when the diff is git's patch, once it has arrived (and git
-  // could produce one).
-  const diffViewShown = diffMode && (!editing || (gitPatch != null && !diffUnavailable))
+  // could produce one), or when the editor dropped its over-budget live diff.
+  const diffViewShown = pagedDiff || (diffMode && (!editing || (gitPatch != null && !diffUnavailable) || editorDiffSwap))
   // Diff mode on a file identical to its baseline renders an empty canvas in
   // BOTH view and edit modes — show a notice instead. Editing past the
   // baseline (content diverges) flips this off automatically.
-  const zeroDiff = diffMode && !diffChecking && diffData != null && !diffUnavailable
+  const zeroDiff = diffMode && !pagedDiff && !gatewayOnly && !diffChecking && diffData != null && !diffUnavailable
     && (gitPatch != null ? !gitPatch : originalContent === comparedContent)
   // `status` comes from git's diff of the raw file, the patch from the two
   // masked bodies. An empty patch on a `modified` file is a change the patch
@@ -525,6 +589,16 @@ export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partia
   // the lightweight ZeroDiffNotice.
   const diffErrorText = diffUnavailable === 'error' ? diffUnavailableText : null
   const diffNoBaselineText = diffUnavailable === 'not_git' ? diffUnavailableText : null
+  // A dirty editor keeps its own view, but past the pair budget the gateway
+  // sends no baseline: a live diff against '' would draw every line as added
+  // and hide the real deletions. The editor then gets no baseline, and a note.
+  // The same holds for a repo whose named driver git must not run: the note
+  // then gives that reason.
+  const liveDiffTooLarge = diffMode && editing && dirty && gatewayOnly
+  // A refused driver is a failed comparison, which the panel shows as an error.
+  const liveDiffRefused = liveDiffTooLarge && !tooLarge
+  const liveDiffTooLargeText = !liveDiffTooLarge ? null
+    : i18nT(tooLarge ? 'components.markdownPanel.diff_live_too_large' : 'components.largeDiff.reason_unsafe_repo_driver')
   // Auto-open diff mode once for a genuine edit unless this file tab already
   // carries an explicit choice. File-tab metadata survives ChatPage unmounts,
   // so returning to a session restores preview/source instead of re-enabling
@@ -541,11 +615,23 @@ export function useMarkdownPanelDiff({ filePath, isRichType, canTextDiff, partia
     }
     // A rich type opens on its viewer: only an explicit diff request (the
     // working-tree diff tab) shows its text diff.
-    if (!isRichType && diffData.diff && diffData.status === 'modified') {
+    // A pair past the panel's budget carries no patch (`reason: 'too_large'`),
+    // but its `status` is still git's, so a real edit opens in the paged diff.
+    if (!isRichType && (diffData.diff || diffData.reason === 'too_large' || diffData.lossy) && diffData.status === 'modified') {
       setDiffMode(true)
       onDiffModeChange?.(true)
     }
   }, [canTextDiff, isRichType, diffData, filePath, initialDiffMode, onDiffModeChange, setDiffMode])
 
-  return { diffData, diffChecking, diffQueryError, originalContent, comparedContent, gitPatch, diffUnavailable, diffViewShown, zeroDiff, zeroDiffText, diffErrorText, diffNoBaselineText }
+  // The pair on screen is exactly what the gateway reads (HEAD against the
+  // file on disk) when the buffer is whole and saved, so the pair renderer may
+  // hand an over-budget pair to the gateway engine.
+  const gatewayPairPath = !partial && !dirty && diffData != null && !gatewayOnly ? filePath : null
+  // Read by the view as the path to page: null keeps the in-panel pair.
+  const pagedDiffPath = pagedDiff ? filePath : null
+  // A lossy pair opens on the source text: a parsing view (a notebook's cells)
+  // decodes both bytes to one replacement character and would show no change.
+  const pagedDiffView: FileDiffView | undefined = pagedDiff && lossyPair ? 'text' : undefined
+
+  return { diffData, diffChecking, diffQueryError, originalContent, comparedContent, gitPatch, diffUnavailable, diffViewShown, zeroDiff, zeroDiffText, diffErrorText, diffNoBaselineText, liveDiffTooLargeText, liveDiffRefused, reportLiveDiffDegraded, pagedDiffPath, pagedDiffView, gatewayPairPath }
 }

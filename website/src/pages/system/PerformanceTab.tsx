@@ -7,7 +7,8 @@
  */
 import { type CSSProperties, type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { useLocation, useSearchParams } from 'react-router-dom'
+import { Trans } from 'react-i18next'
 import { ChevronRight } from 'lucide-react'
 import { api } from '../../api/client'
 import { Card } from '../../components/ui'
@@ -17,6 +18,7 @@ import { isMetricNumber, metricNumber } from '../../utils/metrics'
 import type { SessionStorageReport, SystemData } from '../../types'
 import type { PlaneState } from '../SystemPage'
 import SessionStorageScreen from './SessionStorageScreen'
+import { RadioChipGroup, radioChip } from '../../components/RadioChipGroup'
 
 type Resource = 'cpu' | 'memory' | 'disk' | 'network'
 
@@ -25,8 +27,15 @@ const HISTORY_LEN = 30
 /** Seconds between samples — must match the query's `refetchInterval` below, and
  *  is what turns a sample count into the window label under each graph. */
 const SAMPLE_INTERVAL_S = 2
+/** The window a full buffer is captioned with ("last 60s"). A hidden browser tab,
+ *  a plane flip or an unreachable gateway takes no samples, so a new sample can
+ *  come this long or longer after the one before it; the readings from before
+ *  such a gap are no part of the window it starts. */
+const HISTORY_WINDOW_MS = HISTORY_LEN * SAMPLE_INTERVAL_S * 1000
 
 interface HistoryPoint {
+  /** `dataUpdatedAt` of the poll the sample came from. */
+  at: number
   cpu: number
   mem: number
   disk: number
@@ -95,14 +104,16 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
   // the same reason the plane itself does.
   const [params, setParams] = useSearchParams()
   const showStorage = params.get('view') === 'storage'
+  // The replace keeps the entry's state, as SystemPage's plane write does.
+  const entryState: unknown = useLocation().state
   const setStorageView = useCallback((on: boolean) => {
     setParams(prev => {
       const next = new URLSearchParams(prev)
       if (on) next.set('view', 'storage')
       else next.delete('view')
       return next
-    }, { replace: true })
-  }, [setParams])
+    }, { replace: true, state: entryState })
+  }, [setParams, entryState])
   const openStorage = useCallback(() => setStorageView(true), [setStorageView])
   const closeStorage = useCallback(() => setStorageView(false), [setStorageView])
   // Restored, not zeroed: see PerformancePlaneState.lastSampleAt.
@@ -145,6 +156,7 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
     const memTotal = metricNumber(data.mem_total_gb)
     const diskTotal = metricNumber(data.disk_total_gb)
     const point: HistoryPoint = {
+      at: dataUpdatedAt,
       cpu: metricNumber(data.cpu_pct),
       mem: memTotal > 0 ? (metricNumber(data.mem_used_gb) / memTotal) * 100 : 0,
       disk: diskTotal > 0 && isMetricNumber(data.disk_free_gb)
@@ -153,8 +165,15 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
       netRx: metricNumber(data.net_rx_kbs),
       netTx: metricNumber(data.net_tx_kbs),
     }
+    // A sample stamped after this one means the clock was set back; it goes. A
+    // whole window since the newest one left means a gap, and the graph starts
+    // again from this sample rather than join readings from before the gap onto
+    // it. Any other sample is appended as before, so a run that is only slower
+    // than one sample per 2s keeps every point it had.
     setHistory(prev => {
-      const next = [...prev, point]
+      const kept = prev.filter(p => p.at <= dataUpdatedAt)
+      const lastAt = kept.length > 0 ? kept[kept.length - 1].at : undefined
+      const next = lastAt !== undefined && dataUpdatedAt - lastAt < HISTORY_WINDOW_MS ? [...kept, point] : [point]
       return next.length > HISTORY_LEN ? next.slice(-HISTORY_LEN) : next
     })
   }, [data, dataUpdatedAt])
@@ -181,15 +200,15 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
           localized label. */}
       <div className="grid gap-4 sm:grid-cols-[196px_minmax(0,1fr)]">
         {/* Left rail — resource selector tiles */}
-        <nav
+        <RadioChipGroup
           className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-col"
-          aria-label={i18nT('pages.performanceTab.resource_nav')}
+          ariaLabel={i18nT('pages.performanceTab.resource_nav')}
         >
           {resources.map(r => (
             <button
               key={r}
               type="button"
-              aria-pressed={selected === r}
+              {...radioChip(selected === r)}
               onClick={() => setSelected(r)}
               className={`text-left rounded-md border px-3 py-2.5 transition-all ${
                 selected === r
@@ -206,7 +225,7 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
               <MiniSparkline history={history} resource={r} />
             </button>
           ))}
-        </nav>
+        </RadioChipGroup>
 
         {/* Right body — graph + stats */}
         <div className="flex flex-col gap-4 min-w-0">
@@ -240,10 +259,14 @@ export default function PerformanceTab({ planeStateRef }: { planeStateRef: Mutab
 
           {/* Machine identity strip */}
           <div className="border-t border-border pt-3 mt-auto flex flex-wrap gap-x-6 gap-y-1 text-[11.5px] text-muted">
-            <span>{i18nT('pages.performanceTab.hostname')}: <strong className="text-text font-mono">{d?.hostname ?? '—'}</strong></span>
-            <span>{i18nT('pages.performanceTab.os')}: <strong className="text-text font-mono">{d?.os ?? '—'}</strong></span>
-            <span>{i18nT('pages.performanceTab.python')}: <strong className="text-text font-mono">{d?.python ?? '—'}</strong></span>
-            <span>{i18nT('pages.performanceTab.working_directory')}: <strong className="text-text font-mono text-[11px] break-all">{d?.cwd ?? '—'}</strong></span>
+            {/* Each row is one message, so the catalog places the colon (CJK writes a
+                full-width one with no space, French a narrow space before it). */}
+            {/* The value is the tag's own child, never a Trans value, so a host string
+                such as a directory named `a<br>b` is shown exactly as written. */}
+            <span><Trans i18nKey="pages.performanceTab.hostname_row" components={{ value: <strong className="text-text font-mono">{d?.hostname ?? '—'}</strong> }} /></span>
+            <span><Trans i18nKey="pages.performanceTab.os_row" components={{ value: <strong className="text-text font-mono">{d?.os ?? '—'}</strong> }} /></span>
+            <span><Trans i18nKey="pages.performanceTab.python_row" components={{ value: <strong className="text-text font-mono">{d?.python ?? '—'}</strong> }} /></span>
+            <span><Trans i18nKey="pages.performanceTab.working_directory_row" components={{ value: <strong className="text-text font-mono text-[11px] break-all">{d?.cwd ?? '—'}</strong> }} /></span>
           </div>
         </div>
       </div>
@@ -279,6 +302,7 @@ function StorageEntryRow({ onOpen }: { onOpen: () => void }) {
         <div className="text-[11px] text-muted mt-0.5">
           {data
             ? i18nT('pages.performanceTab.session_storage_detail', {
+                count: data.total_sessions,
                 sessions: fmtNumber(data.total_sessions),
                 reclaimable: fmtBytes(data.reclaimable_bytes),
               })
@@ -382,11 +406,11 @@ function LargeGraph({ history, resource }: { history: HistoryPoint[]; resource: 
   const caption =
     resource === 'network'
       ? i18nT('pages.performanceTab.graph_scale_network', {
-          max: max.toFixed(1),
-          seconds: String(values.length * SAMPLE_INTERVAL_S),
+          max: fmtUnit(max, 'kilobyte-per-second', { maximumFractionDigits: 1 }),
+          seconds: fmtUnit(values.length * SAMPLE_INTERVAL_S, 'second'),
         })
       : i18nT('pages.performanceTab.graph_scale_percent', {
-          seconds: String(values.length * SAMPLE_INTERVAL_S),
+          seconds: fmtUnit(values.length * SAMPLE_INTERVAL_S, 'second'),
         })
 
   return (

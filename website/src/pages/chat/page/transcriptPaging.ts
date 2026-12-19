@@ -1,71 +1,25 @@
-import { useRef, useEffect, useCallback, useLayoutEffect, useState, type RefObject, type MutableRefObject, type Dispatch, type SetStateAction } from 'react'
+import { useRef, useEffect, useCallback, useLayoutEffect, useMemo, useState, type RefObject, type MutableRefObject, type Dispatch, type SetStateAction } from 'react'
 import { store, type AppDispatch } from '../../../store'
 import type { PinnedPromptState } from '../../../utils/pinnedPrompt'
 import { loadOlderMessages, abortActiveOlderFetch } from '../../../store/chatSlice'
 import type { DisplayItem } from '../types'
-import { EARLIER_BAR_SELECTOR, earlierAffordanceInView, shouldPaginateOlder, OLDER_WALK_MAX_PAGES_PER_INPUT, shouldContinueOlderWalk } from '../pagination'
+import {
+  EARLIER_BAR_SELECTOR, earlierAffordanceInView, inputOnEarlierBar, shouldPaginateOlder, OLDER_WALK_MAX_PAGES_PER_INPUT, shouldContinueOlderWalk, shouldAutoFillOlder,
+  OLDER_TOP_POLL_MS, OLDER_WALK_ACTIVE_MS, OLDER_LANDING_SETTLE_MS, OLDER_FILL_SLACK_PX, REAL_GESTURE_AUTH_MS,
+} from '../pagination'
 import { inspectorOn, devLog } from '../../../dev/scrollInspector'
 import { type SelectionEndpoints, restoreEndpointToTranscript, rowEndpoints, nextRetainedRange } from '../../../utils/selectionRetention'
 import { useVirtualChat } from '../../../hooks/virtualizer/useVirtualChat'
 import { slashRefusal, type RefusedPressAction } from './turnActions'
+import { rowHeightFeatures, ROW_HEIGHT_PRIOR } from '../../../utils/rowHeightFeatures'
+
+// The walk's gates and tunings live in pagination.ts so the pane transcript's
+// walk (chat-core/transcript/useEarlierHistoryWalk) reads the same numbers.
+export { shouldAutoFillOlder } from '../pagination'
 
 /** Min gap between scroll-gesture-driven retries of a failed older-history
  * page. One request per gesture on a dead link, not one per scroll event. */
 const OLDER_RETRY_COOLDOWN_MS = 1500
-
-/** Cadence of the level-triggered top-parked pagination poll. Slow on purpose:
- * it is the backstop that guarantees progress while the reader holds the top,
- * not the fast path (the sentinel/crossing triggers still fire first). */
-const OLDER_TOP_POLL_MS = 700
-
-/**
- * How long after the reader's last scroll the top-of-transcript walk keeps
- * paging. Past this they have stopped climbing, and a page landing then is
- * movement they did not ask for.
- */
-const OLDER_WALK_ACTIVE_MS = 1500
-
-// Idle prefetch: quiet time required before background pages load, and the
-// poll cadence. Quiet > the farm's deep-idle threshold is deliberate — the
-// farm gets first claim on idle time; prefetch only runs once it is caught up.
-// A page may LAND only after the scroller has been still this long: landing
-// compensation writes scrollTop, and mid-momentum writes fight the fling.
-const OLDER_LANDING_SETTLE_MS = 400
-
-/** A transcript at least this much taller than its viewport is scrollable
- *  in earnest: the reader can climb to ask for history, so nothing fetches
- *  it for them. Below it, auto-fill is load-bearing (no scrollbar exists). */
-const OLDER_FILL_SLACK_PX = 120
-
-/** Whether a top-sentinel fire may auto-fetch history for a reader who did
- *  not climb. Exported for tests: this single predicate is what separates
- *  the load-bearing short-transcript fill (no scrollbar exists, so nothing
- *  else CAN load history) from the boot-transient page chain that walked
- *  megabytes over a parked phone after every refresh.
- *
- *  Keyed on INPUT, not on follow: a boot that restores a saved scroll
- *  anchor releases follow before the reader has touched anything, and a
- *  follow-based gate read that as a climbing reader -- the replica probe
- *  showed the walk running at one page per ~8s through that door with
- *  zero input events. Real wheel/touch input is the only signal that a
- *  fetch is reader-initiated; the sole inputless exception is a transcript
- *  too short to scroll, where the fill is load-bearing (no scrollbar
- *  exists, so nothing else could ever load its history). */
-export function shouldAutoFillOlder(g: { scrollHeight: number; clientHeight: number; sawInput: boolean }): boolean {
-  if (g.scrollHeight <= g.clientHeight + OLDER_FILL_SLACK_PX) return true
-  return g.sawInput
-}
-
-/** How long one real gesture authorizes an automatic older-history fetch.
- *
- *  It is a WINDOW and not a latch because the latch was the defect. A landing's
- *  own compensation writes scrollTop, which fires a `scroll` event, so with
- *  permanent authorization the automatic doors ran land -> quiet -> land at a
- *  steady beat over a reader who was not asking for any of it. Only `wheel` and
- *  `touchmove` refresh this stamp, and our own writes produce neither, so the
- *  window ages out on its own: a gesture burst buys a bounded run of pages, not
- *  the rest of the session. */
-const REAL_GESTURE_AUTH_MS = 20000
 
 interface TranscriptScrollRefsOptions {
   activeSlot: string | null
@@ -172,6 +126,8 @@ interface TranscriptPagingOptions {
   prefetchStartIndex: number | undefined
   stableAnchorId: (it: DisplayItem, index: number) => string
   virtualKey: (it: DisplayItem, i: number) => string
+  /** True while a jump to a message is pending: a scroll event then leaves an in-flight older page alone. */
+  jumpWalkingRef?: MutableRefObject<boolean>
 }
 
 /**
@@ -185,7 +141,7 @@ interface TranscriptPagingOptions {
 export function useTranscriptPaging({
   dispatch, activeSlot, slotRunning, slotHasMore, scrollerRef, canMeasure, scrollerWidthBucket, vGetFollowRef, vScrollerElRef, lastRealInputAtRef, sentinelPagesSinceInputRef, walkPagesSinceInputRef,
   walkLastInputAtRef, vScrollToBottomRef, vFarmIsMeasuredRef, earlierBarInViewRef, mountIndexRef, estimateRowTopRef, displayItemsRef, setPinExpanded, setPinned, updatePinnedPrompt, isStreaming,
-  setRefusedPress, renderedDisplayItems, anchorAltId, prefetchStartIndex, stableAnchorId, virtualKey,
+  setRefusedPress, renderedDisplayItems, anchorAltId, prefetchStartIndex, stableAnchorId, virtualKey, jumpWalkingRef,
 }: TranscriptPagingOptions) {
   // (Sticky widget detection removed — widgets now unmount with the
   // window like any other item. See useVirtualChat call below for the
@@ -297,10 +253,19 @@ export function useTranscriptPaging({
    */
   const handleLoadEarlier = useCallback(() => {
     if (store.getState().chat.loadingOlder) return
+    // The reader asked for this one page: it also ends a walk an earlier gesture
+    // started, so a Retry after a failed automatic page brings no pages of its own.
+    walkPagesSinceInputRef.current = OLDER_WALK_MAX_PAGES_PER_INPUT
+    sentinelPagesSinceInputRef.current = OLDER_WALK_MAX_PAGES_PER_INPUT
     if (inspectorOn()) devLog('OLDER', 'manual-bar')
     void dispatch(loadOlderMessages())
-  }, [dispatch])
+  }, [dispatch, walkPagesSinceInputRef, sentinelPagesSinceInputRef])
 
+  // Prices unmeasured rows from their content; one reader per width scope.
+  const rowHeightModel = useMemo(() => {
+    const features = rowHeightFeatures(scrollerWidthBucket)
+    return { features: (it: DisplayItem) => features(it), prior: ROW_HEIGHT_PRIOR }
+  }, [scrollerWidthBucket])
   const virt = useVirtualChat<DisplayItem>({
     items: renderedDisplayItems,
     getKey: virtualKey,
@@ -320,6 +285,7 @@ export function useTranscriptPaging({
     heightScopeKey: `${activeSlot ?? '__no_slot__'}:tables1:w${scrollerWidthBucket}`,
     canMeasure,
     estimatedHeight: 100,
+    rowHeightModel,
     // Overscan tradeoff (experimental):
     //   smaller (3)   → least memory, frequent widget remounts on small scrolls
     //   medium  (12)  → screenful of buffer, ~290MB baseline / 450MB while scrolling
@@ -399,7 +365,10 @@ export function useTranscriptPaging({
     vGetFollowRef.current = virt.getFollow
     vScrollerElRef.current = virt.scrollerRef?.current ?? vScrollerElRef.current
     vScrollToBottomRef.current = virt.scrollToBottom
-    vFarmIsMeasuredRef.current = virt.farmIsMeasured
+    // A row out of the farm's reach is not waited on: the farm will not
+    // measure it until the reader comes near, and it sits far from the top
+    // these doors page at.
+    vFarmIsMeasuredRef.current = (i) => virt.farmIsMeasured(i) || !virt.farmInReach(i)
     earlierBarInViewRef.current = earlierBarInView
     mountIndexRef.current = virt.mountIndex
     estimateRowTopRef.current = virt.estimateRowTop
@@ -411,6 +380,17 @@ export function useTranscriptPaging({
   // Re-read geometry from the committed rows so an incomplete old window cannot
   // leave its banner at rest over a different part of the transcript.
   useLayoutEffect(() => { updatePinnedPrompt() }, [visibleDisplayItems, updatePinnedPrompt])
+
+  // The reader's own input: from the scroller's listeners in the walk effect
+  // below, and from a gesture the pinned prompt card forwards to the
+  // transcript (the card sits beside the scroller, so its wheel and touch
+  // never reach those listeners). A scroll the app writes calls neither.
+  const noteReaderInput = useCallback(() => {
+    walkLastInputAtRef.current = Date.now()
+    walkPagesSinceInputRef.current = 0
+    lastRealInputAtRef.current = Date.now()
+    sentinelPagesSinceInputRef.current = 0
+  }, [walkLastInputAtRef, walkPagesSinceInputRef, lastRealInputAtRef, sentinelPagesSinceInputRef])
 
 
 
@@ -452,12 +432,7 @@ export function useTranscriptPaging({
     // 'it just keeps loading previous after a refresh'. Requiring one real
     // input event this session before any poll-issued fetch turns the walk
     // back into what its own comment promises: reader-initiated.
-    const noteInput = () => {
-      walkLastInputAtRef.current = Date.now()
-      walkPagesSinceInputRef.current = 0
-      lastRealInputAtRef.current = Date.now()
-      sentinelPagesSinceInputRef.current = 0
-    }
+    const noteInput = noteReaderInput
     el?.addEventListener('wheel', noteInput, { passive: true })
     el?.addEventListener('touchmove', noteInput, { passive: true })
     // A wheel and a touch are not the only ways a human scrolls. PgUp/Home/space
@@ -468,8 +443,11 @@ export function useTranscriptPaging({
     // window: writing `scrollTop` fires neither, so an automatic scroll cannot
     // authorize itself. `keydown` is bound to the SCROLLER, not the document, so
     // typing in the composer is not mistaken for an intent to read history.
-    el?.addEventListener('keydown', noteInput, { passive: true })
-    el?.addEventListener('pointerdown', noteInput, { passive: true })
+    // A press of the earlier bar (pointer, Enter, Space) is not climbing: its click
+    // loads the one page asked for (`handleLoadEarlier`).
+    const notePress = (e: Event) => { if (!inputOnEarlierBar(e)) noteInput() }
+    el?.addEventListener('keydown', notePress, { passive: true })
+    el?.addEventListener('pointerdown', notePress, { passive: true })
     // The walk is "in progress" when the newest older-page LANDING postdates
     // the newest user input — regardless of which trigger fired the fetch.
     // (An earlier draft keyed this on the poll's own fires and never engaged:
@@ -486,8 +464,9 @@ export function useTranscriptPaging({
     let lastScrollEvt = 0
     const noteScroll = () => {
       lastScrollEvt = Date.now()
-      // Motion kills any in-flight page: landings commit only while still.
-      abortActiveOlderFetch()
+      // Motion kills any in-flight page: landings commit only while still. A
+      // pending jump scrolls the view itself, so its page stays.
+      if (!jumpWalkingRef?.current) abortActiveOlderFetch()
     }
     el?.addEventListener('scroll', noteScroll, { passive: true })
     const t = setInterval(() => {
@@ -535,7 +514,7 @@ export function useTranscriptPaging({
       // as per-landing twitches at the top). Turn-grouped pages measure in
       // ~1-2s, so the walk's pace barely changes.
       const nRows = displayItemsRef.current.length
-      for (let i = 0; i < nRows; i++) { if (!virt.farmIsMeasured(i)) return }
+      for (let i = 0; i < nRows; i++) { if (!virt.farmIsMeasured(i) && virt.farmInReach(i)) return }
       walkPagesSinceInputRef.current += 1
       if (inspectorOn()) devLog('OLDER', `walk p${walkPagesSinceInputRef.current}`)
       void dispatch(loadOlderMessages())
@@ -545,8 +524,8 @@ export function useTranscriptPaging({
       el?.removeEventListener('scroll', noteScroll)
       el?.removeEventListener('wheel', noteInput)
       el?.removeEventListener('touchmove', noteInput)
-      el?.removeEventListener('keydown', noteInput)
-      el?.removeEventListener('pointerdown', noteInput)
+      el?.removeEventListener('keydown', notePress)
+      el?.removeEventListener('pointerdown', notePress)
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- listeners re-arm on these triggers only; handlers read refs
   }, [slotHasMore, dispatch, virt.scrollerRef])
@@ -616,10 +595,10 @@ export function useTranscriptPaging({
   }, [activeSlot, setPinExpanded, setPinned])
 
   // Stable: setRefusedPress never changes, so the steer callback is not rebuilt.
-  const reportSlashRefusal = useCallback((res: { stage?: 'open' | 'turn' | 'agent'; error?: string }) => {
+  const reportSlashRefusal = useCallback((res: { stage?: 'open' | 'turn' | 'agent' | 'fork'; error?: string }) => {
     setRefusedPress(slashRefusal(res))
   }, [setRefusedPress])
   return {
-    handleLoadEarlier, virt, isAtBottom, visibleDisplayItems, spinnerNearTop, reportSlashRefusal,
+    handleLoadEarlier, virt, isAtBottom, visibleDisplayItems, spinnerNearTop, reportSlashRefusal, noteReaderInput,
   }
 }

@@ -83,14 +83,14 @@ describe('DashboardPreviewPanel', () => {
     expect(await screen.findByTestId('crew-dashboard-frame', undefined, LAZY)).toBeInTheDocument()
   })
 
-  it('a page link names the crewmate by exact name, never by a guessed slug', async () => {
+  it('a page link names the mate by exact name, never by a guessed slug', async () => {
     roster([{ name: 'BI Buddy', slug: 'bi-buddy' }, { name: 'bi buddy 2', slug: 'bi-buddy-2' }])
     const read = vi.spyOn(api, 'memberDashboard').mockResolvedValue(staged())
     renderWithProviders(<DashboardPreviewPanel target={{ kind: 'member-name', member: 'BI Buddy' }} />)
     await waitFor(() => expect(read).toHaveBeenCalledWith('bi-buddy', 'BI Buddy', 'en', true), LAZY)
   })
 
-  it('a page link naming no crewmate shows no page and says so', async () => {
+  it('a page link naming no mate shows no page and says so', async () => {
     roster([{ name: 'Atlas', slug: 'atlas' }])
     const read = vi.spyOn(api, 'memberDashboard').mockResolvedValue(staged())
     renderWithProviders(<DashboardPreviewPanel target={{ kind: 'member-name', member: 'Ghost' }} />)
@@ -141,7 +141,7 @@ describe('DashboardPreviewPanel', () => {
     expect(screen.queryByTestId('dashboard-preview-actions')).toBeNull()
   })
 
-  it('reports a failed roster refresh even over a cached crewmate name', async () => {
+  it('reports a failed roster refresh even over a cached mate name', async () => {
     const members = roster([{ name: 'Atlas', slug: 'atlas' }])
     vi.spyOn(api, 'memberDashboard').mockResolvedValue(staged())
     const { queryClient } = renderWithProviders(<DashboardPreviewPanel target={{ kind: 'member', slug: 'atlas' }} />)
@@ -159,7 +159,7 @@ describe('DashboardPreviewPanel', () => {
     expect(screen.queryByRole('link')).toBeNull()
   })
 
-  it('says the roster read failed instead of claiming no crewmate', async () => {
+  it('says the roster read failed instead of claiming no mate', async () => {
     vi.spyOn(api, 'members').mockRejectedValue(new Error('gateway restarting'))
     const read = vi.spyOn(api, 'memberDashboard').mockResolvedValue(staged())
     renderWithProviders(<DashboardPreviewPanel target={{ kind: 'member', slug: 'atlas' }} />)
@@ -168,6 +168,29 @@ describe('DashboardPreviewPanel', () => {
     expect(read).not.toHaveBeenCalled()
     // No agent hand-off: it navigates away from unsaved side-panel edits.
     expect(screen.queryByRole('button', { name: /agent/i })).toBeNull()
+  })
+
+  // A re-read of a roster that never loaded clears `error` and returns to
+  // pending while it runs (a failed read re-reads every 30s): the notice holds
+  // through it, and goes only once a read succeeds.
+  it('keeps the roster failure notice up while the failed roster re-reads', async () => {
+    const members = vi.spyOn(api, 'members').mockRejectedValue(new Error('gateway restarting'))
+    vi.spyOn(api, 'memberDashboard').mockResolvedValue(staged())
+    const { queryClient } = renderWithProviders(<DashboardPreviewPanel target={{ kind: 'member', slug: 'atlas' }} />)
+    const text = (await screen.findByTestId('dashboard-preview-roster-error', undefined, LAZY)).textContent
+    type Reply = Awaited<ReturnType<typeof api.members>>
+    let answer!: (reply: Reply) => void
+    members.mockReturnValue(new Promise<Reply>(done => { answer = done }))
+    const calls = members.mock.calls.length
+    await act(async () => {
+      void queryClient.refetchQueries({ queryKey: ['kirocrew-agents', 'members-roster'] })
+      await new Promise(done => setTimeout(done, 0))
+    })
+    expect(members).toHaveBeenCalledTimes(calls + 1)
+    expect(queryClient.getQueryState(['kirocrew-agents', 'members-roster'])?.fetchStatus).toBe('fetching')
+    expect(screen.getByTestId('dashboard-preview-roster-error').textContent).toBe(text)
+    await act(async () => { answer({ members: [{ name: 'Atlas', slug: 'atlas' }] as MemberRosterRow[] }) })
+    await waitFor(() => expect(screen.queryByTestId('dashboard-preview-roster-error')).toBeNull(), LAZY)
   })
 
   it('hands an applied or expired preview over to the live page, with one line and no Retry', async () => {
@@ -188,7 +211,7 @@ describe('DashboardPreviewPanel', () => {
     expect(screen.queryByTestId('dashboard-preview-badge')).toBeNull()
   })
 
-  it('a later preview link for the same crewmate puts the open panel back on the staged page', async () => {
+  it('a later preview link for the same mate puts the open panel back on the staged page', async () => {
     roster([{ name: 'Atlas', slug: 'atlas' }])
     let staging = false
     vi.spyOn(api, 'memberDashboard').mockImplementation(async (_s, _m, _l, preview) => {

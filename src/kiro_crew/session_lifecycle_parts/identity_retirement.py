@@ -18,6 +18,7 @@ import asyncio
 from collections.abc import Callable
 from typing import TYPE_CHECKING, AbstractSet, Any
 
+from kiro_crew.kas_record_retirement import shutdown_retiring_unused
 from kiro_crew.kiro_prerequisite import (
     identity_component_dropped,
     identity_park_grace_remaining,
@@ -27,9 +28,51 @@ from kiro_crew.kiro_prerequisite import (
     spawned_under,
 )
 from kiro_crew.metrics.sessions import END_REASON_RETIRED, record_sessions_ended
+from kiro_crew.runtime_ownership import RUNTIME_OWNERSHIP
 
 if TYPE_CHECKING:
     from kiro_crew.session_lifecycle import SessionLifecycleService
+
+
+def holds_kiro_process_of_unknown_account(self: SessionLifecycleService, live: str) -> bool:
+    """Whether a claimable Kiro-backed process has a stamp that proves neither *live* nor
+    another account.
+
+    Such a stamp is, for example, empty, has a store or vault source that is empty on one
+    side only, or has an API key that differs on a child that receives the key. The stamp
+    check acts only on a proven mismatch, and the warm-pool claim already refuses a
+    provider older than the sweep's identity epoch. A busy companion or background runtime
+    is left out because the sweep cannot retire it until it is idle, and it counts again
+    once idle.
+    """
+    owner = self._owner
+
+    def _of_unknown_account(holder: object | None) -> bool:
+        return (
+            holder is not None
+            and self._deps.provider_uses_kiro_identity_store(holder)
+            and not spawned_under(holder, live)
+            and not identity_stamp_mismatch(spawn_identity_of(holder), live)
+        )
+
+    def _provably_busy(runtime: Any) -> bool:
+        try:
+            return bool(runtime.has_active_or_initializing_sessions())
+        except Exception:
+            return False
+
+    for session in tuple(owner._sessions.values()):
+        if not session.retire_on_identity_change and _of_unknown_account(session.provider):
+            return True
+    for runtime in tuple(owner._subagent_runtimes.values()):
+        if _of_unknown_account(runtime) and not _provably_busy(runtime):
+            return True
+    if _of_unknown_account(owner._bg_runtime) and not _provably_busy(owner._bg_runtime):
+        return True
+    for provider in owner.warm_providers():
+        if _of_unknown_account(provider):
+            return True
+    return False
 
 
 async def flag_identity_stamp_mismatches(self: SessionLifecycleService, live: str) -> list[str]:
@@ -65,8 +108,8 @@ async def flag_identity_stamp_mismatches(self: SessionLifecycleService, live: st
     the sweep's own idle-runtime reapers, narrowed by a predicate -- this
     gate never calls ``release_subagent_runtime`` itself, keeping those
     reapers the module's only such path outside the paired parent-end
-    sites. A busy runtime is never killed mid-turn (killing live
-    work is the defect this change exists to remove); instead the reapers
+    sites. A busy runtime is never killed mid-turn, because that would
+    kill live work; instead the reapers
     DISPLACE it out of the claimable slot -- popped from the registry (or
     the ``_bg`` slot) and parked on a drain list -- so a new acquisition
     spawns a replacement under the live account rather than demuxing
@@ -134,7 +177,11 @@ async def flag_identity_stamp_mismatches(self: SessionLifecycleService, live: st
 
 
 async def retire_kiro_identity_sessions(
-    self: SessionLifecycleService, fingerprint: str = "", *, spare_children: bool = False
+    self: SessionLifecycleService,
+    fingerprint: str = "",
+    *,
+    spare_children: bool = False,
+    defer_sessions: bool = False,
 ) -> tuple[list[str], bool]:
     """Retire idle Kiro-backed processes after an identity-store change.
 
@@ -153,6 +200,12 @@ async def retire_kiro_identity_sessions(
     nor counted against completeness -- because retiring it buys nothing
     and costs its in-flight children (see the loop). Empty means the store
     could not be read: nothing is spared (and see the comment at the fence).
+
+    *defer_sessions* marks every Kiro session for its next turn, including live-stamped
+    holders, without cancelling children, closes every Kiro engine process to new chats
+    joining it, and parks every Kiro-backed companion runtime on its drain list, one still
+    starting included, so new work starts a fresh one. A LOGIN/API_KEY priority switch uses
+    it: both credentials remain valid and their combined fingerprint can stay unchanged.
 
     *spare_children* is the per-turn identity-change path opting an idle
     parent with live ``spawn_run`` children OUT of retirement: the sweep
@@ -257,9 +310,9 @@ async def retire_kiro_identity_sessions(
                         sess = owner._sessions[key]
                         if not self._deps.provider_uses_kiro_identity_store(sess.provider):
                             continue
-                        if spawned_under(sess.provider, fingerprint):
+                        if not defer_sessions and spawned_under(sess.provider, fingerprint):
                             continue
-                        if sess.semaphore.locked():
+                        if defer_sessions or sess.semaphore.locked():
                             sess.retire_on_identity_change = True
                             invalidated_keys.append(key)
                             skipped = True
@@ -316,17 +369,25 @@ async def retire_kiro_identity_sessions(
                         del owner._sessions[key]
                         owner._advance_session_generation(key)
                         owner._compact_cooldown_until.pop(key, None)
+                        owner._compact_timeout_backoff.pop(key, None)
                         self._suppress_replay.discard(key)
                         self._origin_links.pop(key, None)
                         self.state.stop_requests.pop(key, None)
                         self._discard_replay_gap(key)
-                        self.state.orphaned_holders.pop(key, None)
+                        # ``orphaned_holders`` is kept, as in ``remove``: a holder an
+                        # earlier reset recorded still owes its late release.
                         retired_keys.append(key)
                         invalidated_keys.append(key)
                         teardown_children_by_key[key] = self._snapshot_parent_children(key)
                         # Do not clear _compact_pending_verdict: the identity
                         # recycle preserves that deferred verdict.
                         doomed.append((key, sess.provider))
+                    if defer_sessions:
+                        # Every Kiro engine process, a founder's too: it publishes inside
+                        # its permit but registers its chat after this scan.
+                        RUNTIME_OWNERSHIP.close_runtimes_to_joins(
+                            self._deps.provider_uses_kiro_identity_store
+                        )
                     # Same lock hold as the removals, not down in the shutdown
                     # loop below: that loop awaits, and a replacement session can
                     # register under a retired key while it does. Recorded as one
@@ -467,11 +528,12 @@ async def retire_kiro_identity_sessions(
                             del owner._sessions[key]
                             owner._advance_session_generation(key)
                             owner._compact_cooldown_until.pop(key, None)
+                            owner._compact_timeout_backoff.pop(key, None)
                             self._suppress_replay.discard(key)
                             self._origin_links.pop(key, None)
                             self.state.stop_requests.pop(key, None)
                             self._discard_replay_gap(key)
-                            self.state.orphaned_holders.pop(key, None)
+                            # ``orphaned_holders`` is kept, as in ``remove``.
                             # Selection only -- the committed fence is already open
                             # (promoted above); re-opening it would discard the
                             # concurrent admissions it carries.
@@ -529,7 +591,9 @@ async def retire_kiro_identity_sessions(
             children = teardown_children_by_key.get(key, ())
             try:
                 try:
-                    await asyncio.shield(provider.shutdown())
+                    await asyncio.shield(
+                        shutdown_retiring_unused(owner._session_map, key, provider)
+                    )
                 finally:
                     # See ``destroy``: a shutdown that raises must not skip
                     # the cancel. Shielded so a cancel of the sweep still
@@ -561,6 +625,19 @@ async def retire_kiro_identity_sessions(
         if pending_cancel is not None:
             raise pending_cancel
 
+    if defer_sessions:
+        # The live-stamp spare below cannot tell a priority switch's two credentials
+        # apart, so park every companion runtime to drain, as its sessions are deferred.
+        # Companions are parked twice: now, so none registered stays claimable while
+        # the waits below suspend, and after them for each start that published meanwhile.
+        await self._retire_kiro_subagent_runtimes(should_retire=lambda _runtime: True)
+        await self._retire_kiro_bg_runtime(should_retire=lambda _runtime: True)
+        # A companion start launched before the switch publishes under its per-parent
+        # lock: wait for each, outside the barrier (a holder may wait for a permit).
+        for lock in list(owner._subagent_runtime_locks.values()):
+            async with lock:
+                pass
+        await self._retire_kiro_subagent_runtimes(should_retire=lambda _runtime: True)
     # Warm-pool policy remains owned by the pool service; route through the
     # facade to retain direct manager monkeypatches and its fill-lock policy.
     if not await owner._retire_kiro_warm_pool():
@@ -800,9 +877,9 @@ async def _retire_kiro_bg_runtime(
             return complete
         if should_retire is None and spawned_under(runtime, live):
             return complete
-        if should_retire is not None and not should_retire(runtime):
-            return complete
         if should_retire is not None:
+            if not should_retire(runtime):
+                return complete
             # Proven wrong-account: free the slot NOW so the next
             # acquisition spawns under the live account, and park the
             # runtime on the existing drain list -- busy or idle alike.

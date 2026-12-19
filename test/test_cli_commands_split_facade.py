@@ -1,9 +1,9 @@
 """``kiro_crew.cli_commands`` keeps the patch seams and the surface the one module had.
 
 ``kiro_crew.cli_commands`` is a mirror facade (:mod:`kiro_crew._facade_mirror`) over the
-``cli_commands_<command>`` owners in its ``_OWNERS``. It keeps the ``tailnet``,
-``telemetry``, ``secrets`` and ``pod`` handlers and its whole import block; callers,
-tests and documents reach every other handler as ``kiro_crew.cli_commands.<name>``.
+``cli_commands_<command>`` owners in its ``_OWNERS``. It keeps its whole import block
+and no handler; callers, tests and documents reach every handler as
+``kiro_crew.cli_commands.<name>``.
 
 ``test/test_facade_mirror_guards.py`` holds every mirrored facade to the shared rules.
 These tests pin what is particular to this one: every name the test trees patch through
@@ -20,9 +20,7 @@ handlers log as, and the moved exception class names, ``kiro_crew.cli_commands``
 from __future__ import annotations
 
 import ast
-import dataclasses
 import functools
-import importlib
 import re
 import sys
 from pathlib import Path
@@ -37,35 +35,34 @@ from kiro_crew import _facade_mirror, cli_commands
 
 pytestmark = pytest.mark.xdist_group(name="tree_scan_cli_commands_split_facade")
 
-FACADE = "kiro_crew.cli_commands"
-OWNERS = tuple(
-    f"kiro_crew.cli_commands_{name}"
-    for name in (
-        "workspace",
-        "memory",
-        "gateway_api",
-        "app",
-        "agent",
-        "cron",
-        "security",
-        "eval",
-        "learn",
-    )
+#: Checks ``test_facade_shared_checks.py`` runs against this module's helpers; each is
+#: the same for every facade, so it is written once there and parametrized per module.
+SHARED_FACADE_CHECKS = (
+    "known_seams",
+    "spelling_cases",
+    "corpus_gate",
+    "reach_routing",
+    "reach_scan_can_fail",
 )
 
+FACADE = "kiro_crew.cli_commands"
+#: The facade's own owner list: every check below runs over each owner it names.
+OWNERS = tuple(cli_commands._OWNERS)
+assert OWNERS, "the facade names no owner"
+
 #: Names the test trees are known to patch through the facade, one or more per kind of
-#: seam: an import only owners read (``sel``, ``CronService``, ``loopback_urlopen``), an
-#: owner helper another owner function calls (``_internal_secret``,
+#: seam: an import only owners read (``sel``, ``CronService``), an
+#: owner helper another owner function calls (``_internal_secret``, ``_gateway_send``,
 #: ``_locked_config_write``, ``_markdown_memory_store``), an owner constant, a module or
-#: class rebound on the module (``importlib``, ``Path``), and names only the facade's own
-#: handlers read (``beacon``, ``_marker_port``). The scan below must find all of them, so
-#: a scanner that stops matching goes red instead of passing over nothing.
+#: class rebound on the module (``importlib``, ``Path``), and names only the telemetry and
+#: tailnet owners read (``beacon``, ``_marker_port``). The scan below must find all of them,
+#: so a scanner that stops matching goes red instead of passing over nothing.
 _KNOWN_SEAMS = frozenset(
     {
         "sel",
         "CronService",
         "config_dir",
-        "loopback_urlopen",
+        "_gateway_send",
         "_internal_secret",
         "_locked_config_write",
         "_markdown_memory_store",
@@ -157,70 +154,52 @@ def patched_names(source: str) -> set[str]:
     return facade_mirror_scan.patched_names(source, {FACADE: FACADE}).get(FACADE, set())
 
 
-# --------------------------------------------------------------------------- #
 # The patch scan
-# --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
-        (
-            "from kiro_crew import cli_commands\n"
-            "def t(monkeypatch):\n    monkeypatch.setattr(cli_commands, 'A', 1)\n",
-            {"A"},
-        ),
-        (
-            "import kiro_crew.cli_commands as cc\n"
-            "from unittest import mock\n"
-            "def t():\n    with mock.patch.object(cc, 'B'):\n        pass\n",
-            {"B"},
-        ),
-        (
-            "from unittest.mock import patch\n"
-            "def t():\n    with patch('kiro_crew.cli_commands.C'):\n        pass\n",
-            {"C"},
-        ),
-        (
-            "def t(monkeypatch):\n    monkeypatch.setattr('kiro_crew.cli_commands.D', 1)\n",
-            {"D"},
-        ),
-        (
-            "from kiro_crew import cli_commands as m\ndef t():\n    m.E = 1\n    del m.F\n",
-            {"E", "F"},
-        ),
-        # An owner is not the facade, even bound under the facade's name.
-        (
-            "from kiro_crew import cli_commands_cron as cli_commands\n"
-            "def t(monkeypatch):\n    monkeypatch.setattr(cli_commands, 'X', 1)\n",
-            set(),
-        ),
-        (
-            "from unittest.mock import patch\n"
-            "def t():\n    with patch('kiro_crew.cli_commands_memory.Y'):\n        pass\n",
-            set(),
-        ),
-        (
-            "from kiro_crew import cli_commands\n"
-            "def t(monkeypatch, name):\n    monkeypatch.setattr(cli_commands, name, 1)\n",
-            set(),
-        ),
-    ],
-    ids=[
-        "monkeypatch-from-import",
-        "patch-object-import-as",
-        "mock-patch-string",
-        "dotted-setattr",
-        "assignment-and-del",
-        "owner-bound-as-facade-name",
-        "owner-string",
-        "name-chosen-at-run-time",
-    ],
-)
-def test_the_patch_scan_reads_every_spelling_and_nothing_else(
-    source: str, expected: set[str]
-) -> None:
-    assert patched_names(source) == expected
+#: Each spelling the patch scan must read, and each it must skip, keyed by case id.
+_SPELLING_CASES = {
+    "monkeypatch-from-import": (
+        "from kiro_crew import cli_commands\n"
+        "def t(monkeypatch):\n    monkeypatch.setattr(cli_commands, 'A', 1)\n",
+        {"A"},
+    ),
+    "patch-object-import-as": (
+        "import kiro_crew.cli_commands as cc\n"
+        "from unittest import mock\n"
+        "def t():\n    with mock.patch.object(cc, 'B'):\n        pass\n",
+        {"B"},
+    ),
+    "mock-patch-string": (
+        "from unittest.mock import patch\n"
+        "def t():\n    with patch('kiro_crew.cli_commands.C'):\n        pass\n",
+        {"C"},
+    ),
+    "dotted-setattr": (
+        "def t(monkeypatch):\n    monkeypatch.setattr('kiro_crew.cli_commands.D', 1)\n",
+        {"D"},
+    ),
+    "assignment-and-del": (
+        "from kiro_crew import cli_commands as m\ndef t():\n    m.E = 1\n    del m.F\n",
+        {"E", "F"},
+    ),
+    # An owner is not the facade, even bound under the facade's name.
+    "owner-bound-as-facade-name": (
+        "from kiro_crew import cli_commands_cron as cli_commands\n"
+        "def t(monkeypatch):\n    monkeypatch.setattr(cli_commands, 'X', 1)\n",
+        set(),
+    ),
+    "owner-string": (
+        "from unittest.mock import patch\n"
+        "def t():\n    with patch('kiro_crew.cli_commands_memory.Y'):\n        pass\n",
+        set(),
+    ),
+    "name-chosen-at-run-time": (
+        "from kiro_crew import cli_commands\n"
+        "def t(monkeypatch, name):\n    monkeypatch.setattr(cli_commands, name, 1)\n",
+        set(),
+    ),
+}
 
 
 def _test_tree_files() -> list[Path]:
@@ -234,17 +213,6 @@ def _test_tree_files() -> list[Path]:
     return out
 
 
-def test_leaf_test_scope_derives_this_file_as_a_corpus_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """It reads the whole test tree, so a leaf-only diff must still run it."""
-    root = source_corpus.repo_root()
-    monkeypatch.syspath_prepend(str(root / "scripts"))
-    leaf_test_scope = importlib.import_module("leaf_test_scope")
-    this_file = Path(__file__).resolve().relative_to(root).as_posix()
-    assert this_file in leaf_test_scope.corpus_gates(root)
-
-
 @functools.lru_cache(maxsize=1)
 def _corpus_patched_names() -> frozenset[str]:
     """Every name the test trees patch through the facade, scanned once per worker."""
@@ -256,14 +224,7 @@ def _corpus_patched_names() -> frozenset[str]:
     return frozenset(found)
 
 
-def test_the_patch_scan_finds_every_known_seam() -> None:
-    """Non-vacuity: a scan that found nothing would pass the reach tests over nothing."""
-    assert sorted(_KNOWN_SEAMS - _corpus_patched_names()) == []
-
-
-# --------------------------------------------------------------------------- #
 # Reach: a patch through the facade lands on every module holding the name
-# --------------------------------------------------------------------------- #
 
 
 def _reach_gaps(names: set[str], index: _facade_mirror.MirrorIndex) -> list[str]:
@@ -274,18 +235,6 @@ def _reach_gaps(names: set[str], index: _facade_mirror.MirrorIndex) -> list[str]
         for module in _family()[1:]
         if name in vars(module) and module.__name__ not in index.holders.get(name, ())
     ]
-
-
-def test_every_scanned_name_is_routed_to_every_owner_holding_it() -> None:
-    assert _reach_gaps(set(_corpus_patched_names()), _index()) == []
-
-
-def test_the_reach_scan_can_fail() -> None:
-    """The routing check reads the index: blind one name and the gap shows."""
-    index = _index()
-    name, holders = next((n, h) for n, h in sorted(index.holders.items()) if h)
-    blind = dataclasses.replace(index, holders={**index.holders, name: ()})
-    assert _reach_gaps({name}, blind) == [f"{owner}.{name}" for owner in holders]
 
 
 def test_a_facade_patch_of_every_scanned_name_reaches_every_module_holding_it() -> None:
@@ -317,9 +266,7 @@ def test_the_mirror_indexes_exactly_the_owners_with_no_exclusion_and_no_forward(
     assert index.divergent() == ()
 
 
-# --------------------------------------------------------------------------- #
 # Layering: owners import the facade never, and other owners only from below
-# --------------------------------------------------------------------------- #
 
 
 def _owner_imports(tree: ast.Module) -> set[str]:
@@ -362,9 +309,7 @@ def test_the_layering_check_can_fail() -> None:
     assert layering_violations(trees) == {OWNERS[0]: sorted({FACADE, OWNERS[1]})}
 
 
-# --------------------------------------------------------------------------- #
 # The frozen import inventory: what F401 would otherwise check
-# --------------------------------------------------------------------------- #
 
 
 def runtime_imports(source: str) -> set[str]:
@@ -420,17 +365,9 @@ def test_the_facade_imports_exactly_its_frozen_inventory() -> None:
 
 
 def test_every_function_local_import_in_the_facade_is_read() -> None:
-    source = _source(cli_commands)
-    tree = ast.parse(source)
-    local = [
-        node
-        for fn in ast.walk(tree)
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for node in ast.walk(fn)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-    ]
-    assert local, "the facade's handlers import nothing locally -- the scan went blind"
-    assert unread_local_imports(source) == []
+    # The facade holds no handler, so it may define no function to scan; the planted
+    # case below runs the same scan over its source plus one function and must fail.
+    assert unread_local_imports(_source(cli_commands)) == []
 
 
 def test_the_local_import_check_reports_a_planted_unread_import() -> None:
@@ -463,9 +400,7 @@ def test_a_star_import_binds_what_the_unsplit_module_bound() -> None:
     assert set(cli_commands.__all__) == public_imports | defined
 
 
-# --------------------------------------------------------------------------- #
 # Static visibility
-# --------------------------------------------------------------------------- #
 
 
 def _statically_bound(tree: ast.Module) -> set[str]:
@@ -493,9 +428,7 @@ def test_every_served_name_is_defined_by_the_owner_serving_it() -> None:
     assert {name: owner for name, owner in exports.items() if name not in defined[owner]} == {}
 
 
-# --------------------------------------------------------------------------- #
 # Names the moved code reports itself under
-# --------------------------------------------------------------------------- #
 
 
 def logger_names(tree: ast.Module) -> list[str]:

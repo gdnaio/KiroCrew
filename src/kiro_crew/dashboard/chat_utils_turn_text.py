@@ -1,8 +1,11 @@
 """What a turn's final text claims, read before the runner decides how the turn ended.
 
 Promise-only closers (a turn that says it will act and then stops), unfinished-progress
-claims, and tool-call markup that leaked into the reply text, each judged with quoted
-code stripped first.
+claims, deferred follow-up promises (a turn that says it will report back later), and
+tool-call markup that leaked into the reply text, each judged with quoted
+code stripped first; and a provider-only weighted-token banner at the head of the reply,
+recognized by its exact grammar and kept visible whenever the evidence the turn can see
+could make it an echo.
 
 Served through :mod:`kiro_crew.dashboard.chat_utils`, which callers and tests import and
 patch; this module never imports it.
@@ -11,10 +14,19 @@ patch; this module never imports it.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from kiro_crew.messaging.renderer import split_options_trailer
 from kiro_crew.messaging.split import FENCE_CLOSE, FENCE_OPEN, iter_fence_lines
+from kiro_crew.sentence_marks import (
+    LATIN_SENTENCE_ENDS,
+    SPACED_SENTENCE_ENDS,
+    SPACELESS_SENTENCE_ENDS,
+)
 from kiro_crew.widget_parse import parse_widgets
+
+#: Every sentence mark, for the character classes below.
+_MARKS = re.escape(LATIN_SENTENCE_ENDS) + SPACED_SENTENCE_ENDS + SPACELESS_SENTENCE_ENDS
 
 # High-confidence "I will do it right now" endings. Kept deliberately NARROW: a
 # broad natural-language detector risks false positives, duplicate writes, and
@@ -32,9 +44,9 @@ from kiro_crew.widget_parse import parse_widgets
 # `i'm going to` form is accepted.
 _PROMISE_NOW_RE = re.compile(
     r"\b(?:i(?:'|’)?ll|i\s+will|let\s+me|i(?:'|’)?m\s+going\s+to)\b"
-    r"[^.!?\n]*?"
+    rf"[^{_MARKS}\n]*?"
     r"\b(?:now|right\s+away|right\s+now|immediately)\b"
-    r"[^.!?\n]*[.!?]?\s*$",
+    rf"[^{_MARKS}\n]*[{_MARKS}]?\s*$",
     re.IGNORECASE,
 )
 # A trailing sentence that is ONLY a promise (no colon-introduced content, no
@@ -126,7 +138,7 @@ _NEGATED_PROMISE_RE = re.compile(
     r"\b(?:not\s+going\s+to|never\s+going\s+to|won(?:'|’)?t|will\s+not"
     r"|i(?:'|’)?ll\s+not|can(?:'|’)?t|cannot|not\s+able\s+to|unable\s+to"
     r"|do(?:es)?n(?:'|’)?t|do(?:es)?\s+not|no\s+longer)\b"
-    r"[^.!?\n]*?"
+    rf"[^{_MARKS}\n]*?"
     r"\b(?:now|right\s+away|right\s+now|immediately)\b",
     re.IGNORECASE,
 )
@@ -138,7 +150,7 @@ _NEGATED_PROMISE_RE = re.compile(
 # terminal promise, leaving the promise-only turn unrecovered (an
 # asymmetric-scope false negative). Splitting on sentence + newline boundaries
 # keeps the reject-bias but only where the promise can actually be.
-_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?\n]+")
+_SENTENCE_BOUNDARY_RE = re.compile(rf"[{_MARKS}\n]+")
 
 # A status update can be accurate while a turn is streaming and become false as
 # soon as that turn returns control. This detector is deliberately notice-only:
@@ -148,18 +160,54 @@ _SENTENCE_BOUNDARY_RE = re.compile(r"[.!?\n]+")
 # reports such as "the subagent is still working" or "the monitor will continue"
 # that really can outlive this turn. A first-person claim that the main agent is
 # running or checking one remains foreground work and is intentionally matched.
+# "I am running on <host>" / "as <user>" says where the agent runs, not that work
+# continues, so ``running`` followed by on/as/under/inside/within is not a claim.
 _UNFINISHED_PROGRESS_RE = re.compile(
-    r"(?:^|[.!?\n]\s*)(?P<claim>(?:next[,:]?\s+)?"
+    rf"(?:^|[{_MARKS}\n]\s*)(?P<claim>(?:next[,:]?\s+)?"
     r"(?:"
     r"(?:i(?:'|’)?m|i\s+am)\s+(?:still\s+)?"
     r"(?:continuing\s+(?:with|to)|proceeding\s+(?:with|to)|working\s+(?:on|through)"
-    r"|running\b|checking\b|validating\b|testing\b|building\b|reviewing\b"
+    r"|running\b(?!\s+(?:on|as|under|inside|within)\b)|checking\b|validating\b|testing\b|building\b|reviewing\b"
     r"|preparing\b|investigating\b)"
     r"|i(?:'|’)?ll\s+(?:keep|continue)\s+"
     r"(?:working|running|checking|validating|testing|building|reviewing|preparing|investigating)\b"
     r"))",
     re.IGNORECASE,
 )
+
+
+def _ascii_digits(text: str) -> bool:
+    """Whether ``text`` is non-empty and made only of the digits 0-9."""
+    return bool(text) and all("0" <= char <= "9" for char in text)
+
+
+def _has_lead_in_colon(text: str) -> bool:
+    """Whether ``text`` has a colon that introduces content after it.
+
+    A colon inside a clock time with two-digit minutes ("15:00"), a
+    ``localhost`` port ("localhost:8080") or a URL scheme ("http://x") is not a
+    lead-in. Any other colon with content after it is, as before
+    ("summary:3 passed", "report:/tmp/x", "step 2:3").
+    """
+    content_end = len(text.rstrip())
+    for index, char in enumerate(text):
+        if index + 1 >= content_end:
+            break
+        if char != ":":
+            continue
+        before = text[index - 1 : index]
+        after = text[index + 1 : index + 4]
+        if before.isalpha() and after[:2] == "//" and after[2:3].strip():
+            continue
+        if _ascii_digits(before) and len(after) >= 2 and _ascii_digits(after[:2]):
+            if not _ascii_digits(after[2:3]):
+                continue
+        if _ascii_digits(after[:1]) and text[max(index - 9, 0) : index].lower() == "localhost":
+            edge = text[index - 10 : index - 9] if index >= 10 else ""
+            if not (edge.isalnum() or edge in ("-", "_")):
+                continue
+        return True
+    return False
 
 
 def _terminal_sentence(text: str) -> str:
@@ -186,7 +234,143 @@ def has_unfinished_progress_claim(final_segment_text: str) -> bool:
     if match is None:
         return False
     claim = terminal[match.start("claim") :]
-    return not bool(re.search(r":\s*\S", claim))
+    return not _has_lead_in_colon(claim)
+
+
+# A DEFERRED follow-up promise: the turn says the agent will come back later
+# ("I'll report back when the build finishes", "I'll let you know once the
+# pipeline is green", "I'll keep an eye on it"). Unlike the immediate promise
+# above, nothing about this is wrong while the turn runs. It becomes false when
+# the turn returns control with nothing set up to wake the agent: no monitor, no
+# scheduled job, no wait, no background run. The session then sits idle until
+# the person writes again, which is the incident this detector exists for.
+# Notice-only, like the progress claim: the turn may have run tools with side
+# effects, so the caller never replays it.
+#
+# The subject must be first person and the commitment future tense. Up to three
+# filler words may sit between them ("I'll then report back", "I will also
+# circle back"), so the follow-up verb is the commitment, not a later clause.
+# The bare verbs watch, monitor and poll are also nouns and objects of other
+# verbs ("I'll set up a monitor", "I'll explain how to poll the API"), so they
+# count only directly after the subject, optionally behind one adverb.
+_DEFERRED_FOLLOWUP_RE = re.compile(
+    r"\b(?:i(?:'|’)?ll|i\s+will|i(?:'|’)?m\s+going\s+to|i\s+am\s+going\s+to)\s+"
+    r"(?:(?:[a-z]+\s+){0,3}?"
+    r"(?:report\s+back|get\s+back\s+to\s+you|let\s+you\s+know|ping\s+you|notify\s+you"
+    r"|update\s+you|follow\s+up|circle\s+back|check\s+back|check\s+in\s+again|come\s+back"
+    r"|keep\s+(?:an\s+)?eye\s+on|keep\s+watching|keep\s+monitoring|keep\s+polling"
+    r"|(?:send|post|give)\s+(?:you\s+)?(?:an?\s+)?(?:update|summary|report|status))"
+    r"|(?:(?:then|also|just|now)\s+)?(?:watch|monitor|poll))\b",
+    re.IGNORECASE,
+)
+# A follow-up that waits on the PERSON needs no wake: their next message is the
+# trigger ("Let me know when you're ready and I'll report back", "Reply here and
+# I'll follow up"). Negations are explicit non-promises.
+_FOLLOWUP_USER_GATED_RE = re.compile(
+    r"\blet\s+me\s+know\b|\btell\s+me\b|\bask\s+me\b|\bping\s+me\b|\bmessage\s+me\b"
+    r"|\bsend\s+(?:me\s+)?(?:a\s+)?message\b|\breply\b|\bwhen\s+you(?:'|’)?re\s+ready\b"
+    r"|\bwhen\s+you\s+are\s+ready\b|\bif\s+you(?:(?:'|’)d|\s+would)?\s+(?:want|like|need|prefer)\b|\bwant\s+me\s+to\b"
+    r"|\bshall\s+i\b|\bshould\s+i\b|\byour\s+(?:approval|go[-\s]?ahead|confirmation)\b"
+    r"|\b(?:not|never|won(?:'|’)?t|can(?:'|’)?t|cannot)\b",
+    re.IGNORECASE,
+)
+#: The tools that leave something behind which wakes this session after the turn
+#: ends. A turn that called any of them made its follow-up real. Matched on the
+#: bare tool name (see :func:`_bare_tool_name`). ``wait`` is deliberately absent:
+#: it blocks inside the turn, so a turn that waited and then promised a later
+#: update still has nothing scheduled. ``spawn_steer`` is absent because it
+#: reaches a child that already exists, which the runtime probe counts.
+WAKE_ARMING_TOOLS: frozenset[str] = frozenset(
+    {
+        "monitor_start",
+        "monitor_watch",
+        "monitor_update",
+        "cron_add",
+        "cron_update",
+        "cron_resume",
+        "cron_trigger",
+        "register_hook",
+        "spawn_run",
+        "spawn_continue",
+        "workflow_run",
+        "workflow_rerun_subtree",
+        "task_run",
+    }
+)
+# Backends spell an MCP tool as ``mcp__<server>__<tool>``, ``<server>/<tool>``,
+# ``@<server>/<tool>`` or ``<server>___<tool>``; the tool is always the last part.
+_TOOL_NAME_SEPARATOR_RE = re.compile(r"_{2,}|/|::")
+
+
+def _bare_tool_name(tool_name: str) -> str:
+    """The tool part of a possibly server-qualified tool name."""
+    return _TOOL_NAME_SEPARATOR_RE.split(tool_name)[-1]
+
+
+#: How many trailing sentences a deferred promise may sit in. The promise is
+#: rarely the very last sentence ("I'll report back when it finishes. The build
+#: is about 20 minutes."), but one buried at the top of a long answer is a plan
+#: the answer went on to fulfil, not the turn's closing commitment.
+_DEFERRED_FOLLOWUP_TAIL_SENTENCES = 2
+
+
+def has_deferred_followup_promise(final_segment_text: str) -> bool:
+    """Return whether a turn's closing sentences promise to follow up LATER.
+
+    The caller supplies only text emitted after the last tool boundary, and must
+    still check that nothing was set up to wake the session
+    (:func:`turn_armed_a_wake` plus any monitor already running) before saying
+    so: this reads the words, not the runtime. Quoted code and an ``[OPTIONS:]``
+    trailer are stripped first, so a pasted transcript or a button label cannot
+    trigger it. A follow-up gated on the person's own next message, and a negated
+    one, are not promises the runtime has to keep.
+    """
+    text, _choices = split_options_trailer(final_segment_text or "", hide_partial=False)
+    text = _strip_quoted_code(text).strip()
+    if not text:
+        return False
+    sentences = [p.strip() for p in _SENTENCE_BOUNDARY_RE.split(text) if p.strip()]
+    for sentence in sentences[-_DEFERRED_FOLLOWUP_TAIL_SENTENCES:]:
+        match = _DEFERRED_FOLLOWUP_RE.search(sentence)
+        if match is None or _FOLLOWUP_USER_GATED_RE.search(sentence):
+            continue
+        # A colon after the promise introduces what it promised, delivered in
+        # the same reply ("I'll give you a summary: the build passed").
+        if _has_lead_in_colon(sentence[match.start() :]):
+            continue
+        return True
+    return False
+
+
+def turn_armed_a_wake(turn_tool_identities: tuple[tuple[str, str, str, bool], ...]) -> bool:
+    """True when any call this turn was a tool that wakes the session later.
+
+    Each identity is ``(tool_call_id, mcp_server_name, tool_name, trusted)``.
+    Fails toward "armed": an identity that is not a well-formed tuple, or that
+    carries no tool name (claude-agent-acp and opencode frames name no tool),
+    counts as a wake, because the only cost of a wrong True is a missing notice,
+    while a wrong False tells the person nothing is scheduled when something is.
+    """
+    for identity in turn_tool_identities:
+        if not isinstance(identity, tuple) or len(identity) < 3:
+            return True
+        tool_name = identity[2]
+        if not isinstance(tool_name, str):
+            return True
+        bare_name = _bare_tool_name(tool_name)
+        if not bare_name or bare_name in WAKE_ARMING_TOOLS:
+            return True
+    return False
+
+
+#: Shown when a turn ends on a deferred follow-up promise and nothing wakes the
+#: session. Says what will NOT happen and what the person can do about it.
+DEFERRED_FOLLOWUP_NOTICE = (
+    "ℹ️ The reply says the agent will follow up later, but this turn set up no "
+    "monitor, scheduled job or background run, and no monitor is running on "
+    "this session — so nothing will wake it to send that update. Send a message "
+    "when you want it, or ask the agent to set up a monitor."
+)
 
 
 def is_promise_only_terminal(final_segment_text: str) -> bool:
@@ -615,3 +799,251 @@ def should_notice_compaction_dropped_leak(
     if stop_reason != end_turn_reason:
         return False
     return prompt_depth == 0
+
+
+# Some model backends occasionally emit their private context-budget reminder as
+# answer text at the end of a long turn. Keep recognition deliberately exact and
+# suppression conservative: ordinary discussion of tokens and quoted/code text
+# survives without provenance. A capacity request the session's own human wrote
+# fails open regardless of request verb or turn kind; typed provider recovery is
+# host-minted provenance.
+# The prefix is recognized at a line break, at end of input, or glued directly to
+# an uppercase letter: the observed provider shapes are a banner-only message and
+# a banner fused to the reply's first word with no separator. A lowercase
+# continuation (``leftover``), punctuation before glued text, and quoted or
+# mid-text mentions are not recognized. Recognition proves only the shape; who
+# authored the bytes is decided by ``classify_provider_budget_banner``.
+# No regex: the banner is the fixed text ``You have <count> weighted tokens left``,
+# compared exactly around one numeric field.
+_PROVIDER_BUDGET_BANNER_HEAD = "You have "
+_PROVIDER_BUDGET_BANNER_TAIL = " weighted tokens left"
+_ASCII_DIGITS = frozenset("0123456789")
+#: The topic words of a model-capacity or token-budget request, compared as whole
+#: words (a two-word entry as two words with one space between). Any text from
+#: the session's own human that names one of them fails open: the banner stays
+#: visible on that turn. A list of question shapes cannot be complete ("how many
+#: tokens are left", "I can still use", "have I got left", "the number of
+#: tokens", "whether I have any tokens left" are a few of the forms a person
+#: uses), and the two mistakes are not symmetric: failing open on a turn that
+#: mentions tokens shows a leaked banner once, which is what every such turn
+#: showed without suppression, while a missed wording deletes an answer the
+#: person asked for. So no verb, subject or question shape is required, and a
+#: message about an API token or a project budget fails open too.
+_PROVIDER_BUDGET_TOPIC_PHRASES = frozenset(
+    {
+        "token",
+        "tokens",
+        "budget",
+        "budgets",
+        "capacity",
+        "quota",
+        "quotas",
+        "allowance",
+        "allowances",
+        "context window",
+        "context windows",
+    }
+)
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _skip_blanks(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
+def _is_banner_count(field: str) -> bool:
+    """A plain ASCII count (``8154``) or one grouped by commas in threes (``8,154``)."""
+    groups = field.split(",")
+    if not all(group and set(group) <= _ASCII_DIGITS for group in groups):
+        return False
+    return len(groups) == 1 or (len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:]))
+
+
+def _banner_end(text: str, pos: int) -> int | None:
+    """Where a banner whose fixed text ends at ``pos`` stops, or None if it is not one.
+
+    It stops before an ASCII uppercase letter glued to it (left in place), or
+    after an optional ``.``/``!``, blanks and either the end of the text or one
+    or more line breaks and the blanks after them.
+    """
+    if pos < len(text) and "A" <= text[pos] <= "Z":
+        return pos
+    if pos < len(text) and text[pos] in ".!":
+        pos += 1
+    pos = _skip_blanks(text, pos)
+    if pos == len(text):
+        return pos
+    after = pos
+    while True:
+        if text.startswith("\r\n", after):
+            after += 2
+        elif text.startswith("\n", after):
+            after += 1
+        else:
+            break
+    return None if after == pos else _skip_blanks(text, after)
+
+
+def strip_provider_budget_banner(text: str) -> tuple[str, bool]:
+    """Remove one leading provider-only weighted-token banner.
+
+    Returns ``(clean_text, removed)``. A leading-only rule is intentional: the
+    provider artifact arrives before answer prose, while the same words later in
+    an answer can be legitimate user-facing discussion. The fixed parts are
+    compared exactly and the count field must be ASCII digits.
+    """
+    source = text or ""
+    start = _skip_blanks(source, 0)
+    if not source.startswith(_PROVIDER_BUDGET_BANNER_HEAD, start):
+        return text, False
+    field_start = start + len(_PROVIDER_BUDGET_BANNER_HEAD)
+    field_end = field_start
+    while field_end < len(source) and (
+        source[field_end] in _ASCII_DIGITS or source[field_end] == ","
+    ):
+        field_end += 1
+    if not _is_banner_count(source[field_start:field_end]):
+        return text, False
+    if not source.startswith(_PROVIDER_BUDGET_BANNER_TAIL, field_end):
+        return text, False
+    end = _banner_end(source, field_end + len(_PROVIDER_BUDGET_BANNER_TAIL))
+    if end is None:
+        return text, False
+    return source[end:], True
+
+
+def mentions_provider_budget(message: str) -> bool:
+    """Return whether the asker's text names tokens, a budget, capacity or a quota.
+
+    Any such mention fails open, with no verb, subject or question shape
+    required: a leaked banner then stays visible on that turn, which is what
+    every such turn shows without suppression, while a missed wording would
+    delete an answer the person asked for. Whitespace is folded before the
+    search so a wrapped or double-spaced message reads the same. Fixed
+    synthetic provider-recovery text never consults this gate.
+    """
+    # Lower-case one character at a time, keeping any character whose lower case
+    # is longer (``İ``), so word boundaries stay where the message has them.
+    folded = "".join(
+        low if len(low := ch.lower()) == 1 else ch for ch in " ".join((message or "").split())
+    )
+    return any(_names_word(folded, phrase) for phrase in _PROVIDER_BUDGET_TOPIC_PHRASES)
+
+
+def _names_word(text: str, phrase: str) -> bool:
+    """Whether ``phrase`` occurs in ``text`` with no word character on either side."""
+    start = text.find(phrase)
+    while start != -1:
+        end = start + len(phrase)
+        if (start == 0 or not _is_word_char(text[start - 1])) and (
+            end == len(text) or not _is_word_char(text[end])
+        ):
+            return True
+        start = text.find(phrase, start + 1)
+    return False
+
+
+def classify_provider_budget_banner(
+    text: str,
+    user_authority: str,
+    *,
+    is_provider_recovery: bool,
+    is_transient_recovery: bool,
+    prior_visible_output: bool,
+    tool_results: Iterable[str] = (),
+    authority_overflowed: bool = False,
+) -> tuple[str, bool]:
+    """Classify one exact leading banner using artifact-specific provenance.
+
+    ``bool`` means the matched prefix is provider metadata. The checks that keep
+    the text visible run before either strip, so they hold on every turn kind:
+    a typed transient retry may legitimately repeat the original answer, a
+    mention of tokens, a budget, capacity or a quota in ``user_authority`` keeps
+    the bytes, and the banner's count, matched as the banner wrote it (the exact
+    run of digits and any commas, a plain substring match -- not regrouped,
+    recased, reworded or translated), in ``user_authority`` itself or in a tool
+    result in ``tool_results`` is evidence the reply repeats text the turn can
+    see. A count in neither is the provider's own
+    figure. When the size bound drops a consumed steer
+    (``authority_overflowed``), the authority cannot prove those keep signals
+    absent -- the dropped text may carry the capacity request or the count -- so
+    the bytes stay visible, exactly as a named topic keeps them. The
+    caller passes as ``user_authority`` the turn's own payload
+    unless it is runner- or app-authored (a payload another session or a
+    scheduled job injected is read like typed text), plus each consumed steer
+    the session's human typed, never a recovery's own continuation text, and as
+    ``tool_results`` the text of every tool result delivered to the model this
+    turn.
+
+    Only then do the strips apply. Typed provider recovery has host-minted
+    ownership and removes the prefix. For an ordinary turn, grammar alone cannot
+    prove authorship: a leading prefix before semantic answer text remains
+    byte-for-byte visible, and a banner-only tail is stripped only after the
+    turn already delivered visible model output. Nothing stripped is deleted:
+    the caller demotes it to a muted notice row
+    (``turn_settle._append_provider_budget_notice``), so no completeness check
+    is needed and a regenerated answer, or an echo whose prompt uses wording
+    this classifier has never seen, loses nothing — it shows as a notice when
+    the keep signals above do not fire.
+    """
+    stripped, matched = strip_provider_budget_banner(text)
+    if not matched:
+        return text, False
+    if is_transient_recovery or mentions_provider_budget(user_authority):
+        return text, False
+    if authority_overflowed:
+        # The size bound on ``user_authority`` dropped a consumed steer, so a
+        # capacity request or the banner's count that steer carried is missing
+        # from it for a reason the text cannot show. A bound bounds only what it
+        # retains: reading a truncated authority as proof the keep signals are
+        # absent would let the bound erase an answer the person asked for. Fail
+        # open and keep the bytes visible, exactly as a named topic does.
+        return text, False
+    # The echo evidence is the banner's count, taken as the banner wrote it.
+    # The human's own words this turn, or a tool result delivered this turn,
+    # that contains that exact run of digits is what a reply in the banner's
+    # shape may be echoing or repeating. A different number, or none, is no
+    # evidence. Nothing stripped is deleted -- the caller demotes it to a
+    # muted notice row -- so a plain match of the count as written is
+    # enough: an echo that regroups or rescripts the digits shows as a notice.
+    banner_prefix = text[: len(text) - len(stripped)]
+    count = "".join(ch for ch in banner_prefix if ch in _ASCII_DIGITS or ch == ",")
+    if count and (count in user_authority or any(count in result for result in tool_results)):
+        return text, False
+    if is_provider_recovery:
+        return stripped, True
+    if prior_visible_output and not stripped:
+        return stripped, True
+    return text, False
+
+
+#: The size bound on ``user_authority``: what the session's own human wrote this
+#: turn (the prompt and every consumed steer). A steer's admission records are
+#: released when it settles, so this copy is the only one left and needs its own
+#: bound. Past it a text is not joined on.
+TURN_EVIDENCE_MAX_CHARS = 1_000_000
+
+
+def extend_user_authority(authority: str, texts: Iterable[str]) -> tuple[str, bool]:
+    """Join *texts* onto *authority* (one per line) while its size bound holds.
+
+    Returns the authority built so far and whether the bound stopped a text from
+    joining. A dropped text is not in the returned authority, so a keep signal it
+    carried -- a capacity request, or the banner's count -- is missing from the
+    authority for a reason the authority itself cannot show. The caller records
+    that overflow on the turn so the banner classifier fails open instead of
+    reading the truncated authority as proof the signal was never there.
+    """
+    for text in texts:
+        if not text:
+            continue
+        joined = f"{authority}\n{text}"
+        if len(joined) > TURN_EVIDENCE_MAX_CHARS:
+            return authority, True
+        authority = joined
+    return authority, False

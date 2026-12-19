@@ -15,7 +15,12 @@ import json
 from typing import Iterable
 
 from kiro_crew.session_directive import MAX_TOOL_RESULT_CHARS
-from kiro_crew.validation_parts.field_engine import FieldSpec, ToolSchema, ValidationError
+from kiro_crew.validation_parts.field_engine import (
+    FieldSpec,
+    ToolSchema,
+    ValidationError,
+    coerce_mcp_tool_args,
+)
 
 # Bounds for the question-card payload, shared by ASK_QUESTION_SCHEMA (agent-facing
 # arg check) and validate_ask_user_question (authoritative payload normalization).
@@ -53,7 +58,7 @@ _ASK_MAX_ANSWER_LEN = (
 #: could go stale before its card was polled again. At 2s an idle card would cost a
 #: request every 2s, 32 requests a second at 64 cards; at 5s it is one request
 #: every 5s. The keepalive between slices still resets the ACP tool-stall
-#: watchdog long before its 600s.
+#: watchdog long before its ``_TOOL_STALL_TIMEOUT`` (720s).
 ASK_WAIT_SLICE_SECS = 5
 
 
@@ -93,7 +98,7 @@ ASK_QUESTION_SCHEMA = ToolSchema(
         # so a caller still passing it gets its card instead of a validation
         # error, while the tool's inputSchema does not advertise it — a knob
         # with no effect should not be offered to a model.
-        FieldSpec("timeout_secs", int, min_val=15, max_val=540),
+        FieldSpec("timeout_secs", int, min_val=15, max_val=540, advertised=False),
     ],
 )
 
@@ -157,12 +162,17 @@ def validate_ask_user_question(raw: object) -> list[dict]:
         if norm in seen_questions:
             raise ValidationError("questions", "duplicate question text is not allowed")
         seen_questions.add(norm)
+        # A runtime that sends boolean arguments as text sends this flag as "false",
+        # and bool("false") is True: read it with the MCP entry's scalar_strings rule.
+        flag = coerce_mcp_tool_args(
+            q, ToolSchema("ask_question", [FieldSpec("multiSelect", bool)]), scalar_strings=True
+        ).get("multiSelect")
         result.append(
             {
                 "question": qt,
                 "header": qh,
                 "options": opts,
-                "multiSelect": bool(q.get("multiSelect")),
+                "multiSelect": bool(flag),
             }
         )
     if not result:

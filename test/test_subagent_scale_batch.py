@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import time
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,6 +27,7 @@ from subagent_scale_helpers import (  # noqa: F401 -- the autouse fixture regist
 
 from kiro_crew.subagent import SubagentInfo, SubagentManager
 from kiro_crew.subagent_scale import SubagentEventCoalescer
+from kiro_crew.testing.wait import await_until
 
 # ``SubagentManager.spawn`` refuses -- registering no task -- while the host
 # looks short of memory, which is the runner's state, not this test's input.
@@ -46,6 +48,17 @@ def _coalescer(active: int, tick: float = 0.02):
         tick_secs=tick,
     )
     return c, all_frames, sub_frames
+
+
+async def _wait_for_tick_flush(c: SubagentEventCoalescer) -> None:
+    """Wait until the coalescer's scheduled tick has run its flush.
+
+    Awaits the tick task itself, so a slow runner waits as long as the flush
+    takes instead of reading the frame lists after a fixed delay.
+    """
+    task = c._tick_task
+    assert task is not None, "no flush tick was scheduled"
+    await await_until(task, what="coalescer flush tick")
 
 
 class TestCoalescer:
@@ -75,13 +88,28 @@ class TestCoalescer:
         c, all_frames, _ = _coalescer(active=50)
         c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 1})
         c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_count": 2})
-        # flake-ok: pre-existing 60 ms wait past the 20 ms flush tick -- moved verbatim; tracked for a de-flake pass
-        # nosemgrep: kirocrew.test-sleep-as-barrier -- pre-existing 60 ms wait past the 20 ms flush tick moved verbatim
-        await asyncio.sleep(0.06)
+        await _wait_for_tick_flush(c)
         ((etype, data),) = all_frames
         entry = data["updates"][0]
         assert entry["tool"] == "Read"
         assert "attempt" not in entry
+
+    @pytest.mark.asyncio
+    async def test_merge_keeps_only_the_later_health_state(self):
+        """Retrying and stalled are one health state: the merged entry
+        carries only the later one, since the frontend applies `attempt` before
+        `stalled` and would show the stall whichever came last."""
+        c, all_frames, _ = _coalescer(active=50)
+        c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 1})
+        c.handle("subagent_stalled", {"id": "a1", "slot": "s", "stalled": True, "idle_secs": 9})
+        c.handle("subagent_stalled", {"id": "a2", "slot": "s", "stalled": True, "idle_secs": 9})
+        c.handle("subagent_retrying", {"id": "a2", "slot": "s", "attempt": 1})
+        await _wait_for_tick_flush(c)
+        ((etype, data),) = all_frames
+        by_id = {u["id"]: u for u in data["updates"]}
+        assert by_id["a1"]["stalled"] is True and "attempt" not in by_id["a1"]
+        assert by_id["a2"]["attempt"] == 1
+        assert "stalled" not in by_id["a2"] and "idle_secs" not in by_id["a2"]
 
     @pytest.mark.asyncio
     async def test_above_threshold_absorbs_and_flushes_one_frame(self):
@@ -100,9 +128,7 @@ class TestCoalescer:
             is True
         )
         assert all_frames == []  # nothing until the tick
-        # flake-ok: pre-existing 60 ms wait past the 20 ms flush tick -- moved verbatim; tracked for a de-flake pass
-        # nosemgrep: kirocrew.test-sleep-as-barrier -- pre-existing 60 ms wait past the 20 ms flush tick moved verbatim
-        await asyncio.sleep(0.06)
+        await _wait_for_tick_flush(c)
         assert len(all_frames) == 1
         etype, data = all_frames[0]
         assert etype == "subagent_batch_update"
@@ -115,9 +141,7 @@ class TestCoalescer:
         c, all_frames, sub_frames = _coalescer(active=50)
         assert c.handle("subagent_chunk", {"id": "a1", "slot": "s", "text": "hello "}) is True
         assert c.handle("subagent_chunk", {"id": "a1", "slot": "s", "text": "world"}) is True
-        # flake-ok: pre-existing 60 ms wait past the 20 ms flush tick -- moved verbatim; tracked for a de-flake pass
-        # nosemgrep: kirocrew.test-sleep-as-barrier -- pre-existing 60 ms wait past the 20 ms flush tick moved verbatim
-        await asyncio.sleep(0.06)
+        await _wait_for_tick_flush(c)
         assert all_frames == []
         assert len(sub_frames) == 1
         etype, data = sub_frames[0]
@@ -137,12 +161,220 @@ class TestCoalescer:
         assert len(sub_frames) == 1 and sub_frames[0][0] == "subagent_batch_chunks"
 
     @pytest.mark.asyncio
+    async def test_recovering_flushes_buffered_state_first(self):
+        """A recovering frame between ticks must reach the client AFTER the
+        agent's older buffered tool update. The other order lets the batch
+        frame's tool field clear the retrying flag the recovering frame set,
+        so a recovering agent shows as working."""
+        c, all_frames, sub_frames = _coalescer(active=50, tick=5.0)
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read"})
+        c.handle("subagent_chunk", {"id": "a1", "slot": "s", "text": "partial"})
+        assert c.handle("subagent_recovering", {"id": "a1", "slot": "s"}) is False
+        # Flushed synchronously at the recovering boundary, before any tick:
+        # the caller forwards the recovering frame only after these.
+        assert [t for t, _ in all_frames] == ["subagent_batch_update"]
+        assert all_frames[0][1]["updates"][0]["tool"] == "Read"
+        assert [t for t, _ in sub_frames] == ["subagent_batch_chunks"]
+        # Nothing stale is left to flush on the next tick.
+        c.close()
+        assert len(all_frames) == 1 and len(sub_frames) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "before",
+        [
+            [("subagent_tool", {"tool": "Read", "tool_count": 3})],
+            [("subagent_tool", {"tool": "Read x", "tool_call_id": "c1", "is_update": True})],
+            [
+                ("subagent_tool", {"tool": "Read", "tool_call_id": "c1"}),
+                ("subagent_tool", {"tool": "Read f.py", "tool_call_id": "c1", "is_update": True}),
+            ],
+            [
+                ("subagent_retrying", {"attempt": 1, "max": 3}),
+                ("subagent_tool", {"tool": "Grep", "tool_count": 4}),
+            ],
+        ],
+        ids=["call", "refinement", "call-then-refinement", "retry-then-call"],
+    )
+    async def test_retrying_flushes_a_buffered_tool_first(self, before):
+        """A retry between ticks must reach the client AFTER the agent's older
+        buffered tool update. The client applies a merged entry's `attempt`
+        before its `tool`, and a tool means work resumed, so one entry holding
+        both shows the agent working through its whole retry backoff."""
+        c, all_frames, _ = _coalescer(active=50, tick=5.0)
+        for etype, extra in before:
+            c.handle(etype, {"id": "a1", "slot": "s", **extra})
+        assert c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 2, "max": 3})
+        # Flushed synchronously at the retry, before any tick.
+        assert [t for t, _ in all_frames] == ["subagent_batch_update"]
+        (entry,) = all_frames[0][1]["updates"]
+        assert entry["tool"] == before[-1][1]["tool"] and "attempt" not in entry
+        c.close()
+        retry = {"id": "a1", "slot": "s", "attempt": 2, "max": 3}
+        assert all_frames[1:] == [("subagent_batch_update", {"updates": [retry]})]
+
+    @pytest.mark.asyncio
+    async def test_a_retry_sends_only_its_own_agents_tool_early(self):
+        """Only the retrying agent's own buffered tool goes out early: another
+        agent's buffered tool, and a retry with no tool before it, wait for the
+        tick and still ride one frame."""
+        c, all_frames, _ = _coalescer(active=50, tick=5.0)
+        c.handle("subagent_tool", {"id": "a2", "slot": "s", "tool": "Write", "tool_count": 1})
+        assert c.handle("subagent_retrying", {"id": "a3", "slot": "s", "attempt": 1, "max": 3})
+        assert all_frames == []
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_count": 2})
+        assert c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 1, "max": 3})
+        c.close()
+        ids = [[u["id"] for u in data["updates"]] for _, data in all_frames]
+        assert ids == [["a1"], ["a2", "a3", "a1"]]
+
+    @pytest.mark.asyncio
+    async def test_no_order_of_an_agents_updates_merges_a_retry_with_a_tool(self):
+        """The client applies an entry's `attempt` before its `tool`, so an entry
+        holding both shows a retrying agent as working. No order of one agent's
+        updates within a tick builds one; each order runs on an agent of its own."""
+        events = [
+            ("subagent_tool", {"tool": "Read", "tool_call_id": "c1"}),
+            ("subagent_tool", {"tool": "Read x", "tool_call_id": "c1", "is_update": True}),
+            ("subagent_retrying", {"attempt": 1, "max": 3}),
+            ("subagent_stalled", {"stalled": True, "idle_secs": 9}),
+            ("subagent_stalled", {"stalled": False}),
+            ("subagent_chunk", {"text": "x"}),
+        ]
+        c, all_frames, _ = _coalescer(active=50, tick=5.0)
+        for n, order in enumerate(itertools.product(events, repeat=4)):
+            for etype, extra in order:
+                c.handle(etype, {"id": f"a{n}", "slot": "s", **extra})
+        c.close()
+        entries = [u for _, data in all_frames for u in data["updates"]]
+        assert entries
+        assert [u for u in entries if "attempt" in u and "tool" in u] == []
+
+    def test_at_the_threshold_a_tool_and_its_retry_pass_through(self):
+        """With as many agents active as the default threshold, nothing is held back."""
+        frames: list[tuple[str, dict]] = []
+        c = SubagentEventCoalescer(
+            lambda t, d: frames.append((t, d)),
+            lambda t, d: frames.append((t, d)),
+            lambda: c._threshold,
+        )
+        assert c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read"}) is False
+        assert c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 1}) is False
+        c.close()
+        assert frames == []
+
+    @pytest.mark.asyncio
     async def test_close_flushes_and_stops(self):
         c, all_frames, _ = _coalescer(active=50, tick=5.0)
         c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read"})
         c.close()
         assert len(all_frames) == 1
         assert c.handle("subagent_tool", {"id": "a2", "slot": "s", "tool": "X"}) is False
+
+
+def _ordered_coalescer(active: list[int], tick: float = 0.02):
+    """A coalescer whose two broadcasts write ONE log, so their order is visible."""
+    sent: list[tuple[str, str, dict]] = []
+    c = SubagentEventCoalescer(
+        lambda t, d: sent.append(("all", t, d)),
+        lambda t, d: sent.append(("subs", t, d)),
+        lambda: active[0],
+        threshold=8,
+        tick_secs=tick,
+    )
+    return c, sent
+
+
+def _tool_result(aid: str, call_id: str, output: str = "ok") -> dict:
+    return {"id": aid, "slot": "s", "tool_call_id": call_id, "output": output}
+
+
+class TestCoalescerHoldsACallResultBehindItsRow:
+    """A ``subagent_tool_result`` decorates the row its id names, and the card drops one
+    naming no row: above the threshold, it waits for the batch update that lists it."""
+
+    @pytest.mark.asyncio
+    async def test_a_result_behind_a_buffered_call_frame_follows_the_batch_update(self):
+        c, sent = _ordered_coalescer([50])
+        call = {"id": "a1", "slot": "s", "tool": "Read", "tool_call_id": "tc-1"}
+        assert c.handle("subagent_tool", call) is True
+        first, second = _tool_result("a1", "tc-1"), _tool_result("a1", "tc-0", "older")
+        assert c.handle("subagent_tool_result", first) is True
+        assert c.handle("subagent_tool_result", second) is True
+        # A run with nothing buffered has no row to wait for: its result passes through.
+        assert c.handle("subagent_tool_result", _tool_result("a2", "tc-9")) is False
+        assert sent == []
+        await _wait_for_tick_flush(c)
+        assert [(to, t) for to, t, _ in sent] == [
+            ("all", "subagent_batch_update"),
+            ("subs", "subagent_tool_result"),
+            ("subs", "subagent_tool_result"),
+        ]
+        assert sent[0][2]["updates"][0]["tool_call_id"] == "tc-1"
+        # Arrival order, each result whole: never merged.
+        assert [d for _, _, d in sent[1:]] == [first, second]
+        c.close()
+        assert len(sent) == 3
+
+    @pytest.mark.asyncio
+    async def test_a_held_result_goes_out_on_close(self):
+        c, sent = _ordered_coalescer([50], tick=5.0)
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_call_id": "c"})
+        c.handle("subagent_tool_result", _tool_result("a1", "c"))
+        c.close()
+        assert [t for _, t, _ in sent] == ["subagent_batch_update", "subagent_tool_result"]
+
+    @pytest.mark.asyncio
+    async def test_dropping_below_the_threshold_sends_held_results_first(self):
+        active = [50]
+        c, sent = _ordered_coalescer(active, tick=5.0)
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_call_id": "c"})
+        held = _tool_result("a1", "c")
+        c.handle("subagent_tool_result", held)
+        active[0] = 8
+        # At or below the threshold a result passes through, after what was held.
+        assert c.handle("subagent_tool_result", _tool_result("a1", "d")) is False
+        # Flushed before the caller forwards the newer result itself.
+        assert [t for _, t, _ in sent] == ["subagent_batch_update", "subagent_tool_result"]
+        assert sent[1][2] == held
+        assert c.handle("subagent_tool_result", _tool_result("a1", "e")) is False
+        assert len(sent) == 2
+        c.close()
+
+    @pytest.mark.asyncio
+    async def test_the_hold_is_bounded_and_drops_the_oldest(self):
+        import kiro_crew.subagent_scale as scale
+
+        _HELD_RESULTS_CAP = getattr(scale, "_HELD_RESULTS_CAP", None)
+        assert isinstance(_HELD_RESULTS_CAP, int), "the coalescer bounds the results it holds"
+        c, sent = _ordered_coalescer([50], tick=5.0)
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_call_id": "c"})
+        for n in range(_HELD_RESULTS_CAP + 2):
+            assert c.handle("subagent_tool_result", _tool_result("a1", f"tc-{n}")) is True
+        c.close()
+        results = [d["tool_call_id"] for _, t, d in sent if t == "subagent_tool_result"]
+        assert results == [f"tc-{n}" for n in range(2, _HELD_RESULTS_CAP + 2)]
+
+    @pytest.mark.asyncio
+    async def test_a_retry_sends_the_row_first_and_its_held_result_with_the_flush(self):
+        c, sent = _ordered_coalescer([50], tick=5.0)
+        c.handle("subagent_tool", {"id": "a1", "slot": "s", "tool": "Read", "tool_call_id": "c"})
+        held = _tool_result("a1", "c")
+        assert c.handle("subagent_tool_result", held) is True
+        assert c.handle("subagent_retrying", {"id": "a1", "slot": "s", "attempt": 1, "max": 3})
+        # The row goes out alone at the retry; the result still waits behind it.
+        assert [(t, d["updates"][0]["tool_call_id"]) for _, t, d in sent] == [
+            ("subagent_batch_update", "c")
+        ]
+        c.close()
+        assert [t for _, t, _ in sent] == [
+            "subagent_batch_update",
+            "subagent_batch_update",
+            "subagent_tool_result",
+        ]
+        (retry,) = sent[1][2]["updates"]
+        assert retry["attempt"] == 1 and "tool" not in retry
+        assert sent[2][2] == held
 
 
 # ── 2. Batch identity ────────────────────────────────────────────────
@@ -184,17 +416,10 @@ class TestBatchIdentity:
         assert mgr.batch_members_pending("") is False
 
     def test_wave_has_live_nested_spawns_detects_member_descendants(self):
-        """A wave member that spawned nested work is DONE (its own turn ended),
-        so batch_members_pending is False and the wave-close digest fires — but
-        a child the member spawned is still running. The nested child mints its
-        OWN batch_id and its parent_session_key is the member's session key
-        (``subagent:<member.id>``), so it counts against neither this wave's
-        total nor batch_members_pending. This is the state where the digest
-        must not claim completion, and this method reports True for it.
+        """A done member's nested child (own batch_id, parent ``subagent:<member.id>``) counts.
 
-        The scope is narrow on purpose: an unrelated sibling wave under the SAME
-        grandparent is NOT a child of this wave's members, so this method
-        reports False for it — a sibling wave cannot hold this digest hostage.
+        The nested child is invisible to batch_members_pending, so this is where the digest
+        must not claim completion. A sibling wave under the same grandparent does not count.
         """
         mgr = SubagentManager(sessions=_mock_sessions(), ctx_builder=_mock_ctx())
         # Wave "wv": both direct members finished.
@@ -592,14 +817,10 @@ class TestBatchIdentity:
 
     @pytest.mark.asyncio
     async def test_rejected_batch_member_announces_terminal_state(self):
-        """A rejected BATCH member must flow through the done callback with
-        its batch identity intact (GPT 5.6 HIGH): counting it as submitted
-        is not enough — when the rejection is the wave's FINAL submission,
-        no later completion event re-evaluates the wave, so without an
-        announce the gateway never runs its batch accounting and every
-        sibling result already held for the digest strands forever. A
-        NON-batch rejection must NOT announce (the caller already gets the
-        error synchronously; injecting a turn would double-report)."""
+        """A rejected batch member is announced with its batch identity; a non-batch one is not.
+
+        If the rejection is the wave's final submission, nothing else re-evaluates the wave
+        and held siblings strand. A non-batch caller already gets the error synchronously."""
         announced: list = []
 
         async def _on_done(info):
@@ -621,14 +842,10 @@ class TestBatchIdentity:
 
     @pytest.mark.asyncio
     async def test_no_approval_rejection_announces_batch_member(self):
-        """The hooks-path 'no approval mechanism' rejection (hooks present,
-        auto_approve_subagent_spawn disabled, no approval callback) is a
-        REGISTERED rejection: the member sits done=True in _agents, so
-        batch_members_pending() counts it as complete — but without an
-        announce the gateway's wave accounting never runs, and a wave whose
-        FINAL member lands here closes with no completion event, stranding
-        every held sibling digest (GPT 5.6 HIGH). It must route through
-        _announce_rejection like the other rejection paths."""
+        """The hooks-path 'no approval mechanism' rejection routes through _announce_rejection.
+
+        The member sits done=True in _agents, so a wave whose final member lands here would
+        otherwise close with no completion event and strand held siblings."""
         announced: list = []
 
         async def _on_done(info):
@@ -669,7 +886,7 @@ class TestBatchIdentity:
         m1 = SubagentInfo(id="m1", task="t", batch_id="wvL", batch_total=3)
         m1.done = True
         mgr._agents = {"m1": m1}
-        assert mgr.batch_members_pending("wvL") is True  # wedged pre-fix
+        assert mgr.batch_members_pending("wvL") is True  # wedged until the loss is recorded
         with patch("kiro_crew.subagent.sel"):
             mgr.record_lost_submission(
                 "wvL", 3, "connection refused", parent_session_key="dashboard:main"

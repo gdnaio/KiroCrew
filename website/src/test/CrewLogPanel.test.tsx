@@ -9,11 +9,12 @@
  * "nothing recorded" apart from "nothing fetched yet".
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { screen, waitFor, fireEvent } from '@testing-library/react'
+import { act, screen, waitFor, fireEvent, within } from '@testing-library/react'
 import { renderWithProviders, createTestStore } from './helpers'
 import { CrewLogTab, CREW_LOG_FOLDS } from '../pages/chat/CrewLogPanel'
 import { api } from '../api/client'
 import { setActiveSlot, setSlotState, sseSubagentPending, syncSlotRunningFromServer } from '../store/chatSlice'
+import { i18nT } from '../i18n/t'
 
 const SLOT = 'chat-1'
 
@@ -244,8 +245,11 @@ describe('CrewLogTab', () => {
     expect(screen.getByText('Messages in this chat are not being saved.')).toBeInTheDocument()
     // A value the gateway does not recognise is said to be one BEFORE it is quoted, so it
     // is not read as the app misspelling a setting.
-    expect(screen.getByText(/^KIROCREW_CREW_LOG has a value that is not recognised, “fasle”/))
+    expect(screen.getByText(/^The gateway does not know the KIROCREW_CREW_LOG value “fasle”/))
       .toBeInTheDocument()
+    // The restart step links to the page that holds the restart button.
+    expect(screen.getByRole('link', { name: i18nT('pages.chat.crewLog.off_restart_link') }))
+      .toHaveAttribute('href', '/settings/about')
     expect(screen.queryByText(/0, false, no, off/)).not.toBeInTheDocument()
     // A warning, not the neutral empty state.
     const notice = screen.getByTestId('crew-log-off')
@@ -318,11 +322,11 @@ describe('CrewLogTab', () => {
 
     // A turn STARTS: the entries that matter have not been appended yet, so a
     // re-read here would spend a request to learn nothing.
-    store.dispatch(syncSlotRunningFromServer({ slot: SLOT, running: true, stopping: false }))
+    act(() => { store.dispatch(syncSlotRunningFromServer({ slot: SLOT, running: true, stopping: false })) })
     await waitFor(() => expect(api.sessionCrewLogProjections).toHaveBeenCalledTimes(1))
 
     // The turn ENDS: fold again.
-    store.dispatch(syncSlotRunningFromServer({ slot: SLOT, running: false, stopping: false }))
+    act(() => { store.dispatch(syncSlotRunningFromServer({ slot: SLOT, running: false, stopping: false })) })
     await waitFor(() => expect(api.sessionCrewLogProjections).toHaveBeenCalledTimes(2))
   })
 
@@ -337,14 +341,14 @@ describe('CrewLogTab', () => {
     renderWithProviders(<CrewLogTab slot={SLOT} />, { store })
     await waitFor(() => expect(api.sessionCrewLogProjections).toHaveBeenCalledTimes(1))
 
-    store.dispatch(setSlotState('streaming'))
+    act(() => { store.dispatch(setSlotState('streaming')) })
     // A subagent is spawned and is still pending when the turn itself finishes.
-    store.dispatch(sseSubagentPending({ slot: SLOT, id: 'sub-1', task: 'a task', approval_id: 'ap-1' }))
+    act(() => { store.dispatch(sseSubagentPending({ slot: SLOT, id: 'sub-1', task: 'a task', approval_id: 'ap-1' })) })
     await waitFor(() => expect(api.sessionCrewLogProjections).toHaveBeenCalledTimes(1))
 
     // The TURN ends. The composer is still busy because the subagent is alive, so
     // this edge is the only thing that can fold the entries the turn just wrote.
-    store.dispatch(setSlotState('idle'))
+    act(() => { store.dispatch(setSlotState('idle')) })
     await waitFor(() => expect(api.sessionCrewLogProjections).toHaveBeenCalledTimes(2))
   })
 
@@ -821,8 +825,18 @@ describe('CrewLogTab', () => {
     fireEvent.click(screen.getByText('Subagents'))
     const all = [...screen.getByText('subagent').closest('table')!.querySelectorAll('tbody tr')]
     const cells = all.filter(tr => tr.querySelectorAll('td').length === 5)[2].querySelectorAll('td')
-    expect(cells[0].getAttribute('title')).toBe('kirocrew-knowledge')
-    expect(cells[1].getAttribute('title')).toBe('a-model')
+    // In the shared bubble, on hover and keyboard focus, never only a native `title`
+    // (the macOS desktop app often does not paint one, and focus never opens it).
+    for (const [cell, full] of [[cells[0], 'kirocrew-knowledge'], [cells[1], 'a-model']] as const) {
+      const line = within(cell).getByText(full)
+      expect(line).toHaveAttribute('title', '')
+      expect(cell.querySelector('[title]:not([title=""])')).toBeNull()
+      expect(cell).not.toHaveAttribute('title')
+      expect(line).toHaveAttribute('tabindex', '0')
+      fireEvent.focus(line)
+      expect(screen.getByRole('tooltip')).toHaveTextContent(full)
+      fireEvent.blur(line)
+    }
   })
 
   it('does not claim nothing was dispatched when only closers reached the log', async () => {
@@ -860,7 +874,7 @@ describe('CrewLogTab', () => {
     // and nothing naming it, and the SINGULAR form is the one this state produces most
     // often -- one lost `subagent/spawned` append is one child.
     expect(screen.getByText(
-      '1 subagent finished with no start in the record, so it has no row here. '
+      '1 subagent with no recorded start is left out of this list. '
       + 'Its credits are in this session\u2019s total.',
     )).toBeInTheDocument()
   })
@@ -882,7 +896,7 @@ describe('CrewLogTab', () => {
     await waitFor(() => expect(screen.getByText('Subagents')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Subagents'))
     expect(screen.getByText(
-      '2 subagents finished with no start in the record, so they have no rows here. '
+      '2 subagents with no recorded start are left out of this list. '
       + 'Their credits are in this session\u2019s total.',
     )).toBeInTheDocument()
   })

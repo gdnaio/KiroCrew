@@ -26,9 +26,10 @@ import platform
 import sys
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Protocol, runtime_checkable
+from typing import Any, Awaitable, Callable, Coroutine, Protocol, runtime_checkable
 
 from kiro_crew import platform_compat, update_ownership
+from kiro_crew.edition_locks import locked_off
 from kiro_crew.gateway_shutdown_budget import (
     UPDATE_INSTALLER_KILL_REAP_SECS,
     UPDATE_INSTALLER_TERM_GRACE_SECS,
@@ -117,22 +118,71 @@ _APPLY_TIMEOUT_SECS = 600
 INSTALLER_TIMEOUT_TERM_GRACE_SECS = 60.0
 
 
-async def _stop_installer(
-    proc: asyncio.subprocess.Process, *, grace: float = UPDATE_INSTALLER_TERM_GRACE_SECS
-) -> None:
+async def _stop_installer(proc: asyncio.subprocess.Process, *, grace: float | None = None) -> None:
     """Stop an in-flight update installer so its own rollback can run.
 
     An installer that replaces the install in place moves the old tree aside
     first and restores it from a TERM trap if it is interrupted. SIGKILL skips
     that trap and leaves no install at all, so the group gets SIGTERM and
     *grace* seconds to finish, then SIGKILL. The cancellation (shutdown) arm of
-    every apply route uses the default; the timeout arm passes
+    every apply route uses the default, :data:`UPDATE_INSTALLER_TERM_GRACE_SECS`
+    read at call time (as :func:`_start_installer` reads it), so this module's
+    binding is the one seam for it; the timeout arm passes
     :data:`INSTALLER_TIMEOUT_TERM_GRACE_SECS`. The check command keeps
     :func:`_kill_and_reap`, since it changes nothing.
     """
+    if grace is None:
+        grace = UPDATE_INSTALLER_TERM_GRACE_SECS
     await platform_compat.terminate_and_reap(
         proc, grace=grace, reap_timeout=UPDATE_INSTALLER_KILL_REAP_SECS
     )
+
+
+async def _start_installer(
+    spawn: Coroutine[Any, Any, asyncio.subprocess.Process],
+    *,
+    stop: Callable[[asyncio.subprocess.Process], Awaitable[None]] | None = None,
+) -> asyncio.subprocess.Process:
+    """Start an update child so a cancel that lands during the start still stops it.
+
+    The stop is :func:`_stop_installer`'s graceful TERM, or *stop* for a child with
+    no TERM trap to honour.
+    """
+    start = asyncio.ensure_future(spawn)
+    try:
+        return await asyncio.shield(start)
+    except asyncio.CancelledError:
+        if start.done() and start.cancelled():
+            raise
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + UPDATE_INSTALLER_TERM_GRACE_SECS
+    while not start.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            start.cancel()
+            logger.warning("Update: cancelled while the update child was still starting")
+            raise asyncio.CancelledError
+        try:
+            await asyncio.wait({start}, timeout=remaining)
+        except asyncio.CancelledError:
+            pass
+    if start.cancelled():
+        raise asyncio.CancelledError
+    error = start.exception()
+    if error is not None:
+        logger.warning("Update: cancelled; the update child failed to start: %s", error)
+        raise asyncio.CancelledError
+    if stop is not None:
+        await stop(start.result())
+        raise asyncio.CancelledError
+    grace = max(0.0, deadline - loop.time())
+    if grace == 0.0:
+        logger.warning(
+            "CommandProvider.apply: cancelled; the update child finished starting after "
+            "the TERM grace ran out, so it is killed without a graceful stop"
+        )
+    await _stop_installer(start.result(), grace=grace)
+    raise asyncio.CancelledError
 
 
 @dataclass(frozen=True)
@@ -210,6 +260,16 @@ def _current_platform_key() -> str:
     return f"{sys.platform}-{normalized}"
 
 
+#: ``CommandProvider.check()``'s error on a platform that refuses every update
+#: command. Nothing ran, so callers report a deferral, not a failed check.
+ERR_REFUSED_ON_PLATFORM = "update commands do not run on Windows"
+
+
+def commands_refused_here() -> bool:
+    """True on Windows, where every update command is refused (:func:`_shell_exec_args`)."""
+    return sys.platform == "win32"
+
+
 def _shell_exec_args(command: str) -> list[str] | None:
     """Return the argv for running *command* in the platform's shell, or None.
 
@@ -237,7 +297,7 @@ def _shell_exec_args(command: str) -> list[str] | None:
     must not rely on a lookup an agent can influence, so the Windows lane stays
     closed until it has a trusted lookup and a trusted working directory.
     """
-    if sys.platform == "win32":
+    if commands_refused_here():
         return None
     shell = trusted_system_bin("sh")
     return [shell, "-c", command] if shell else None
@@ -391,10 +451,14 @@ class CommandProvider:
         """Run check_command. Exit 0 + non-empty stdout version = available."""
         cmd = self._resolve_command("check_command")
         if not cmd:
-            return UpdateCheckResult(error="no check_command configured")
+            refused = commands_refused_here()
+            reason = ERR_REFUSED_ON_PLATFORM if refused else "no check_command configured"
+            return UpdateCheckResult(error=reason)
 
         argv = _shell_exec_args(cmd)
         if argv is None:
+            if commands_refused_here():
+                return UpdateCheckResult(error=ERR_REFUSED_ON_PLATFORM)
             return UpdateCheckResult(error="no trusted shell found")
         env = _trusted_path_env()
         if env is None:
@@ -461,7 +525,9 @@ class CommandProvider:
 
         argv = _shell_exec_args(cmd)
         if argv is None:
-            logger.error("CommandProvider.apply: no trusted shell found — refusing to run")
+            refused = commands_refused_here()
+            reason = ERR_REFUSED_ON_PLATFORM if refused else "no trusted shell found"
+            logger.error("CommandProvider.apply: %s — refusing to run", reason)
             return False
         env = _trusted_path_env()
         if env is None:
@@ -471,19 +537,21 @@ class CommandProvider:
         logger.info("CommandProvider.apply: running apply command")
         proc: asyncio.subprocess.Process | None = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                # Own session so the whole pipeline is one killable group and
-                # cannot signal back into the gateway's group.
-                start_new_session=IS_POSIX,
-                # Root, not the gateway's cwd: a relative command word
-                # (``./update.sh``) would otherwise resolve inside whatever
-                # directory the gateway was launched from, which can be an
-                # agent-writable checkout. Operator commands name absolute paths.
-                cwd="/",
+            proc = await _start_installer(
+                asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    # Own session so the whole pipeline is one killable group and
+                    # cannot signal back into the gateway's group.
+                    start_new_session=IS_POSIX,
+                    # Root, not the gateway's cwd: a relative command word
+                    # (``./update.sh``) would otherwise resolve inside whatever
+                    # directory the gateway was launched from, which can be an
+                    # agent-writable checkout. Operator commands name absolute paths.
+                    cwd="/",
+                )
             )
             _stdout, stderr = await _read_bounded_output(
                 proc, timeout=_APPLY_TIMEOUT_SECS, want_stdout=False
@@ -574,7 +642,13 @@ def resolve_provider() -> CommandProvider | None:
     or an ``apply_command`` (top-level or per-platform), a
     :class:`CommandProvider` is returned; otherwise ``None`` — the ungoverned
     default, where the gateway keeps its built-in update behaviour.
+
+    Always ``None`` in an LTS build: managed update commands are off there
+    whatever the policy pins (RFC LTS edition, Red "Managed update
+    commands").
     """
+    if locked_off():
+        return None
     try:
         from kiro_crew.platform.governance import active_update_pins
 
@@ -608,10 +682,12 @@ def resolve_provider() -> CommandProvider | None:
 
 
 __all__ = [
+    "ERR_REFUSED_ON_PLATFORM",
     "UpdateCheckResult",
     "UpdateProvider",
     "CommandProvider",
     "apply_policy_update",
+    "commands_refused_here",
     "resolve_provider",
     "_current_platform_key",
     "_kill_and_reap",

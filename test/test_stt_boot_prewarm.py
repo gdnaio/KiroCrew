@@ -37,6 +37,7 @@ def warm(monkeypatch: pytest.MonkeyPatch):
     cfg.stt.language_code = "zh-CN"
     cfg.stt.idle_evict_secs = 600
     cfg.stt.timeout_secs = 300
+    cfg.stt.threads = 64
     monkeypatch.setattr(server_mod.KiroCrewConfig, "load", staticmethod(lambda: cfg))
 
     engine_stub = MagicMock()
@@ -50,7 +51,7 @@ def warm(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(server_mod, "_import_stt_engine", _import)
     # Pinned so the memory gate is deterministic rather than a property of whatever
     # host runs the suite. Generous by default; the gate's own cases override it.
-    monkeypatch.setattr("kiro_crew.subagent._available_memory_gb", lambda: 62.5)
+    monkeypatch.setattr("kiro_crew.subagent._gateway_available_memory_gb", lambda: 62.5)
     return cfg, calls
 
 
@@ -112,7 +113,7 @@ class TestTheBootPrewarmWarms:
         cfg, calls = warm
         _patch_stt(monkeypatch, calls, present=True)
         await server_mod._stt_startup_prewarm()
-        assert calls["bounds"] == [{"idle_evict_secs": 600, "timeout_secs": 300}]
+        assert calls["bounds"] == [{"idle_evict_secs": 600, "timeout_secs": 300, "threads": 64}]
 
 
 class TestTheBootPrewarmRefrains:
@@ -179,7 +180,7 @@ class TestTheBootPrewarmRefrains:
         _patch_stt(monkeypatch, calls, present=True)
         # The reviewer's actual case: the 1.6 GB model on a machine with 2 GB free.
         cfg.stt.model = "large-v3-turbo"
-        monkeypatch.setattr("kiro_crew.subagent._available_memory_gb", lambda: 1.95)
+        monkeypatch.setattr("kiro_crew.subagent._gateway_available_memory_gb", lambda: 1.95)
         await server_mod._stt_startup_prewarm()
         assert calls["prewarm"] == []
 
@@ -192,7 +193,7 @@ class TestTheBootPrewarmRefrains:
         ``/proc/meminfo`` reports the HOST inside a memory-capped container, so a
         1.6 GB model clears a host-wide check and is then OOM-killed against the
         cgroup limit -- and since this runs on every boot, that is a crash loop no
-        config change escapes. So the gate asks ``subagent._available_memory_gb``,
+        config change escapes. So the gate asks ``subagent._gateway_available_memory_gb``,
         which takes the minimum of the host reading and the tightest visible cgroup
         headroom. Here the host says 64 GB and the cgroup says 1 GB: no warm.
         """
@@ -202,7 +203,7 @@ class TestTheBootPrewarmRefrains:
         _patch_stt(monkeypatch, calls, present=True)
         cfg.stt.model = "large-v3-turbo"
         monkeypatch.setattr(server_mod.platform_compat, "host_available_mib", lambda: 64_000)
-        monkeypatch.setattr("kiro_crew.subagent._available_memory_gb", lambda: 1.0)
+        monkeypatch.setattr("kiro_crew.subagent._gateway_available_memory_gb", lambda: 1.0)
         await server_mod._stt_startup_prewarm()
         assert calls["prewarm"] == []
 
@@ -218,7 +219,7 @@ class TestTheBootPrewarmRefrains:
         import kiro_crew.dashboard.server as server_mod
 
         _patch_stt(monkeypatch, calls, present=True)
-        monkeypatch.setattr("kiro_crew.subagent._available_memory_gb", lambda: -1.0)
+        monkeypatch.setattr("kiro_crew.subagent._gateway_available_memory_gb", lambda: -1.0)
         await server_mod._stt_startup_prewarm()
         assert calls["prewarm"] == []
 

@@ -359,10 +359,9 @@ def _safe_error(exc: BaseException) -> str:
     outbound error runs BOTH passes: credentials, then exfiltration URLs.
     Same chain the deploy handlers apply at their own boundary.
     """
-    from kiro_crew.security import redact_credentials, redact_exfiltration_urls
+    from kiro_crew.security import redact
 
-    text, _ = redact_credentials(str(exc))
-    text, _ = redact_exfiltration_urls(text)
+    text = redact(str(exc))
     return text
 
 
@@ -547,7 +546,7 @@ async def _resolve_target(account: str) -> tuple[str, str, str] | web.Response:
     QUERY parameter, not by path segment, and a second copy of this resolution
     is how one route ends up without the live re-probe.
     """
-    if not (account.isdigit() and len(account) == 12):
+    if not (account.isascii() and account.isdigit() and len(account) == 12):
         return _bad_request("account must be a 12-digit id", "invalid_account")
     resolved = await accounts_mod.resolve_account_profile(account)
     if resolved is None:

@@ -1,7 +1,8 @@
 // Auto-Improvement — dashboard page (/auto-improvement).
 //
-// Measures a GitHub repository before it changes it: the ruler is calibrated and
-// proved first, then keep-or-revert cycles draft survivors as DRAFT pull requests.
+// Measures a GitHub or GitLab repository before it changes it: the ruler is
+// calibrated and proved first, then keep-or-revert cycles draft survivors as
+// DRAFT pull/merge requests.
 // This page is the read + discuss surface over that: ruler trust state, the
 // findings ledger, and live PR status pulled through the gateway's own provider.
 //
@@ -9,7 +10,7 @@
 // lib/agentSession.ts) — a repeat click returns to the same conversation instead
 // of starting a new one, which is the main upgrade over the app this was ported
 // from.
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Brain,
@@ -25,6 +26,8 @@ import {
 } from 'lucide-react'
 
 import Clickable from '../../components/Clickable'
+import ErrorNotice from '../../components/ErrorNotice'
+import { useConfirm } from '../../components/ConfirmDialog'
 import { Badge, Card, CardTitle, StatCard } from '../../components/ui'
 import { i18nT } from '../../i18n/t'
 
@@ -53,6 +56,14 @@ interface Finding {
   pr?: string
   cr?: string
   ts?: string
+}
+
+interface CommitTarget {
+  fp: string
+  repo: unknown
+  url: unknown
+  clone: unknown
+  branch: unknown
 }
 
 interface PrStatus {
@@ -112,18 +123,51 @@ const COMMITTED_STATUS = 'committed'
 /** A short commit sha, as the direct-commit path records it in the ledger's `cr`. */
 const SHA_RE = /^[0-9a-f]{7,40}$/i
 
-/** The GitHub URL for a committed finding's sha, or null when we cannot build one.
+/** `path` without one trailing `.git`. */
+function stripGitSuffix(path: string): string {
+  return path.endsWith('.git') ? path.slice(0, -'.git'.length) : path
+}
+
+/** The code-host URL for a committed finding's sha, or null when we cannot build one.
  *
  *  The direct-commit path stores a bare sha (e.g. `1537c449`) rather than a url, so
  *  the generic `prUrlOf` — which only accepts `http…` — rendered NOTHING for a
- *  committed finding and the row instead showed a re-commit button. `repo` is the
- *  `owner/name` display string the config already carries. */
-function commitUrlOf(finding: Finding, repo: string): string | null {
+ *  committed finding and the row instead showed a re-commit button. The web base is
+ *  derived from the CONFIGURED `target_url` (the validated https URL setup persisted)
+ *  rather than a hardcoded host: GitHub takes `/commit/<sha>`, GitLab takes
+ *  `/-/commit/<sha>`. Exported for tests. */
+export function commitUrlOf(finding: Finding, targetUrl: string): string | null {
   const sha = (finding.pr || finding.cr || '').trim()
   if (!SHA_RE.test(sha)) return null
-  // Only build a url for an `owner/name` we recognize; never guess a host.
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null
-  return `https://github.com/${repo}/commit/${sha}`
+  // Only build a url from the configured target; never guess a host. When the
+  // config has not loaded or holds something unparseable, render no link.
+  let base: URL
+  try {
+    base = new URL(targetUrl)
+  } catch {
+    return null
+  }
+  if (base.protocol !== 'https:') return null
+  // Normalize the repo path: setup stores the URL as pasted, so it may carry a
+  // `.git` suffix or a trailing slash that a web commit URL must not repeat.
+  // Setup also accepts a deep link (`/o/r/tree/main`, `/g/p/-/tree/main`) and
+  // validates only the project part, so the link is cut back to that part below.
+  let raw = base.pathname.split('/-/')[0]
+  while (raw.endsWith('/')) raw = raw.slice(0, -1)
+  raw = stripGitSuffix(raw)
+  if (!raw || raw === '/') return null
+  // Setup accepts github.com (with or without `www.`) as the one GitHub host; every
+  // other allowed host is a GitLab (gitlab.com or a configured self-hosted instance),
+  // whose web path is `/-/commit/`.
+  const host = base.hostname.startsWith('www.') ? base.hostname.slice('www.'.length) : base.hostname
+  const isGitHub = host === 'github.com'
+  const infix = isGitHub ? '/commit/' : '/-/commit/'
+  // A GitHub project is exactly `owner/repo`; a GitLab one is the whole path before `/-/`.
+  const path = isGitHub
+    ? stripGitSuffix(`/${raw.split('/').filter(Boolean).slice(0, 2).join('/')}`)
+    : raw
+  if (isGitHub && path.split('/').length < 3) return null
+  return `${base.origin}${path}${infix}${sha}`
 }
 
 /** Map a watcher verdict onto the shared badge vocabulary. */
@@ -161,9 +205,17 @@ function statusVariant(status: string): 'ok' | 'err' | 'warn' | 'muted' {
   return 'muted'
 }
 
+/** The notice's title for a Discuss that could not start its chat. Left out when the
+ *  message already opens with it (a refused first turn reads "Could not start a new
+ *  session (reason)"), so the notice never says it twice. */
+function startFailureTitle(message?: string): string | undefined {
+  const title = i18nT('pages.chatPage.could_not_start_a_new_session')
+  return message?.startsWith(title) ? undefined : title
+}
+
 function PrRow({ finding, repo }: { finding: Finding; repo: string }) {
   const url = prUrlOf(finding)
-  const { openSession, busy } = useAgentSession()
+  const { openSession, busy, error: sessionError, dismissError } = useAgentSession()
   // Only poll a row that actually has a pull request; a queued finding has
   // nothing to fetch and would burn a request per refresh interval.
   const { data, refetch, isFetching } = useQuery({
@@ -241,13 +293,25 @@ function PrRow({ finding, repo }: { finding: Finding; repo: string }) {
             <MessageSquare className={`lucide-inline ${busy ? 'opacity-50' : ''}`} size={14} />
           </Clickable>
         </div>
+        {/* No hand-off: the setup panel above holds an unsaved repository URL,
+            and the hand-off navigates to /chat, which would drop it. */}
+        <ErrorNotice
+          variant="inline"
+          message={sessionError?.message}
+          title={startFailureTitle(sessionError?.message)}
+          onDismiss={dismissError}
+        />
       </td>
     </tr>
   )
 }
 
 export default function AutoImprovementPage() {
-  const { openSession } = useAgentSession()
+  const { confirm, confirmDialog } = useConfirm()
+  const committing = useRef(false)
+  // The ruler and the findings share one session hook, so its error is shown only
+  // beside the button whose open failed (`errorFor`), never at another subject.
+  const { openSession, error: sessionError, errorFor, dismissError } = useAgentSession()
   // Fingerprint of the finding whose evidence panel is open, or null. One at a
   // time: each panel fetches its own detail, and the interesting comparison is
   // between a finding and the code, not between two findings.
@@ -270,6 +334,9 @@ export default function AutoImprovementPage() {
   const qc = useQueryClient()
   const findings = findingsResp?.findings ?? []
   const repo = String(config?.target_display || config?.target_url || 'repository')
+  // The validated https URL setup persisted; commit links are derived from it so
+  // the page never guesses a host (see commitUrlOf).
+  const targetUrl = String(config?.target_url || '')
   // The branch this run's findings belong to. Shown so it is always clear WHICH
   // repository+branch the list is scoped to — the findings set changes when
   // either does.
@@ -287,8 +354,14 @@ export default function AutoImprovementPage() {
   // `onSuccess`, the pulse stopped, and the operator saw no change and no reason. Throwing
   // routes it to `commitFinding.error`, which the row renders. Raised by the UX review.
   const commitFinding = useMutation({
-    mutationFn: async (fp: string) => {
-      const res = await fetch(`${API}/findings/${encodeURIComponent(fp)}/commit`, {
+    mutationFn: async (target: CommitTarget) => {
+      // Mutations can pause offline, so consent must still match at dispatch.
+      const latest = qc.getQueryData<Record<string, unknown>>(['auto-improvement-config'])
+      if (latest?.target_display !== target.repo || latest?.target_url !== target.url
+        || latest?.clone !== target.clone || latest?.branch !== target.branch) {
+        throw new Error(i18nT('autoImprovement.commitFailed'))
+      }
+      const res = await fetch(`${API}/findings/${encodeURIComponent(target.fp)}/commit`, {
         method: 'POST',
       })
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
@@ -322,6 +395,7 @@ export default function AutoImprovementPage() {
 
   return (
     <div className="mx-auto flex w-full max-w-[1100px] flex-col gap-4 p-4">
+      {confirmDialog}
       <header className="flex items-center gap-2">
         <Brain className="lucide-inline" size={20} />
         <h1 className="text-[17px] font-semibold">{i18nT('autoImprovement.title')}</h1>
@@ -366,6 +440,15 @@ export default function AutoImprovementPage() {
         ) : (
           <p className="text-[13px] text-muted">{i18nT('autoImprovement.rulerNotReady')}</p>
         )}
+        {/* No hand-off: the setup panel above holds an unsaved repository URL,
+            and the hand-off navigates to /chat, which would drop it. */}
+        {errorFor?.kind === 'ruler' ? (
+          <ErrorNotice
+            message={sessionError?.message}
+            title={startFailureTitle(sessionError?.message)}
+            onDismiss={dismissError}
+          />
+        ) : null}
       </Card>
 
       <Card>
@@ -448,10 +531,11 @@ export default function AutoImprovementPage() {
                         : f.status}
                     </span>
                     {/* Already committed: offer the COMMIT, not a re-commit action. The
-                        ledger stores a bare sha here, so this is a link out to GitHub. */}
-                    {f.status === COMMITTED_STATUS && commitUrlOf(f, repo) ? (
+                        ledger stores a bare sha here, so this is a link out to the
+                        configured code host. */}
+                    {f.status === COMMITTED_STATUS && commitUrlOf(f, targetUrl) ? (
                       <a
-                        href={commitUrlOf(f, repo) as string}
+                        href={commitUrlOf(f, targetUrl) as string}
                         target="_blank"
                         rel="noopener noreferrer"
                         aria-label={i18nT('autoImprovement.viewCommit')}
@@ -465,22 +549,27 @@ export default function AutoImprovementPage() {
                     {DRAFTED_STATUSES.has(f.status) ? (
                       <Clickable
                         // CONFIRM first. This pushes to the configured branch and a published
-                        // commit cannot be recalled, yet the control sat at identical weight
-                        // beside the harmless Discuss icon with no label and no prompt. The
-                        // prompt names the BRANCH, because "which branch" is the fact that
-                        // makes the action safe or not. Catalog copy, not a literal:
-                        // `englishIdentity` forbids a hardcoded confirm string, since those
-                        // are call arguments the i18n codemod never saw. Raised by the UX
-                        // review.
-                        onClick={() => {
-                          if (
-                            !window.confirm(
-                              i18nT('autoImprovement.commitConfirm', { branch }),
-                            )
-                          ) {
-                            return
+                        // commit cannot be recalled, so the question names the BRANCH: "which
+                        // branch" is the fact that makes the push safe or not.
+                        onClick={async () => {
+                          if (committing.current) return
+                          const target = {
+                            fp: f.fp,
+                            repo: config?.target_display,
+                            url: config?.target_url,
+                            clone: config?.clone,
+                            branch: config?.branch,
                           }
-                          commitFinding.mutate(f.fp)
+                          committing.current = true
+                          try {
+                            if (await confirm({
+                              title: i18nT('autoImprovement.commitFinding'),
+                              body: i18nT('autoImprovement.commitConfirm', { branch }),
+                              confirmLabel: i18nT('autoImprovement.commitFinding'),
+                            }) !== true) return
+                            await commitFinding.mutateAsync(target)
+                          } catch { /* The finding row renders the mutation error. */ }
+                          finally { committing.current = false }
                         }}
                         // Disabled while ANY commit is in flight, not just this row's: each
                         // one mutates the SAME clone, so two concurrent requests interleave
@@ -496,7 +585,7 @@ export default function AutoImprovementPage() {
                       >
                         <GitCommitVertical
                           className={`lucide-inline ${
-                            commitFinding.isPending && commitFinding.variables === f.fp
+                            commitFinding.isPending && commitFinding.variables?.fp === f.fp
                               ? 'animate-pulse'
                               : ''
                           }`}
@@ -539,12 +628,24 @@ export default function AutoImprovementPage() {
                     "a run is in progress") previously produced no visible change at all:
                     the pulse stopped and nothing else happened. Scoped to the row whose
                     commit failed via `variables`, so a stale error cannot sit under an
-                    unrelated finding. Mirrors what `SetupPanel` already does for clone. */}
-                {commitFinding.isError && commitFinding.variables === f.fp ? (
-                  <p className="text-[12px] text-warn">
-                    {(commitFinding.error as Error)?.message ||
+                    unrelated finding. Mirrors what `SetupPanel` already does for clone.
+                    No hand-off: the setup panel above holds an unsaved repository URL,
+                    which the hand-off to /chat would drop. */}
+                {commitFinding.isError && commitFinding.variables?.fp === f.fp ? (
+                  <ErrorNotice
+                    variant="inline"
+                    message={(commitFinding.error as Error)?.message ||
                       i18nT('autoImprovement.commitFailed')}
-                  </p>
+                  />
+                ) : null}
+                {/* No hand-off: the setup panel above holds an unsaved repository URL,
+                    and the hand-off navigates to /chat, which would drop it. */}
+                {errorFor?.kind === 'finding' && errorFor.id === f.fp ? (
+                  <ErrorNotice
+                    message={sessionError?.message}
+                    title={startFailureTitle(sessionError?.message)}
+                    onDismiss={dismissError}
+                  />
                 ) : null}
                 {expanded === f.fp ? <FindingDetail fp={f.fp} /> : null}
               </li>

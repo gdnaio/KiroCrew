@@ -28,6 +28,9 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 1 : undefined, // Use default workers (parallel) except in CI
   reporter: process.env.CI ? 'html' : 'list', // 'list' shows test names as they run
+  // On a GitHub Actions pull request the default diff capture runs `git fetch` before any test
+  // (docs/ci/e2e-gate.md).
+  captureGitInfo: { diff: false },
   timeout: 30000, // 30 second timeout per test
   // Assertion (expect/poll) timeout stays at Playwright's 5s default globally.
   // Only the load-sensitive session-tags-folders "Folders inside columns (deep)"
@@ -50,11 +53,17 @@ export default defineConfig({
   // collect it: against that gateway every test would fail on its own
   // precondition. test/e2e/test_memory_ui_evidence.py boots one gateway per
   // state and opts the spec back in with PLAYWRIGHT_RUN_MEMORY_EVIDENCE=1.
+  //
+  // @shared-crew tags the two-principal Shared Crew specs: each needs a gateway
+  // with two storage states for two DIFFERENT verified principals, which the
+  // shared-gateway run cannot provide. A harness that builds them opts the specs
+  // back in with PLAYWRIGHT_RUN_SHARED_CREW=1.
   grepInvert: new RegExp(
     [
       '@needs-live-agent',
       ...(process.env.PLAYWRIGHT_RUN_AGENT_SPECS ? [] : ['@needs-agent']),
       ...(process.env.PLAYWRIGHT_RUN_MEMORY_EVIDENCE ? [] : ['@memory-evidence']),
+      ...(process.env.PLAYWRIGHT_RUN_SHARED_CREW ? [] : ['@shared-crew']),
     ].join('|'),
   ),
   use: {

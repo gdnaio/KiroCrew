@@ -18,13 +18,16 @@ import asyncio
 import json
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew.decisions import consent as consent_mod
 from kiro_crew.decisions import gate as gate_mod
 from kiro_crew.decisions.points import compaction_keep as point
 from kiro_crew.decisions.types import Answer, Choice
 
-SECRET = "AKIAIOSFODNN7EXAMPLE"
+# An AWS key ID is an Identifier with the structured detectors on, so the
+# credential these tests expect to be redacted is a GitHub token.
+SECRET = github_classic(seed=18)
 
 
 def tool_row(index: int, *, tool: str = "execute_bash", inp: str = "ls", out: str = "ok") -> dict:
@@ -550,7 +553,7 @@ class TestOneCharacterUniverse:
     """``chars_today_eligible <= chars_jev_eligible <= chars_all``: a share is a share.
 
     An ``inject`` row is the case that broke it: the replay KEEPS it (it is in
-    ``context.RECALL_ROLES``) but it carries no tool call, so it is not part of the
+    ``REPLAY_ROLES``) but it carries no tool call, so it is not part of the
     state. A denominator built from the state's roles alone omitted bytes the
     numerator counted, and the card rendered a share above 100%.
     """
@@ -597,14 +600,14 @@ class TestOneCharacterUniverse:
         reason -- and this holds the arm to the role filter's own definition so a
         future edit cannot quietly start claiming the narrower thing.
         """
-        from kiro_crew.context import RECALL_ROLES
+        from kiro_crew.context_assembly.replay import REPLAY_ROLES
 
         rows = [
             {"role": role, "content": "x" * 5}
-            for role in list(RECALL_ROLES) + ["chunk", "done", "permission"]
+            for role in list(REPLAY_ROLES) + ["chunk", "done", "permission"]
         ]
         built = point.build_transcript(rows)
-        assert built.chars_today_eligible == 5 * len(RECALL_ROLES)
+        assert built.chars_today_eligible == 5 * len(REPLAY_ROLES)
 
     def test_a_role_in_neither_set_is_in_neither_arm(self):
         # A ``chunk`` row is unflushed streaming text the durable rows already hold:

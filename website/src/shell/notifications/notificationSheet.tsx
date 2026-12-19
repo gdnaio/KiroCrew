@@ -1,23 +1,43 @@
-import { useEffect, useState, useCallback, useRef, type HTMLAttributes } from 'react'
+import { lazy, Suspense, useEffect, useState, useCallback, useMemo, useRef, type HTMLAttributes } from 'react'
 import { createPortal } from 'react-dom'
 import { OverlayPortal, useCloseWhenCrewHidden, useLocalCrewHidden } from '../../components/overlayRoot'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate, useNavigationType } from 'react-router-dom'
 import { useMotionValue } from 'framer-motion'
 import { AlertTriangle } from 'lucide-react'
 import { useAppSelector, useAppDispatch } from '../../store'
 import { ackNotification } from '../../store/notificationsSlice'
 import { setActiveId } from '../../store/instancesSlice'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { ESCAPE_PRIORITY, useEscapeLayer } from '../../hooks/useEscapeLayer'
+import { escapeFromAnotherDialog } from '../../components/chat-input/escapeOwners'
+import { useExplorePreview } from '../../hooks/usePreviewFlag'
+import { useAckCronNotesInView } from '../../hooks/useAckCronNotesInView'
+import { useCrewWindow } from '../../pages/chat/crew-window/crewWindowStore'
 import { animateDrawer, registerDrawerTargets, takeOverDrawer } from '../../hooks/useDrawerSwipe'
 import { useGuardedLeave } from '../../components/NavigationLeaveGuard'
 import ErrorBoundary from '../../components/ErrorBoundary'
 import AskAgentButton from '../../components/AskAgentButton'
-import NotificationDetailPanel from '../../components/notifications/NotificationDetailPanel'
-import NotificationFeed from '../../components/notifications/NotificationFeed'
+import { useFeedFocusOnDetailClose } from '../../components/notifications/feedFocus'
 import NotificationBanner from '../../components/notifications/NotificationBanner'
+import FileMenuResultToast from '../../components/notifications/FileMenuResultToast'
+import GuideLinkNotice from '../../guide/guideLinkNotice'
+import MilestoneNoticeToast from '../../components/milestones/MilestoneNoticeToast'
 import { recordEvent } from '../../rum'
 import { i18nT } from '../../i18n/t'
 import { uiLocation } from '../../uiLocations/uiLocation'
+import { whenIdle } from '../../lib/whenIdle'
+import { loadNotificationDetail, loadNotificationFeed } from '../../components/notifications/notificationSheetLoad'
+
+// The sheet's feed and detail card are not on the dashboard's first load:
+// they are warmed once the page is idle after boot (notificationSheetLoad.ts),
+// so the first opening finds them loaded and the slide never shows an empty
+// column. Opened before then, the sheet's own load is the demanded one. A
+// chunk that fails to load is caught by the sheet's boundary below, like any
+// other crash inside it.
+const NotificationFeed = lazy(() => loadNotificationFeed())
+const NotificationDetailPanel = lazy(() => loadNotificationDetail())
+/** At most this long after boot, the feed and detail card are warmed. */
+const SHEET_WARM_IDLE_TIMEOUT_MS = 3000
 
 /**
  * Desktop width of the notification sheet, in px.
@@ -175,6 +195,20 @@ export function useNotificationSheet() {
   }), [sheetX, parkedOffset])
   const selected = selectedTs ? items.find(n => n.ts === selectedTs) || null : null
 
+  // A detail that closes while it holds focus (its Close button, Escape, an
+  // Approve or Reject that removes the note) returns focus to the row that
+  // opened it, else the first row, else the bell, not to <body> behind the
+  // open sheet.
+  const shownTs = selected ? selected.ts : null
+  const liveTs = useMemo(() => items.map(n => n.ts), [items])
+  useFeedFocusOnDetailClose(
+    shownTs,
+    liveTs,
+    popoverRef,
+    () => bellRef.current,
+    () => phaseRef.current === 'open',
+  )
+
   // Single dismissal path: every close (bell toggle, outside click, Escape,
   // navigation, error fallback) goes through here so the sheet always gets its
   // slide-out instead of being torn down instantly. Re-entrant by design — a
@@ -217,11 +251,27 @@ export function useNotificationSheet() {
   // local one and hides with it, so a tap there brings the local Crew forward:
   // opening the sheet out of sight would retire the banner and ack the note.
   const crewHidden = useLocalCrewHidden()
+  // A relay tab covers <main> without hiding the local overlay root, so it is read on its own.
+  const relayCovered = useAppSelector(s => s.instances?.relayActive != null)
   const openPanelOn = useCallback((ts: string) => {
-    if (crewHidden) dispatch(setActiveId(null))
+    if (crewHidden || relayCovered) dispatch(setActiveId(null))
     openPanel()
     setSelectedTs(ts)
-  }, [openPanel, crewHidden, dispatch])
+  }, [openPanel, crewHidden, relayCovered, dispatch])
+  // Lives with the bell because it reads the bell's notes: a cron run's note is
+  // read when the user opens its chat or it arrives while a pane shows that
+  // chat (#23564), never behind a remote Crew, while a crew window covers the
+  // pane (ChatPaneChrome draws it over the transcript without unmounting it),
+  // or while this sheet covers it: its detail card is opaque and spans the page
+  // from the gutter to the sheet, and on a phone the sheet itself is the whole
+  // width. OPEN only, never while closing: every jump out of the sheet ("Go to
+  // chat", a row's link) closes it in the same gesture that opens the chat, and
+  // the transcript it uncovers is what the user is looking at. The bell lives
+  // in the main document only, where the crew-window cover shows exactly while
+  // a target is stored.
+  const crewWindowOpen = useCrewWindow() !== null
+  const sheetCovers = open && (selected !== null || isMobile)
+  useAckCronNotesInView({ hidden: crewHidden || crewWindowOpen || sheetCovers })
 
   // See NC_CLOSE_BACKSTOP_MS: `animateDrawer`'s arrival callback owns the
   // unmount, and this only rescues a phase that never heard back at all.
@@ -244,14 +294,18 @@ export function useNotificationSheet() {
     ? { inert: '', 'aria-hidden': true }
     : {}) as HTMLAttributes<HTMLDivElement>
 
-  // Close popover when navigating (e.g. detail panel's "Go to Chat" buttons)
+  // Close popover when the user goes to another page (e.g. the detail panel's
+  // "Go to Chat" buttons, or Back). A REPLACE is a page rewriting its own
+  // address, as the start page does when it lands on a session (`/chat` becomes
+  // `/chat/<slug>?sid=`), so it leaves the sheet open.
+  const navigationType = useNavigationType()
   const lastPathRef = useRef(location.pathname)
   useEffect(() => {
     if (location.pathname !== lastPathRef.current) {
       lastPathRef.current = location.pathname
-      if (open) closePanel()
+      if (open && navigationType !== 'REPLACE') closePanel()
     }
-  }, [location.pathname, open, closePanel])
+  }, [location.pathname, navigationType, open, closePanel])
 
   useEffect(() => {
     if (!open) return
@@ -308,27 +362,31 @@ export function useNotificationSheet() {
       if (!(window.getSelection()?.isCollapsed ?? true)) return
       if (isSheetBackgroundPress(target as Element, e)) closePanel()
     }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (selectedTs) setSelectedTs(null)
-        // Escape is the keyboard dismissal, so return focus to the trigger.
-        // The pointer paths deliberately do NOT do this: at pointerdown the
-        // click's own focus move hasn't happened yet, so forcing focus here
-        // would steal it from whatever the user just clicked.
-        else { closePanel(); bellRef.current?.focus() }
-      }
-    }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('pointerup', onPointerUp)
     document.addEventListener('click', onClick)
-    document.addEventListener('keydown', onKey)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('pointerup', onPointerUp)
       document.removeEventListener('click', onClick)
-      document.removeEventListener('keydown', onKey)
     }
-  }, [open, selectedTs, closePanel])
+  }, [open, closePanel])
+
+  // Escape answers through the Escape stack (issue #25202), ranked with the
+  // flyouts as a non-modal sheet: a menu or dialog opened over the sheet closes
+  // first, and one press never also reaches a layer under it.
+  useEscapeLayer(open, e => {
+    if (e.isComposing || escapeFromAnotherDialog(e, popoverRef.current)) return 'yield'
+    // An armed Clear control disarms on its own Escape.
+    if (e.target instanceof Element && e.target.closest('[data-escape-owner]')) return 'yield'
+    if (selectedTs) setSelectedTs(null)
+    // Escape is the keyboard dismissal, so return focus to the trigger.
+    // The pointer paths deliberately do NOT do this: at pointerdown the
+    // click's own focus move hasn't happened yet, so forcing focus here
+    // would steal it from whatever the user just clicked.
+    else { closePanel(); bellRef.current?.focus() }
+    return 'take'
+  }, ESCAPE_PRIORITY.flyout)
 
   // Auto-mark-read when opening a notification's detail -- ONCE per
   // selection. A rejected ack flips the row back to unread
@@ -361,6 +419,12 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
   // the `navigate` alone would leave the user's "keep my draft" answer with
   // the panel shut behind it.
   const leave = useGuardedLeave()
+  const explore = useExplorePreview()
+  // A failed warm-up is retried by the sheet's own load on opening.
+  useEffect(() => whenIdle(() => {
+    loadNotificationFeed({ demanded: false }).catch(() => {})
+    loadNotificationDetail({ demanded: false }).catch(() => {})
+  }, SHEET_WARM_IDLE_TIMEOUT_MS), [])
   const {
     isMobile, phase, open, closing, selectedTs, setSelectedTs, selected,
     popoverRef, bellRef, sheetRef, sheetX, leavingProps, closePanel, openPanelOn,
@@ -370,6 +434,8 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
     {(open || closing) && <OverlayPortal>
       <div
         ref={popoverRef}
+        // A relay Crew pane hides under it (lib/relayCrewPanes.ts).
+        data-relay-pane-overlay=""
         // Anchored 48px below the viewport top, which the shell has pushed
         // down by the top inset — top-safe-offset-[48px] adds both.
         //
@@ -408,7 +474,6 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
                 gate={proceed => leave(proceed, '/chat')}
                 onHandoff={closePanel}
               />
-              <div className="text-[12px] text-muted">{i18nT('app.notifications_ask_agent_help')}</div>
               <button className="text-[12px] text-accent hover:text-accent-hover bg-transparent border-none cursor-pointer" onClick={() => leave(() => { closePanel(); navigate('/notifications') }, '/notifications')}>{i18nT('app.open_the_full_inbox')}</button>
             </div>
           )}
@@ -456,6 +521,7 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
             className="absolute inset-y-0 -left-20 right-0 -z-10 pointer-events-none bg-black/[.02] backdrop-blur-[2px] [mask-image:linear-gradient(to_right,transparent,black_80px)] [-webkit-mask-image:linear-gradient(to_right,transparent,black_80px)]"
           />
           <div className="flex-1 min-h-0 px-3 py-2 flex flex-col">
+            <Suspense fallback={null}>
             <NotificationFeed
               variant="mac"
               header={
@@ -477,6 +543,7 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
               selectedTs={selectedTs}
               onSelect={n => setSelectedTs(n.ts)}
             />
+            </Suspense>
           </div>
         </div>
         {/* Detail panel — overlays feed on mobile, sits beside it on desktop.
@@ -485,6 +552,8 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
             Material, not background: it is an opaque card, so a press on it
             keeps the sheet like a press on a row does. */}
         {selected && (
+          // The card's frame waits with its body, so a first open draws no empty card.
+          <Suspense fallback={null}>
           <div
             data-nc-material
             className={`absolute top-0 bottom-0 pointer-events-auto ${isMobile ? 'left-0 right-0' : 'left-0 right-[408px]'} bg-card border border-border rounded-xl shadow-xl overflow-hidden`}
@@ -492,8 +561,12 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
             <NotificationDetailPanel
               n={selected}
               onClose={() => setSelectedTs(null)}
+              // A jump out of the card closes the sheet even when the
+              // pathname stays /chat (#23564).
+              onLeave={closePanel}
             />
           </div>
+          </Suspense>
         )}
         </ErrorBoundary>
       </div>
@@ -512,6 +585,7 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
         bellRef={bellRef}
         popoverOpen={phase !== 'closed'}
         onOpenNote={openPanelOn}
+        after={<><FileMenuResultToast /><GuideLinkNotice />{explore && <MilestoneNoticeToast />}</>}
       />,
       document.body
     )}

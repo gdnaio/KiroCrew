@@ -33,10 +33,11 @@
 #      rewrite it, only print guidance. "First run" means config.json is
 #      absent (an EMPTY mounted volume is still a first run).
 #
-#   3. Print how to mint a dashboard login link. Fresh links are minted via
-#      docker exec rather than parsed out of logs: the gateway's own startup
-#      link (printed once at boot, same as every platform) expires minutes
-#      after minting, so anything found in `docker logs` later is dead.
+#   3. Print how to mint a dashboard login link. Links are minted via
+#      docker exec, never read out of logs: a gateway whose stdout is not a
+#      terminal (`docker run -d`, compose) prints its startup URL without the
+#      link and names `kirocrew token`, and a link a terminal got expires
+#      minutes after minting.
 #
 # Contract: `docker run <image>` starts the gateway; any explicit args are
 # passed through to the kirocrew CLI instead (e.g. `docker run <image>
@@ -66,10 +67,12 @@ ENV_FILE="$ACTIVE_HOME/.env"
 # key added to one without the other fails CI. Replace-or-append line-wise so
 # operator-added lines and comments in .env survive; grep -v (not sed) avoids
 # escaping issues with arbitrary secret bytes.
-CRED_KEYS="SLACK_BOT_TOKEN SLACK_APP_TOKEN KIROCREW_OWNER_ID DISCORD_BOT_TOKEN TELEGRAM_BOT_TOKEN WECOM_BOT_ID WECOM_SECRET WEBEX_BOT_TOKEN MICROSOFT_APP_ID MICROSOFT_APP_PASSWORD MICROSOFT_APP_TENANT_ID WEIXIN_TOKEN FEISHU_APP_ID FEISHU_APP_SECRET JIRA_API_TOKEN AZURE_DEVOPS_EXT_PAT BITBUCKET_EMAIL BITBUCKET_API_TOKEN KIRO_API_KEY"
+CRED_KEYS="SLACK_BOT_TOKEN SLACK_APP_TOKEN KIROCREW_OWNER_ID DISCORD_BOT_TOKEN TELEGRAM_BOT_TOKEN WECOM_BOT_ID WECOM_SECRET WEBEX_BOT_TOKEN MICROSOFT_APP_ID MICROSOFT_APP_PASSWORD MICROSOFT_APP_TENANT_ID WEIXIN_TOKEN FEISHU_APP_ID FEISHU_APP_SECRET JIRA_API_TOKEN AZURE_DEVOPS_EXT_PAT BITBUCKET_EMAIL BITBUCKET_API_TOKEN BITBUCKET_ACCESS_TOKEN KIRO_API_KEY"
 # Append any per-host Jira tokens (JIRA_TOKEN_<hex>) — dynamic keys not in the
 # static list above. Same persist-then-unset treatment in the single loop below.
 JIRA_DYNAMIC=$(env | grep -oE '^JIRA_TOKEN_[0-9A-Fa-f]+' 2>/dev/null || true)
+# Names only: Settings must not replace a key the container launch owns.
+_KIROCREW_LAUNCH_CRED_KEYS=""
 for KEY in $CRED_KEYS $JIRA_DYNAMIC; do
     VAL=$(eval "printf '%s' \"\${$KEY:-}\"")
     if [ -n "$VAL" ]; then
@@ -97,6 +100,7 @@ for KEY in $CRED_KEYS $JIRA_DYNAMIC; do
         printf '%s=%s\n' "$KEY" "$VAL" >> "$TMP"
         chmod 600 "$TMP"
         mv "$TMP" "$ENV_FILE"
+        _KIROCREW_LAUNCH_CRED_KEYS="${_KIROCREW_LAUNCH_CRED_KEYS:+$_KIROCREW_LAUNCH_CRED_KEYS }$KEY"
         unset "$KEY"
         echo "[entrypoint] Stored $KEY in $ENV_FILE and removed it from the environment."
     fi
@@ -115,6 +119,7 @@ done
 # deliberately scrubbed from the process environ and must NOT be
 # re-injected (which would leak into /proc/<pid>/environ).
 export _KIROCREW_CREDS_SCRUBBED=1
+export _KIROCREW_LAUNCH_CRED_KEYS
 # The resolver above has resolved the data home, so $CONFIG is authoritative:
 # present means operator-owned state (never rewrite), absent means genuine
 # first run.

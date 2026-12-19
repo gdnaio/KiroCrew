@@ -32,7 +32,6 @@ class TestRestartHintIsSchemaDriven:
 
     #: Every key ``PUT /api/config`` can apply, as ``agent.<key>``.
     PUT_KEYS = (
-        "subagent_max_turns",
         "subagent_auto_max",
         "max_subagents",
     )
@@ -109,15 +108,8 @@ class TestRestartHintIsSchemaDriven:
 class TestRestartRequiredOverHttp:
     """The same schema hint, but answered by the endpoint the dashboard calls.
 
-    ``_changed_paths_need_restart`` is unit-tested above; this drives the two
-    doors in front of it. That matters because the value the USER sees is the
-    JSON field: the four keys ``PUT`` can apply are hot, the whole point of the
-    watcher is that they never report a restart, and only a real request proves
-    the response says so.
-
-    ``PATCH`` is the other door and deliberately carries no ``restart_required``
-    at all: every path in its allow-list is hot, so a hint there would be a
-    field that is always ``False``.
+    The four keys ``PUT`` can apply are hot, so the response must not report a restart.
+    ``PATCH`` carries no ``restart_required``: every path in its allow-list is hot.
     """
 
     @staticmethod
@@ -158,13 +150,13 @@ class TestRestartRequiredOverHttp:
         async with client_ctx() as c:
             resp = await c.put(
                 "/api/config/kirocrew",
-                json={"agent": {"max_subagents": 8, "subagent_max_turns": 50}},
+                json={"agent": {"max_subagents": 8, "subagent_auto_max": 40}},
             )
             assert resp.status == 200
             body = await resp.json()
         assert body["restart_required"] is False
         saved = json.loads(cfg_file.read_text(encoding="utf-8"))["agent"]
-        assert (saved["max_subagents"], saved["subagent_max_turns"]) == (8, 50)
+        assert (saved["max_subagents"], saved["subagent_auto_max"]) == (8, 40)
 
     @pytest.mark.asyncio
     async def test_put_a_field_resent_unchanged_reports_no_restart(self, client_ctx) -> None:

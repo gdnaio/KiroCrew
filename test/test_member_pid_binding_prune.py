@@ -1,14 +1,8 @@
 """Aged per-pid member-memory binding records are collected.
 
-``<crew home>/member-memory-bindings/pids/`` holds one record per agent process,
-left behind by a routing path outside this version. Nothing deletes them and no
-sweep collects them, so they accumulate for the install's life --
-measured on an operator host at 165,975 files spanning nine days and 24 MB of
-directory inode, of which 165,816 named no live process.
-
-These tests pin the collector and, more importantly, the two conditions that
-make it safe: a record goes only when it is BOTH aged out AND names no live
-process, because a pid number can be recycled in either direction.
+``<crew home>/member-memory-bindings/pids/`` holds one record per agent process and
+otherwise grows for the install's life. A record goes only when it is BOTH aged out AND
+names no live process, because a pid can be recycled in either direction.
 """
 
 from __future__ import annotations
@@ -97,12 +91,8 @@ def test_an_unrecognised_name_is_left_alone(pid_dir, monkeypatch):
 def _every_record_is_aged(monkeypatch) -> None:
     """Move the module's clock forward so the age gate admits every record.
 
-    Used where the age gate is NOT the property under test. Preferred over
-    ``os.utime(..., follow_symlinks=False)``, which raises
-    ``NotImplementedError`` on Windows (``os.utime`` there has no
-    ``follow_symlinks`` support), and over a zero ``min_age_secs``, whose cutoff
-    lands on ``time.time()`` itself and races a just-created file's mtime on a
-    coarse-timestamp filesystem.
+    ``os.utime(..., follow_symlinks=False)`` raises on Windows, and a zero
+    ``min_age_secs`` races a new file's mtime on a coarse-timestamp filesystem.
     """
 
     class _Clock:
@@ -166,3 +156,48 @@ def test_the_age_threshold_is_configurable(pid_dir, monkeypatch):
     assert mma.prune_legacy_member_pid_bindings(min_age_secs=60.0) == 1
 
     assert not hour_old.exists()
+
+
+def test_a_trailing_newline_filename_is_never_removed(pid_dir, monkeypatch):
+    # On POSIX a newline is a valid filename byte, so only the whole-string
+    # anchor stops an operator/stray entry ending in "\n" from matching the PID regex.
+    from types import SimpleNamespace
+
+    _no_pid_is_alive(monkeypatch)
+    stale_stat = SimpleNamespace(st_mtime=time.time() - 9 * DAY)
+    entries = [
+        SimpleNamespace(
+            name="999999.json",
+            path=str(pid_dir / "999999.json"),
+            is_symlink=lambda: False,
+            stat=lambda follow_symlinks=False: stale_stat,
+        ),
+        SimpleNamespace(
+            name="999999.json\n",
+            path=str(pid_dir / "999999.json\n"),
+            is_symlink=lambda: False,
+            stat=lambda follow_symlinks=False: stale_stat,
+        ),
+    ]
+
+    class _Scan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def __iter__(self):
+            return iter(entries)
+
+    unlinked: list[str] = []
+    monkeypatch.setattr(
+        mma,
+        "os",
+        SimpleNamespace(
+            **{**vars(os), "scandir": lambda _root: _Scan(), "unlink": unlinked.append}
+        ),
+    )
+
+    assert mma.prune_legacy_member_pid_bindings() == 1
+    assert unlinked == [str(pid_dir / "999999.json")]

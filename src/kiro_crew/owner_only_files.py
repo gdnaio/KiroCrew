@@ -18,7 +18,8 @@ three layers that do not depend on each other:
 3. **What already exists.** :func:`tighten_data_home` runs once per gateway
    start, on a worker thread after the dashboard listener is serving, and drops
    group/other bits from the stores an earlier version left behind. It touches
-   only a fixed list of Kiro Crew's own stores (:data:`STARTUP_SWEEP_STORES`)
+   only a fixed list of Kiro Crew's own stores (:data:`STARTUP_SWEEP_STORES`,
+   plus the roots in :data:`STARTUP_SWEEP_ROOTS`, which it does not enter)
    and never walks the rest of the data home, so the user's own work there
    keeps its modes without the sweep having to recognise it.
 
@@ -34,14 +35,17 @@ What this module deliberately does NOT do is change the process umask. A
 into the user's own repositories would come out ``0600`` too, and a scoped umask
 is not scoped at all in a threaded process: it is one value for every thread.
 
-POSIX only. On Windows the mode bits carry no access control; the data home's
-inheritable owner-only DACL (``restrict_dir_to_owner`` in ``ensure_data_home``)
-is what new files there inherit, and every helper here is a no-op that leaves
-the previous behaviour untouched.
+POSIX only, with one exception. On Windows the mode bits carry no access
+control; the data home's inheritable owner-only DACL (``restrict_dir_to_owner``
+in ``ensure_data_home``) is what new files there inherit, and every helper here
+is a no-op that leaves the previous behaviour untouched -- except
+:func:`restrict_file_to_owner_soft`, which applies an owner-only DACL to the one
+secret-bearing file it is given.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fnmatch
 import functools
@@ -54,7 +58,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
+from typing import Any, NoReturn, TextIO
 
 from kiro_crew import platform_compat
 
@@ -96,6 +100,44 @@ _SYMLINK_REFUSALS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 _LINK_IN_DIRECTORY = os.link in os.supports_dir_fd
 _LINK_NOFOLLOW = os.link in os.supports_follow_symlinks
 
+#: Errors that mean the FILESYSTEM has no hard links, as opposed to a link that
+#: failed for a reason retrying could fix. A caller with a stage-then-link publish
+#: sends only these to its non-link fallback, because that fallback gives up the
+#: no-clobber link: a transient refusal must never be mistaken for a missing
+#: filesystem feature. POSIX specifies EPERM for "the filesystem does not support
+#: links"; the *NOTSUP pair and ENOSYS are the explicit spellings.
+#:
+#: Deliberately EXCLUDED: EACCES (a Windows sharing violation while another
+#: handle holds the path -- transient, and the one this most needs to keep out),
+#: ENOSPC, EDQUOT, EIO and EROFS, which a caller retries within its budget. EXDEV
+#: is excluded too: the callers stage beside, or one directory below, the
+#: destination, so the two are always on one filesystem and a cross-device link
+#: cannot arise.
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        getattr(errno, name)
+        for name in ("EPERM", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+        if hasattr(errno, name)
+    }
+)
+
+#: Windows reports a hard link on FAT/exFAT through a Win32 code whose errno
+#: translation is not one of the POSIX names above, so match it directly:
+#: ERROR_INVALID_FUNCTION (1) and ERROR_NOT_SUPPORTED (50).
+_LINK_UNSUPPORTED_WINERRORS = frozenset({1, 50})
+
+
+def _is_link_unsupported(exc: OSError) -> bool:
+    """Whether *exc* says this filesystem cannot hard-link at all.
+
+    False for anything a retry might clear -- see :data:`_LINK_UNSUPPORTED_ERRNOS`
+    for why that distinction is the whole point. Shared by the stage-then-link
+    publishes of ``dashboard.token_secret`` and ``sel_trust_root``.
+    """
+    if exc.errno in _LINK_UNSUPPORTED_ERRNOS:
+        return True
+    return getattr(exc, "winerror", None) in _LINK_UNSUPPORTED_WINERRORS
+
 
 def owner_only_opener(path: str, flags: int) -> int:
     """An ``opener=`` for :func:`open` that creates the file ``0600``.
@@ -108,10 +150,13 @@ def owner_only_opener(path: str, flags: int) -> int:
     ``O_CLOEXEC`` to *flags* before calling an opener and marks the descriptor
     non-inheritable after.
 
+    The open adds ``O_NOFOLLOW``: a symlink at the final name raises ``OSError``
+    (``ELOOP``). Where ``os.O_NOFOLLOW`` does not exist (Windows) the flag is 0.
+
     Safe on Windows: there ``0o600`` carries ``S_IWRITE``, so the file is created
     writable, which is all the mode argument decides on that platform.
     """
-    return os.open(path, flags, OWNER_ONLY_FILE_MODE)
+    return os.open(path, flags | _O_NOFOLLOW, OWNER_ONLY_FILE_MODE)
 
 
 def owner_only_opener_for(
@@ -132,8 +177,8 @@ def write_text_owner_only(
 ) -> None:
     """``Path.write_text`` that creates the file ``0600``.
 
-    Same semantics otherwise -- truncate in place, follow a symlink at the name
-    -- so a site can switch to it without changing what it writes or where.
+    Same semantics otherwise -- truncate in place -- and a symlink at the name
+    raises ``OSError`` (see :func:`owner_only_opener`).
     """
     with open(path, "w", encoding=encoding, opener=owner_only_opener) as handle:
         handle.write(text)
@@ -168,11 +213,17 @@ def mkdirs_owner_only(path: str | os.PathLike[str]) -> None:
     of ``EEXIST`` for a directory that exists and is usable. On Windows no mode
     is passed: CPython maps a ``0o700`` ``mkdir`` there to a protected DACL that
     would cut the directory off from the data home's inheritable owner grant.
+    A ``link/..`` component is resolved by the kernel, as ``Path.mkdir`` does,
+    so the directory made is the one a later open of the same path reaches.
     """
     if not platform_compat.IS_POSIX:
         Path(path).mkdir(parents=True, exist_ok=True)
         return
-    target = os.path.abspath(os.fspath(path))
+    # Absolute WITHOUT normalising, as prepare_owner_only_sqlite does: ``abspath``
+    # folds ``link/..`` away lexically, so it would create a directory the
+    # caller's later open, resolved through the link, never reaches.
+    name = os.fspath(path)
+    target = name if os.path.isabs(name) else os.path.join(os.getcwd(), name)
     try:
         os.mkdir(target, OWNER_ONLY_DIR_MODE)
     except FileNotFoundError:
@@ -204,6 +255,120 @@ def ensure_directory(path: str | os.PathLike[str]) -> None:
         mkdirs_owner_only(path)
     else:
         Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def restrict_file_to_owner_soft(path: str | os.PathLike[str]) -> bool:
+    """Owner-only a secret-bearing FILE on every platform; warn and go on if it fails.
+
+    The replacement for ``chmod_safe(path, 0o600)``, which is a no-op on Windows
+    and so leaves the file under whatever DACL it inherited. This goes through
+    :func:`platform_compat.restrict_to_owner`: ``chmod 0o600`` on POSIX, exactly
+    what ``chmod_safe`` did, and an owner-only, non-inherited DACL on Windows.
+    Both only ever narrow access. Fail-soft like ``chmod_safe``: an ``OSError``
+    is logged and False returned, so the write around it still goes ahead.
+    The path is not logged, for the reason ``restrict_to_owner`` gives.
+    """
+    try:
+        platform_compat.restrict_to_owner(path)
+    except OSError:
+        logger.warning("Cannot restrict a secret-bearing file to its owner", exc_info=True)
+        return False
+    return True
+
+
+def open_log_for_append_owner_only(path: str | os.PathLike[str]) -> TextIO:
+    """Open a secret-bearing log for UTF-8 append, owner-only on every platform.
+
+    POSIX: created ``0600`` inside the data home (:func:`owner_only_opener_for`;
+    an existing file is the startup sweep's). Windows: the mode carries no access
+    control and an existing log keeps whatever DACL it has, so the file is given
+    an owner-only DACL on every open (:func:`restrict_file_to_owner_soft`).
+    ``errors="replace"`` keeps a write total for any codepoint.
+    """
+    handle = open(path, "a", encoding="utf-8", errors="replace", opener=owner_only_opener_for(path))
+    if not platform_compat.IS_POSIX:
+        restrict_file_to_owner_soft(path)
+    return handle
+
+
+def open_append_only_fd(path: str | os.PathLike[str], *, text: bool = False) -> int | None:
+    """On Windows, a descriptor on *path* with append-only access; else None.
+
+    The Windows C runtime emulates ``O_APPEND`` and ``open(path, "a")`` with a
+    seek then a write, so two writers that reach the end of a file together write
+    over each other and a line is lost. A handle with ``FILE_APPEND_DATA`` and no
+    ``FILE_WRITE_DATA`` (:func:`platform_compat.win_open_no_reparse` with
+    ``append=True``) has the filesystem place every write at end-of-file, and that
+    holds for a child that inherits it as stdout/stderr too. The file is created
+    when absent; release the descriptor with ``os.close``. The descriptor is in
+    binary mode, as Python's own ``open`` gives; *text* puts it in the C runtime's
+    text mode instead, as ``os.open`` without ``O_BINARY`` gives.
+
+    None off Windows, where ``O_APPEND`` is already one kernel step, and when the
+    append-only open fails for any reason (a link or anything but a regular file
+    at the name, or a filesystem or share that refuses the access mask). The
+    caller then opens the file the way it always did, so nothing is logged less
+    than before.
+
+    It never logs and never raises: a logging handler opens its file through it,
+    and a record logged from here would reach that same handler again.
+    """
+    fd = None
+    try:
+        # Inside the try, so a module global gone at interpreter teardown answers None.
+        if not platform_compat.IS_WINDOWS:
+            return None
+        fd = platform_compat.win_open_no_reparse(
+            path, directory=False, links_only=True, append=True
+        )
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        # Absent only under a test's Windows stand-in on another platform.
+        o_text = getattr(os, "O_TEXT", None)
+        if text and o_text is not None:
+            import msvcrt
+
+            msvcrt.setmode(fd, o_text)  # type: ignore[attr-defined,unused-ignore]
+    except Exception:  # noqa: BLE001 -- every failure falls back to the caller's own open
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return None
+    return fd
+
+
+def open_append_only(
+    path: str | os.PathLike[str],
+    mode: str,
+    *,
+    open_func: Callable[..., Any] = open,
+    **kwargs: object,
+) -> Any:
+    """``open_func(path, mode, opener=..., **kwargs)`` on :func:`open_append_only_fd`'s descriptor.
+
+    None when there is no descriptor, and when wrapping it raises, so the caller
+    then opens *path* the way it always did. The descriptor reaches ``open_func``
+    through its ``opener``: once the opener has handed it over, ``io.open`` closes
+    it on any later failure, and before that this helper does, so it is closed
+    exactly once. Like :func:`open_append_only_fd`, it never logs.
+    """
+    fd = open_append_only_fd(path)
+    if fd is None:
+        return None
+    handed = False
+
+    def opener(_name: str, _flags: int) -> int:
+        nonlocal handed
+        handed = True
+        return fd
+
+    try:
+        return open_func(path, mode, opener=opener, **kwargs)
+    except Exception:  # noqa: BLE001 -- every failure falls back to the caller's own open
+        if not handed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return None
 
 
 def _tightenable(st: os.stat_result) -> bool:
@@ -769,17 +934,20 @@ def tighten_stores_to_owner(
     max_entries: int,
     clock: Callable[[], float] = time.monotonic,
     should_stop: Callable[[], bool] | None = None,
+    roots: Iterable[str] = (),
 ) -> TightenReport:
     """Remove group/other permission bits from the named *stores* below *home*. Best effort.
 
     Each store is a path relative to *home*, written with ``/``. Its last
     component may be an ``fnmatch`` pattern (``gateway.log*``); the others are
     literal names. A store that is a file is tightened; one that is a directory
-    is narrowed and everything below it is tightened. Nothing else below *home*
-    is touched -- not the directories the stores sit in (``workspace/`` itself),
-    and not any name the list does not select -- so whatever else a user or an
-    agent keeps in the data home keeps the modes its own tools gave it. A store
-    that does not exist is not an error.
+    is narrowed and everything below it is tightened. Each of *roots*, a
+    directory directly below *home*, is narrowed but never entered, so what it
+    holds keeps its modes. Nothing else below *home* is touched -- not the
+    directories the stores sit in (``workspace/`` itself), and not any name the
+    list does not select -- so whatever else a user or an agent keeps in the
+    data home keeps the modes its own tools gave it. A store that does not
+    exist is not an error.
 
     *home* itself is opened by name and may be a symlink (a relocated data home
     is a supported setup); its own mode is not changed here. Below it nothing is
@@ -828,6 +996,8 @@ def tighten_stores_to_owner(
         should_stop=should_stop,
     )
     try:
+        for name in roots:
+            sweep.entry(home_fd, name, MAX_SWEEP_DEPTH)  # at the depth bound: never entered
         for parent, leaves in groups:
             parent_fd = sweep.open_parent(home_fd, parent)
             if parent_fd is None:
@@ -869,7 +1039,8 @@ STARTUP_SWEEP_MAX_ENTRIES = 1_000_000
 #: the meetings store are simply not on it. ``skills/`` is not on it either: the
 #: builtin-skill sync (``kiro_crew.skills``) fingerprints each installed entry's
 #: permission bits to tell an untouched install from a user edit, so narrowing
-#: them needs the fingerprint changed first.
+#: them needs the fingerprint changed first. Its root is narrowed instead
+#: (:data:`STARTUP_SWEEP_ROOTS`), which closes the tree without changing an entry.
 #:
 #: The writers converted alongside this list create their files owner-only, so
 #: it only has to cover what they wrote before, and it leaves out the low-value
@@ -887,7 +1058,7 @@ STARTUP_SWEEP_STORES: tuple[str, ...] = (
     "members",
     "artifacts",
     "cron-history",
-    "crons.json",
+    "cron-store",
     # Memory, knowledge and research.
     "memory.db*",
     "memory_index.db*",
@@ -917,11 +1088,16 @@ STARTUP_SWEEP_STORES: tuple[str, ...] = (
     "config.local.json",
 )
 
+#: Directories directly below the data home whose own mode the startup sweep
+#: narrows without entering them: the installed skill trees (above) and the app
+#: checkouts, which keep the modes git gave them, like any project.
+STARTUP_SWEEP_ROOTS: tuple[str, ...] = ("skills", "app-sources")
+
 
 def tighten_data_home(
     home: str | os.PathLike[str], *, should_stop: Callable[[], bool] | None = None
 ) -> TightenReport:
-    """Run the once-per-start sweep of :data:`STARTUP_SWEEP_STORES` and log what it did.
+    """Run the once-per-start sweep of :data:`STARTUP_SWEEP_STORES` and its roots; log it.
 
     Never raises. The gateway runs this on a worker thread after its dashboard
     listener is serving (``dashboard.server_runtime.maintenance._kick_owner_only_sweep``),
@@ -943,6 +1119,7 @@ def tighten_data_home(
             max_seconds=STARTUP_SWEEP_MAX_SECONDS,
             max_entries=STARTUP_SWEEP_MAX_ENTRIES,
             should_stop=should_stop,
+            roots=STARTUP_SWEEP_ROOTS,
         )
     except Exception:  # never let a permission sweep take the gateway down
         logger.warning("owner-only sweep of the data home failed", exc_info=True)
@@ -964,13 +1141,13 @@ def tighten_data_home(
         )
     elif report.errors:
         logger.warning(
-            "Owner-only sweep of the data home could not tighten %d entr(ies); "
+            "SECURITY: Owner-only sweep of the data home could not tighten %d entr(ies); "
             "they keep their current permissions",
             report.errors,
         )
     if report.unsupported:
         logger.warning(
-            "Owner-only sweep of the data home left %d file(s) as they are: this "
+            "SECURITY: Owner-only sweep of the data home left %d file(s) as they are: this "
             "platform has no lock-safe way to change a file's mode (no /proc/self/fd "
             "and no no-follow chmod)",
             report.unsupported,
