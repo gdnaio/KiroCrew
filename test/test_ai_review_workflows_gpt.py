@@ -11,6 +11,7 @@ import subprocess
 import textwrap
 from pathlib import Path
 
+import ai_review_workflow_checks
 import pytest
 import yaml
 from ai_review_workflows_helpers import (
@@ -30,15 +31,10 @@ from ai_review_workflows_helpers import (
 class TestGptVerdictVisibility:
     """The same-repo GPT lane publishes through the shared guard.
 
-    An inline lookup, verdict guard or notice strip in this step is a second
-    spelling of the visibility invariant: a position-blind ``sed`` range strip
-    deletes lines of a standing verdict whenever a bare quoted begin marker
-    sits inside preserved review prose. The behavioural contract -- an
-    incomplete run never buries a posted verdict, a completed one replaces it,
-    a superseded one leaves it alone -- is the shared ``guarded_comment_upsert``
-    and is exercised for this lane by ``TestReviewLaneVerdictVisibility``. What
-    stays lane-specific is pinned here: the stamp each kind publishes under, and
-    the gate that stays outside the convergence.
+    No inline lookup, guard or strip: a position-blind ``sed`` strip deletes verdict
+    lines when a quoted begin marker sits in review prose. The behaviour is
+    ``guarded_comment_upsert``, run by ``TestReviewLaneVerdictVisibility``; this pins
+    only the per-kind stamp and the gate outside the convergence.
     """
 
     def test_the_post_step_routes_through_the_shared_guard(self) -> None:
@@ -51,11 +47,11 @@ class TestGptVerdictVisibility:
         # same head can never read as the override's own write.
         assert "guarded_comment_upsert() {" in script
         assert (
-            'guarded_comment_upsert "$MARKER" "[GPT-REVIEWED]" "GPT 6.1 Review"'
+            'guarded_comment_upsert "$MARKER" "[GPT-REVIEWED]" "GPT 6.2 Review"'
             ' "${RUNNER_TEMP:-/tmp}/codex-comment.md"'
         ) in script
         assert (
-            'guarded_comment_upsert "$MARKER" "[GPT-OVERRIDE]" "GPT 6.1 Review"'
+            'guarded_comment_upsert "$MARKER" "[GPT-OVERRIDE]" "GPT 6.2 Review"'
             ' "${RUNNER_TEMP:-/tmp}/codex-comment.md"'
         ) in script
         assert 'echo "[GPT-OVERRIDE] $HEAD"' in script
@@ -86,17 +82,20 @@ class TestGptVerdictVisibility:
         assert "publication" not in gate
 
 
-class TestGptRefusalTerminalState:
-    """A reviewer that CRASHED and one that REFUSED both arrive as ``rc != 0``
-    or an empty pass file, but they mean opposite things: a crash is fixed by
-    re-running, while a provider refusal is caused by what the diff IS and is
-    empirically sticky across re-runs. The lane classifies a failed pass
-    against the provider's own refusal line — anchored at line start and only
-    in the tail of the captured stream, because the stream also carries
-    PR-controlled text — and publishes a distinct terminal state that still
-    fails the gate closed (a declined review is not an approval) but names
-    human adjudication instead of prescribing a re-run. The classification
-    travels as a step output; nothing downstream greps it out of model prose.
+class TestGptRefusalTerminalState(
+    ai_review_workflow_checks.ProviderEmittedRefusalLineClassifiesAsRefused,
+    ai_review_workflow_checks.EchoedSignatureInPrControlledTextStaysACrash,
+    ai_review_workflow_checks.SignatureOutsideTheStreamTailStaysACrash,
+    ai_review_workflow_checks.RefusedPassPublishesItsOwnTerminalState,
+    ai_review_workflow_checks.CrashedPassKeepsTheRerunnableIncompleteState,
+    ai_review_workflow_checks.RefusalDominatesAMixedFailure,
+    ai_review_workflow_checks.CleanRunStillPublishesPass2Verbatim,
+):
+    """A provider refusal is told apart from a crash and fails closed without a re-run.
+
+    A refusal is caused by the diff and sticks across re-runs. It is matched at line
+    start in the stream's tail only, since the stream carries PR-controlled text, and
+    travels as a step output, never grepped from model prose.
     """
 
     HEAD = "0123456789abcdef0123456789abcdef01234567"
@@ -112,12 +111,12 @@ class TestGptRefusalTerminalState:
     def test_refusal_is_classified_where_rc_is_captured(self) -> None:
         workflow = _workflow("codex-review.yml")
         discovery_step = workflow[
-            workflow.index("- name: GPT 6.1 review (discovery pass)") : workflow.index(
-                "- name: GPT 6.1 review (falsification pass)"
+            workflow.index("- name: GPT 6.2 review (discovery pass)") : workflow.index(
+                "- name: GPT 6.2 review (falsification pass)"
             )
         ]
         review_step = workflow[
-            workflow.index("- name: GPT 6.1 review (falsification pass)") : workflow.index(
+            workflow.index("- name: GPT 6.2 review (falsification pass)") : workflow.index(
                 "- name: Redact credential shapes from review output"
             )
         ]
@@ -131,7 +130,12 @@ class TestGptRefusalTerminalState:
             # which, for a PR touching the workflow itself, contains the
             # signature verbatim): an unanchored whole-stream match would let
             # an echoed copy reclassify an ordinary crash as a refusal.
-            assert f'tee "$RUNNER_TEMP/codex-pass-{n}-log.txt"' in step
+            # gpt_call (the capacity-fallback helper) tees the combined
+            # stream to the log path it is handed.
+            assert (
+                f'gpt_call "pass {n}" codex-pass-{n}.md "$RUNNER_TEMP/codex-pass-{n}-log.txt" "$PASS_WALL"'
+                in step
+            )
             assert "REFUSAL_SIGNATURE:" in step
             assert (
                 f'tail -c 4000 "$RUNNER_TEMP/codex-pass-{n}-log.txt" | grep -q "^$REFUSAL_SIGNATURE"'
@@ -145,7 +149,7 @@ class TestGptRefusalTerminalState:
         # The signature is interpolated into an anchored grep pattern, so it
         # must carry the provider's line-leading prefix and stay free of
         # basic-regex metacharacters.
-        signature = self._pass_step("GPT 6.1 review (discovery pass)")["env"]["REFUSAL_SIGNATURE"]
+        signature = self._pass_step("GPT 6.2 review (discovery pass)")["env"]["REFUSAL_SIGNATURE"]
         assert signature.startswith("ERROR: ")
         assert re.search(r"[.*\[\]^$\\]", signature) is None
 
@@ -155,7 +159,7 @@ class TestGptRefusalTerminalState:
         bash = _bash()
         if bash is None:
             pytest.skip("classification requires Bash")
-        step = self._pass_step("GPT 6.1 review (discovery pass)")
+        step = self._pass_step("GPT 6.2 review (discovery pass)")
         script = step["run"]
         snippet = script[script.index('if [ "$rc" -ne 0 ]') :]
         runner_temp = tmp_path / "rt"
@@ -177,29 +181,6 @@ class TestGptRefusalTerminalState:
         record = runner_temp / "codex-refused-passes"
         return record.read_text(encoding="utf-8") if record.exists() else ""
 
-    def test_provider_emitted_refusal_line_classifies_as_refused(self, tmp_path: Path) -> None:
-        signature = self._pass_step("GPT 6.1 review (discovery pass)")["env"]["REFUSAL_SIGNATURE"]
-        log = f"some progress output\n{signature}.\nLearn more here: https://example.invalid\n"
-        assert self._classify(tmp_path, log) == " 1"
-
-    def test_echoed_signature_in_pr_controlled_text_stays_a_crash(self, tmp_path: Path) -> None:
-        # The stream carries the diff the reviewer echoed. A PR touching this
-        # workflow contains the signature verbatim — as an indented diff line,
-        # never line-leading — and a crash on such a PR must stay a crash:
-        # mislabeling it as refused points the operator at /ai-review override
-        # when the re-run it forecloses would have worked.
-        signature = self._pass_step("GPT 6.1 review (discovery pass)")["env"]["REFUSAL_SIGNATURE"]
-        log = f'+          REFUSAL_SIGNATURE: "{signature}"\n> quoted: {signature}\n'
-        assert self._classify(tmp_path, log) == ""
-
-    def test_signature_outside_the_stream_tail_stays_a_crash(self, tmp_path: Path) -> None:
-        # The provider emits the refusal as the stream's final act. A copy of
-        # the line early in a long stream (echoed content scrolled past) must
-        # not classify a later, unrelated crash.
-        signature = self._pass_step("GPT 6.1 review (discovery pass)")["env"]["REFUSAL_SIGNATURE"]
-        log = f"{signature}.\n" + ("x" * 80 + "\n") * 100
-        assert self._classify(tmp_path, log) == ""
-
     def _assemble_verdict(
         self,
         tmp_path: Path,
@@ -211,7 +192,7 @@ class TestGptRefusalTerminalState:
         bash = _bash()
         if bash is None:
             pytest.skip("verdict assembly requires Bash")
-        script = _step_script(_workflow("codex-review.yml"), "GPT 6.1 review (falsification pass)")
+        script = _step_script(_workflow("codex-review.yml"), "GPT 6.2 review (falsification pass)")
         snippet = script[
             script.index("refused_passes=") : script.index("# Gate the adjudication pass below")
         ]
@@ -239,52 +220,6 @@ class TestGptRefusalTerminalState:
         )
         assert result.returncode == 0, result.stderr
         return result.stdout, gh_output.read_text(encoding="utf-8")
-
-    def test_refused_pass_publishes_its_own_terminal_state(self, tmp_path: Path) -> None:
-        out, gh_output = self._assemble_verdict(
-            tmp_path, failed_passes=" 2", refused_passes=" 2", pass2=None
-        )
-        assert "Reviewer refused" in out
-        # The refusal must not read as a completed review, must not prescribe
-        # the re-run that has never been observed to work, and deliberately
-        # carries NO machine marker: classification rides the step output, and
-        # a marker in the body would invite the prose-grepping that the
-        # output exists to prevent.
-        assert "[GPT-REVIEWED]" not in out
-        assert "[GPT-REFUSED]" not in out
-        assert "Re-run the workflow" not in out
-        assert "/ai-review override gpt" in out
-        # Downstream classification rides this output, never a body grep.
-        assert "refused=true" in gh_output
-
-    def test_crashed_pass_keeps_the_rerunnable_incomplete_state(self, tmp_path: Path) -> None:
-        out, gh_output = self._assemble_verdict(
-            tmp_path, failed_passes=" 1", refused_passes=None, pass2=None
-        )
-        assert "Incomplete review" in out
-        assert "Re-run the workflow" in out
-        assert "[GPT-REFUSED]" not in out
-        assert "refused=false" in gh_output
-
-    def test_refusal_dominates_a_mixed_failure(self, tmp_path: Path) -> None:
-        # Pass 1 crashed AND pass 2 was refused: the adjudication route is the
-        # reliable exit either way, while a re-run only helps if the refusal
-        # does not recur, so the refusal is what the operator is told about.
-        out, gh_output = self._assemble_verdict(
-            tmp_path, failed_passes=" 1 2", refused_passes=" 2", pass2=None
-        )
-        assert "Reviewer refused" in out
-        assert "Re-run the workflow" not in out
-        assert "refused=true" in gh_output
-
-    def test_clean_run_still_publishes_pass_2_verbatim(self, tmp_path: Path) -> None:
-        verdict = f"all good\n[GPT-REVIEWED] {self.HEAD}\n"
-        out, gh_output = self._assemble_verdict(
-            tmp_path, failed_passes="", refused_passes=None, pass2=verdict
-        )
-        assert f"[GPT-REVIEWED] {self.HEAD}" in out
-        assert "[GPT-REFUSED]" not in out
-        assert "refused=false" in gh_output
 
     def _run_gate(
         self, tmp_path: Path, review_output: str, *, refused: str = ""
@@ -392,7 +327,9 @@ class TestGptDowngradeFenceTable:
         match = re.search(r"SECURITY_RE: '(.*)'\n", workflow)
         assert match, "SECURITY_RE moved"
         anchor_re = re.compile(
-            match.group(1) + r"|\bsecurity\b|residual/|harness-parity|no-test-side-effects",
+            match.group(1)
+            + r"|\bsecurity\b|residual/|harness-parity|no-test-side-effects"
+            + r"|yolo-and-trust-stay-unbound|built-in-deny-rules-stay-opt-in",
             re.IGNORECASE,
         )
         start = workflow.index("#   - NOT fenced (downgrade adjudication is the intended path):")
@@ -410,7 +347,12 @@ class TestGptDowngradeFenceTable:
         for rule in root["custom-rules"]:
             rid = rule["id"]
             fenced = anchor_re.search(f"Anchor: {rid}") is not None
-            if rid in ("harness-parity", "no-test-side-effects"):
+            if rid in (
+                "harness-parity",
+                "no-test-side-effects",
+                "yolo-and-trust-stay-unbound",
+                "built-in-deny-rules-stay-opt-in",
+            ):
                 assert fenced, rid  # fenced by name, documented above the table
             elif fenced:
                 assert rid in by_vocab, f"{rid} is fenced but not listed as fenced"
@@ -646,15 +588,11 @@ class TestGptMediaFilterBehavior:
 
 
 class TestGptFalsificationPassSafeguards:
-    """The GPT lane's falsification pass may report a defect it found itself,
-    exactly as the Opus validation pass may (see
-    TestOpusTwoStageArchitecture.test_validation_may_add_a_finding_but_only_at_the_same_bar).
-    That permission comes with two safeguards in the Opus lane --
-    the `(origin: validation)` tag and the diff-is-not-evidence clause -- which
-    the GPT lane must carry too. The safeguard text lives in
-    shared .github/review-prompts/gpt-*.md files, so the two GPT
-    workflows cannot drift apart on it: these tests pin the clauses in
-    the shared files and assert both workflows splice the SAME files in."""
+    """The GPT falsification pass carries the Opus lane's two safeguards for new findings.
+
+    The `(origin: validation)` tag and the diff-is-not-evidence clause live in shared
+    .github/review-prompts/gpt-*.md files, which both GPT workflows splice in.
+    """
 
     LANES = ("codex-review.yml", "fork-gpt-review.yml")
     SHARED_PROMPTS = (
@@ -710,7 +648,7 @@ class TestGptFalsificationPassSafeguards:
         # ...whose cp bootstrap must itself fail closed: cp succeeds on a
         # zero-byte source, and an empty staged block would silently drop a
         # contract section while the lane still publishes a verdict.
-        assert "is empty in the checkout too" in codex
+        assert "Refusing to review against a partial contract" in codex
         loop_line = _line_containing(codex, "for p in gpt-")
         for name in self.SHARED_PROMPTS:
             assert name in loop_line, name
@@ -773,7 +711,7 @@ class TestDeploymentNeutralFramingParity:
             assert block == reference, (
                 f"{name} framing block drifted from {self.LANES[0]}; "
                 "the deployment-neutral framing must stay byte-identical "
-                "across every reviewer lane that inlines it (issue #3451)"
+                "across every reviewer lane that inlines it"
             )
 
     def test_shared_prompts_carry_the_same_framing_as_the_lanes(self):
@@ -787,7 +725,7 @@ class TestDeploymentNeutralFramingParity:
             assert block == reference, (
                 f"{name} framing block drifted from {self.LANES[0]}; "
                 "the deployment-neutral framing must stay byte-identical "
-                "across every prompt that carries it (issues #3451, #3484)"
+                "across every prompt that carries it"
             )
 
     def test_framing_states_the_keystone_read_write_split(self):
@@ -821,3 +759,126 @@ class TestDeploymentNeutralFramingParity:
             assert "a team deployment stays per-user" not in flat, name
             assert "Keep the review proportional to that shape" not in flat, name
             assert "Judge reachability against that shape" not in flat, name
+
+
+class TestGptModelPreflight:
+    """The same-repo GPT lane proves its model answers before the passes run.
+
+    Without it, an id the lane's role cannot invoke surfaces as two generic
+    incomplete passes. The preflight makes the same call path answer one fixed
+    line first and names the model when it does not.
+    """
+
+    STEP = "Preflight the review model (one short call)"
+
+    def _steps(self) -> list[dict]:
+        doc = yaml.safe_load(_workflow("codex-review.yml"))
+        return list(doc["jobs"].values())[0]["steps"]
+
+    def test_it_runs_on_the_lane_role_before_the_first_pass(self) -> None:
+        steps = self._steps()
+        names = [s.get("name") for s in steps]
+        at = names.index(self.STEP)
+        assert names[at + 1] == "GPT 6.2 review (discovery pass)"
+        assert steps[at - 1]["with"]["role-to-assume"] == (
+            "${{ secrets.AWS_CODEX_BEDROCK_ROLE_ARN }}"
+        )
+        assert steps[at]["if"] == steps[at + 1]["if"]
+
+    def _run(
+        self, tmp_path: Path, fake_codex: str, model: str = "openai.example-model"
+    ) -> subprocess.CompletedProcess:
+        bash = _bash()
+        if bash is None or shutil.which("timeout") is None:
+            pytest.skip("the preflight needs Bash and timeout")
+        step = next(s for s in self._steps() if s.get("name") == self.STEP)
+        runner_temp = tmp_path / "rt"
+        cli = runner_temp / "review-cli" / "node_modules" / ".bin"
+        cli.mkdir(parents=True)
+        codex = cli / "codex"
+        codex.write_text(fake_codex, encoding="utf-8", newline="\n")
+        codex.chmod(0o755)
+        home = tmp_path / "home"
+        home.mkdir()
+        # The real configure step writes the capacity-fallback helper the
+        # preflight sources; the model line is then replaced with `model`.
+        configure = next(
+            s
+            for s in self._steps()
+            if s.get("name") == "Configure the review CLI for Amazon Bedrock"
+        )
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        }
+        subprocess.run(
+            [bash, "-e", "-c", configure["run"]],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            cwd=tmp_path,
+            env=env,
+        )
+        (home / ".codex" / "config.toml").write_text(
+            f'model_provider = "amazon-bedrock"\nmodel = "{model}"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        return subprocess.run(
+            [bash, "-c", step["run"]],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            cwd=tmp_path,
+            env=env,
+        )
+
+    # The fake writes its reply to the file after --output-last-message.
+    _ANSWERS = textwrap.dedent("""\
+        #!/usr/bin/env bash
+        while [ $# -gt 0 ]; do
+          if [ "$1" = "--output-last-message" ]; then printf 'OK\\n' > "$2"; fi
+          shift
+        done
+        """)
+
+    def test_an_answering_model_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_summary = tmp_path / "job-summary"
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(real_summary))
+        result = self._run(tmp_path, self._ANSWERS)
+        assert not real_summary.exists()
+        assert "openai.example-model" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "openai.example-model answered" in result.stdout
+
+    def test_an_uncallable_model_fails_and_is_named(self, tmp_path: Path) -> None:
+        refused = "#!/usr/bin/env bash\necho 'ERROR: model not authorized' >&2\nexit 1\n"
+        result = self._run(tmp_path, refused)
+        assert result.returncode == 1
+        assert "::error::The review model openai.example-model did not answer" in result.stdout
+        assert "model not authorized" in result.stdout
+
+    def test_a_throttled_primary_moves_the_job_to_the_fallback(self, tmp_path: Path) -> None:
+        # The fake answers only on the fallback model; on Astra it fails the
+        # way the CLI reports Bedrock throttling after its own retries.
+        fake = textwrap.dedent("""\
+            #!/usr/bin/env bash
+            if grep -q 'openai.gpt-6.2-astra' "$HOME/.codex/config.toml"; then
+              echo 'ERROR: exceeded retry limit, last status: 429 Too Many Requests'
+              exit 1
+            fi
+            while [ $# -gt 0 ]; do
+              if [ "$1" = "--output-last-message" ]; then printf 'OK\\n' > "$2"; fi
+              shift
+            done
+            """)
+        result = self._run(tmp_path, fake, model="openai.gpt-6.2-astra")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Preflight: openai.gpt-6.2-sol answered" in result.stdout
+        assert "retrying once on openai.gpt-6.2-sol" in result.stdout
+        config = (tmp_path / "home" / ".codex" / "config.toml").read_text(encoding="utf-8")
+        assert 'model = "openai.gpt-6.2-sol"' in config

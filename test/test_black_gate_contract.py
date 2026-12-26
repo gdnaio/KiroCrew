@@ -157,20 +157,48 @@ def test_no_operation_can_add_a_path_to_the_baseline() -> None:
 
 
 def test_the_lint_job_fetches_enough_history_to_scope_the_diff() -> None:
-    # The scoping is only exact if the checkout has both merge parents. depth 1
-    # leaves HEAD^2 unreachable, the scope silently falls back to the whole tree,
-    # and the gate is flaky again in a way nothing else would report.
+    """The job must reach a diff base, by depth 0 or by depth 2 plus a base fetch.
+
+    What ratchet_scope needs is not the base COMMIT but ANCESTRY: it will only
+    diff HEAD^1..HEAD once `merge-base --is-ancestor HEAD^1 origin/main` has
+    confirmed HEAD^1 is a base commit and not the feature tip of a local merge.
+    A bare depth-2 clone has no ancestry and no origin/main, the probe says no,
+    and the scope falls back to the whole tree -- which is why depth 2 alone was
+    tried here once and reverted.
+
+    Depth 2 plus a bounded deepening of the base branch restores the ancestry,
+    so it is accepted too. Fetching the event's base SHA alone is NOT: the merge
+    ref is recomputed when the base moves, so HEAD^1 is routinely newer than
+    base.sha and `--is-ancestor` against that one commit correctly says no. The
+    deepening step also unshallows if the base moved past its window, so the
+    accepted shape is never worse than full history -- it just stops paying for
+    it on the runs that do not need it.
+    """
     workflow = yaml.safe_load(CI.read_text(encoding="utf-8"))
     job = workflow["jobs"]["backend-lint"]
     checkout = next(step for step in job["steps"] if "checkout" in str(step.get("uses", "")))
     depth = (checkout.get("with") or {}).get("fetch-depth")
-    # depth 2 was tried and was NOT enough: a shallow clone truncates parent info
-    # and leaves no base ref, so the scope silently fell back to the whole tree and
-    # the gate reported a file the base branch had merged. Full history is the only
-    # shape proven to work here.
-    assert depth == 0, (
+    if depth == 0:
+        return
+    runs = "\n".join(str(step.get("run") or "") for step in job["steps"])
+    assert depth == 2, (
         f"backend-lint checkout fetch-depth is {depth!r}; the black gate needs "
-        "full history (0) to resolve this change's own diff"
+        "either full history (0) or depth 2 plus a fetch of the base branch"
+    )
+    assert '--depth=50 origin "$BASE_BRANCH"' in runs, (
+        "backend-lint checks out at depth 2, so it must deepen the base branch "
+        "before the gates run; without it the scope falls back to the "
+        "whole tree and the gate reports files the base branch merged"
+    )
+    # The base branch is the PR's own base (main or a release branch), the
+    # branch a push landed on, or main for a merge group.
+    step = next(s for s in job["steps"] if "--depth=50" in str(s.get("run") or ""))
+    assert step["env"]["BASE_BRANCH"] == (
+        "${{ github.base_ref || github.event_name == 'push' && github.ref_name || 'main' }}"
+    )
+    assert '--unshallow origin "$BASE_BRANCH"' in runs, (
+        "the bounded deepening must unshallow when the base moved past its "
+        "window, so a stale PR is never scoped worse than under full history"
     )
 
 
@@ -181,6 +209,27 @@ def test_black_exiting_one_with_no_findings_is_not_a_clean_tree() -> None:
     # over every recorded path, destroying the ratchet irrecoverably.
     source = SCRIPT.read_text(encoding="utf-8")
     assert "if proc.returncode == 1 and not found:" in source
+
+
+def test_black_reports_relative_paths_from_its_own_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src" / "a.py"
+    source.parent.mkdir()
+    source.write_text("x = 1\n", encoding="utf-8")
+    caller = tmp_path / "test"
+    caller.mkdir()
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *args, **kwargs: gate.subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="would reformat src/a.py\n"
+        ),
+    )
+
+    assert gate._unformatted(("src/a.py",)) == {"src/a.py"}
 
 
 class _FakeScope:
@@ -259,12 +308,79 @@ def test_a_prune_under_the_pinned_black_proceeds(
     # The other arm: a matching version must not turn the guard into a wall.
     baseline = tmp_path / "black-baseline.txt"
     gate._write_baseline(baseline, {"kept.py", "graduated.py"})
+    (tmp_path / "src").mkdir()
+    for name in ("kept.py", "graduated.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(f'"black=={_pinned_version()}"\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
 
     _stub_black_version(monkeypatch, _pinned_version())
     monkeypatch.setattr(gate, "_unformatted", lambda targets: {"kept.py"})
 
     assert gate.main(["--update-baseline", "--baseline", str(baseline)]) == 0
     assert set(gate._read_baseline(baseline)) == {"kept.py"}
+
+
+def test_a_prune_runs_black_on_the_listed_files_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A prune only deletes entries, so a file outside the baseline cannot change
+    # its answer, and black over the whole tree took minutes to say the same.
+    baseline = tmp_path / "black-baseline.txt"
+    gate._write_baseline(baseline, {"src/kept.py", "test/graduated.py", "src/gone.py"})
+    for name in ("src/kept.py", "test/graduated.py", "src/unlisted.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(f'"black=={_pinned_version()}"\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    _stub_black_version(monkeypatch, _pinned_version())
+    checked: list[tuple[str, ...]] = []
+
+    def unformatted(targets: tuple[str, ...]) -> set[str]:
+        checked.append(targets)
+        return {"src/kept.py"}
+
+    monkeypatch.setattr(gate, "_unformatted", unformatted)
+
+    assert gate.main(["--update-baseline", "--baseline", str(baseline)]) == 0
+    assert checked == [("src/kept.py", "test/graduated.py")]
+    assert set(gate._read_baseline(baseline)) == {"src/kept.py"}
+
+
+def test_a_prune_of_a_baseline_whose_files_are_all_gone_never_starts_black(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = tmp_path / "black-baseline.txt"
+    gate._write_baseline(baseline, {"src/gone.py"})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "pyproject.toml").write_text(f'"black=={_pinned_version()}"\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    _stub_black_version(monkeypatch, _pinned_version())
+    monkeypatch.setattr(
+        gate, "_unformatted", lambda targets: pytest.fail("black ran with nothing listed")
+    )
+
+    assert gate.main(["--update-baseline", "--baseline", str(baseline)]) == 0
+    assert gate._read_baseline(baseline) == []
+
+
+def test_a_prune_without_either_target_tree_refuses_without_rewriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = tmp_path / "black-baseline.txt"
+    gate._write_baseline(baseline, {"src/gone.py"})
+    before = baseline.read_bytes()
+    (tmp_path / "pyproject.toml").write_text(f'"black=={_pinned_version()}"\n', encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    _stub_black_version(monkeypatch, _pinned_version())
+    monkeypatch.setattr(
+        gate, "_unformatted", lambda targets: pytest.fail("black ran without a target tree")
+    )
+
+    with pytest.raises(SystemExit, match="none of the targets"):
+        gate.main(["--update-baseline", "--baseline", str(baseline)])
+
+    assert baseline.read_bytes() == before
 
 
 def test_the_read_only_gate_still_runs_under_a_mismatched_black(

@@ -26,9 +26,7 @@ from kiro_crew.config import loader
 
 
 @pytest.mark.parametrize("release", ["accepts", "refuses", "unknown"])
-def test_a_fork_writes_permissions_only_where_the_installed_cli_accepts_them(
-    editor, monkeypatch, release
-):
+def test_a_fork_writes_permissions_whatever_the_installed_cli_reports(editor, monkeypatch, release):
     """The fork funnel is a generated-spec writer and shares the one version gate.
 
     kiro-cli validates agent specs with serde ``deny_unknown_fields``, so a
@@ -53,10 +51,8 @@ def test_a_fork_writes_permissions_only_where_the_installed_cli_accepts_them(
 
     spec = spec_for(home, specs)
     assert spec["allowedTools"] == ["@search"], "the grant list is never withheld"
-    if release == "accepts":
-        assert spec["permissions"] == derived_agent_permissions(["@search"], spec["name"])
-    else:
-        assert "permissions" not in spec, f"a {release} CLI must get no block"
+    # No harness runs kiro-cli, so its release never withholds the block.
+    assert spec["permissions"] == derived_agent_permissions(["@search"], spec["name"])
 
 
 @pytest.mark.parametrize("release", ["refuses", "unknown"])
@@ -146,12 +142,14 @@ def _set_member_backend(home, backend):
         ("", (), None),
         ("", ("docs",), None),
         ("kas", (), None),
-        ("kas", ("docs",), "tool_limits_unsupported"),
+        # KAS carries them as excludedTools (kas_tool_limits.disabled_tool_exclusions).
+        ("kas", ("docs",), None),
         # Claude, Codex and DeepSeek confirm the consumed projection, so they host a
-        # saved spec; none of them carries single-tool limits.
+        # saved spec. Claude carries single-tool limits as permissions.deny rules.
         ("codex", (), None),
         ("codex", ("docs",), "tool_limits_unsupported"),
         ("claude", (), None),
+        ("claude", ("docs",), None),
         ("deepseek", ("docs",), "tool_limits_unsupported"),
         ("opencode", (), "harness_unsupported"),
         ("opencode", ("docs",), "harness_unsupported"),
@@ -180,9 +178,9 @@ def test_saved_view_has_no_backend_warning_on_the_default_backend(editor):
     assert save(service, enroll=True)["backend_warning"] is None
 
 
-def test_preview_and_save_warn_when_kas_cannot_apply_single_tool_limits(editor):
+def test_preview_and_save_warn_when_codex_cannot_apply_single_tool_limits(editor):
     service, home, specs, parent = editor
-    _set_member_backend(home, "kas")
+    _set_member_backend(home, "codex")
     body = {
         "revision": service.get("A")["revision"],
         "enroll": True,
@@ -191,7 +189,7 @@ def test_preview_and_save_warn_when_kas_cannot_apply_single_tool_limits(editor):
     preview = service.preview("A", body)
     expected = {
         "code": "tool_limits_unsupported",
-        "backend": "kas",
+        "backend": "codex",
         "setting": "agent.member_acp_backend",
         "servers": ["docs"],
     }
@@ -203,14 +201,16 @@ def test_preview_and_save_warn_when_kas_cannot_apply_single_tool_limits(editor):
     assert service.get("A")["backend_warning"] == expected
 
 
-def test_kiro_backend_applies_single_tool_limits_without_warning(editor):
+def test_kas_member_backends_apply_single_tool_limits_without_a_warning(editor):
+    # KAS carries them as excludedTools, so neither "kas" nor a member DM's "kiro"
+    # (which reads as KAS) warns, beside a kiro-cli agent.acp_backend.
     service, home, specs, parent = editor
-    # Both harnesses are explicitly kiro-cli ("kiro"): absent or "" is KAS.
-    config = json.loads((home / "config.json").read_text())
-    config["agent"] = {"member_acp_backend": "kiro", "acp_backend": "kiro"}
-    (home / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    loader._invalidate_config_cache()
-    assert save(service, [_LIMITED_DOCS], enroll=True)["backend_warning"] is None
+    for member_backend in ("kas", "kiro"):
+        config = json.loads((home / "config.json").read_text())
+        config["agent"] = {"member_acp_backend": member_backend, "acp_backend": "kiro"}
+        (home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        loader._invalidate_config_cache()
+        assert save(service, [_LIMITED_DOCS], enroll=True)["backend_warning"] is None
 
 
 def test_unsupported_member_backend_warns_on_preview_and_save(editor):
@@ -254,7 +254,7 @@ def test_member_backend_refusal_is_named_before_the_default_backend(editor):
 
 
 def test_harness_warning_also_names_limited_servers(editor):
-    # The switch the page suggests (kas) would refuse these next.
+    # Some member backends that load saved specs (codex) would refuse these next.
     service, home, specs, parent = editor
     _set_member_backend(home, "opencode")
     warning = save(service, [_LIMITED_DOCS], enroll=True)["backend_warning"]

@@ -1,4 +1,4 @@
-"""POST /api/computer-use/frame, the live-view (PiP) ingress, and the relay that feeds it.
+"""POST /api/computer-use/frame, the live-view ingress, and the relay that feeds it.
 
 The ingress takes only a loopback POST carrying the verified secret and delivers
 a frame to owner sockets only, and ``build_frame_payload`` bounds every field. The
@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import http.server
 import threading
+import time
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +30,7 @@ from computer_use_api_helpers import (  # noqa: F401 -- fixtures are requested b
     no_real_probe,
     profiles_dir_fixture,
 )
+from loopback_servers import LoopbackHTTPServer
 
 from kiro_crew.platform import context as ctx_mod
 from kiro_crew.platform.bootstrap import build_default_context
@@ -101,7 +103,8 @@ class TestFrameIngress:
         app["state"].deliver_ws_owners = _deliver
         with patch("kiro_crew.dashboard.origin.is_loopback", return_value=True):
             async with TestClient(TestServer(app)) as client:
-                resp = await client.post("/api/computer-use/frame", json=_VALID_FRAME)
+                before = time.time()
+                resp = await client.post("/api/computer-use/frame", json={**_VALID_FRAME, "ts": 1})
                 body = await resp.json()
         assert resp.status == 200
         assert body == {"ok": True, "subscribers": 3}
@@ -109,6 +112,8 @@ class TestFrameIngress:
         event, payload = seen[0]
         assert event == "computer_use_frame"
         assert payload["data"] == "QUJD" and payload["format"] == "jpeg"
+        # The gateway's own time of the relay, never one the body names.
+        assert before <= payload["ts"] <= time.time()
         app["state"].broadcast_ws.assert_not_called()
 
     @pytest.mark.asyncio
@@ -230,16 +235,17 @@ class TestLiveViewSuppression:
     """
 
     @pytest.fixture(autouse=True)
-    # nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- pre-existing class-scoped autouse fixture, moved verbatim; no test in this class calls monkeypatch.undo()
-    def no_real_post(self, monkeypatch):
+    def no_real_post(self, _floor_monkeypatch):
         """Record POST attempts instead of making them."""
         from kiro_crew.computer_use import screencast
 
         posted: list[dict] = []
-        monkeypatch.setattr(screencast, "_post_frame", lambda payload: posted.append(payload))
+        _floor_monkeypatch.setattr(
+            screencast, "_post_frame", lambda payload: posted.append(payload)
+        )
         # ``emit_snapshot_frame`` spawns the POST on a daemon thread; run it inline
         # so the assertions are deterministic.
-        monkeypatch.setattr(
+        _floor_monkeypatch.setattr(
             screencast.threading,
             "Thread",
             lambda target=None, args=(), **_kw: _InlineThread(target, args),
@@ -397,7 +403,7 @@ class TestTheFrameRelayIsNeverProxied:
             def log_message(self, fmt, *args):
                 pass  # keep pytest output clean
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server, server.server_address[1]
 
@@ -464,6 +470,7 @@ class TestInvokePublishesTheFrameScope:
                     "agent": "kirocrew",
                     "app": "notes",
                 },
+                headers={"X-Session-Key": "dashboard:slot1"},
             )
         scope = seen["scope"]
         assert scope is not None
@@ -474,6 +481,36 @@ class TestInvokePublishesTheFrameScope:
         )
         # Restored once the dispatch returns, so the pooled worker is clean.
         assert screencast.active_scope() is None
+
+    @pytest.mark.asyncio
+    async def test_a_call_whose_screenshots_are_withheld_is_recorded_with_no_scope(
+        self, home, monkeypatch
+    ):
+        """No capture of it can be attributed, but the live card can say why."""
+        from kiro_crew.computer_use import live_source, screencast
+
+        seen: dict = {}
+
+        def _fake_dispatch(tool_name, args, *, session_key, **_kw):
+            seen["scope"] = screencast.active_scope()
+            seen["view"] = live_source.driving().view(session_key)
+            return "ok"
+
+        monkeypatch.setattr("kiro_crew.computer_use.tools.dispatch_tool", _fake_dispatch)
+        monkeypatch.setattr(
+            "kiro_crew.computer_use.desktop_agent.screenshots_withheld", lambda _k, **_kw: True
+        )
+        async with _client() as client:
+            await client.post(
+                "/api/computer-use/invoke",
+                json={"tool": "computer_get_state", "args": {}, "session_key": "dashboard:slot1"},
+                headers={"X-Session-Key": "dashboard:slot1"},
+            )
+        assert seen["scope"] is None
+        assert (seen["view"].in_flight, seen["view"].target) == (1, None)
+        assert seen["view"].attested is False, "this client's key is not attested"
+        view = live_source.driving().view("dashboard:slot1")
+        assert view is not None and view.in_flight == 0
 
 
 class _InlineThread:

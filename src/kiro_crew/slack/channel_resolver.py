@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CACHE_FILENAME = "slack-channels.cache.json"
-_CACHE_TTL_SECS = 3600  # 1 hour
+_CACHE_TTL_SECS = 60 * 60
 _REFRESH_LOCK_TIMEOUT_SECS = 30
 
 
@@ -131,7 +131,8 @@ class ChannelNameResolver:
                 merged.update(new_names)
                 self._names = merged
             self._fetched_at = time.time()
-            self._save_to_disk()
+            # _names is replaced above, never mutated, so the thread reads a stable dict.
+            await asyncio.to_thread(self._save_to_disk)
         except Exception as exc:
             logger.warning("Failed to refresh channel name cache: %s", exc)
         finally:

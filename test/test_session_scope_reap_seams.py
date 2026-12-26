@@ -26,6 +26,7 @@ import pytest
 from session_scope_reap_helpers import (  # noqa: F401 -- the autouse fixture registers by import
     _NOW,
     _enter_us_for_age,
+    _fake_pidfd,
     _make_proc,
     _make_scope,
     _ModuleProxy,
@@ -37,6 +38,7 @@ from session_scope_reap_helpers import (  # noqa: F401 -- the autouse fixture re
 )
 
 from kiro_crew import session_scope_reap as r
+from kiro_crew.testing.wait import finished
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Agent scope reaping is Linux-only")
 
@@ -87,25 +89,16 @@ def test_systemctl_uses_trusted_absolute_path(monkeypatch):
 def test_pidfd_pin_precedes_ownership_and_signal(monkeypatch, tmp_path):
     events = []
     scope = _make_scope(tmp_path / "slice", "run-u1.scope", [201])
-    monkeypatch.setattr(
-        r,
-        "os",
-        _ModuleProxy(
-            r.os,
-            pidfd_open=lambda _pid: events.append("pin") or 71,
-            close=lambda _fd: events.append("close"),
-        ),
-    )
+    monkeypatch.setattr(r, "os", _ModuleProxy(r.os, close=lambda _fd: events.append("close")))
     monkeypatch.setattr(
         r,
         "_scope_owned_pids",
         lambda _members, _reads: events.append("verify") or ({201}, ""),
     )
-    monkeypatch.setattr(
-        r.signal,
-        "pidfd_send_signal",
+    _fake_pidfd(
+        monkeypatch,
+        lambda _pid: events.append("pin") or 71,
         lambda _fd, _sig: events.append("signal"),
-        raising=False,
     )
 
     sent, reason = r._pidfd_signal_owned(201, signal.SIGTERM, [201], scope, tmp_path, {})
@@ -124,15 +117,8 @@ def test_pidfd_skips_pid_removed_from_scope_before_pin(monkeypatch, tmp_path):
         (scope / "cgroup.procs").write_text("")
         return 71
 
-    monkeypatch.setattr(
-        r, "os", _ModuleProxy(r.os, pidfd_open=pin_after_pid_reuse, close=lambda _fd: None)
-    )
-    monkeypatch.setattr(
-        r.signal,
-        "pidfd_send_signal",
-        lambda _fd, _sig: signalled.append(201),
-        raising=False,
-    )
+    monkeypatch.setattr(r, "os", _ModuleProxy(r.os, close=lambda _fd: None))
+    _fake_pidfd(monkeypatch, pin_after_pid_reuse, lambda _fd, _sig: signalled.append(201))
 
     sent, reason = r._pidfd_signal_owned(201, signal.SIGTERM, [201], scope, proc, {})
 
@@ -144,14 +130,32 @@ def test_pidfd_process_lookup_is_quiet(monkeypatch, tmp_path):
     def gone(_pid):
         raise ProcessLookupError
 
-    monkeypatch.setattr(r.os, "pidfd_open", gone, raising=False)
-    monkeypatch.setattr(r.signal, "pidfd_send_signal", lambda *_args: None, raising=False)
+    _fake_pidfd(monkeypatch, gone)
     assert r._pidfd_signal_owned(201, signal.SIGTERM, [201], tmp_path, tmp_path, {}) == (False, "")
 
 
-def test_pidfd_unavailable_never_falls_back_to_numeric_kill(monkeypatch, tmp_path):
+def test_a_python_without_the_pidfd_wrappers_signals_through_the_raw_syscalls(
+    monkeypatch, tmp_path
+):
+    proc = tmp_path / "proc"
+    _make_proc(proc, 201, pgrp=200)
+    scope = _make_scope(tmp_path / "slice", "run-u1.scope", [201])
+    calls = []
     monkeypatch.delattr(r.os, "pidfd_open", raising=False)
-    monkeypatch.delattr(r.signal, "pidfd_send_signal", raising=False)
+    monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+    monkeypatch.setattr(
+        r._process_group_supervisor, "_syscall", lambda *args: calls.append(args) or 71
+    )
+    monkeypatch.setattr(r, "os", _ModuleProxy(r.os, close=lambda _fd: None))
+
+    sent = r._pidfd_signal_owned(201, signal.SIGTERM, [201], scope, proc, {201: 4242})
+
+    assert sent == (True, "")
+    assert calls == [(434, 201, 0), (424, 71, signal.SIGTERM, None, 0)]
+
+
+def test_pidfd_unavailable_never_falls_back_to_numeric_kill(monkeypatch, tmp_path):
+    monkeypatch.setattr(r.platform_compat, "IS_LINUX", False)
     monkeypatch.setattr(
         r.platform_compat,
         "kill_pid",
@@ -168,8 +172,7 @@ def test_pidfd_open_oserror_never_falls_back(monkeypatch, tmp_path):
     def unsupported(_pid):
         raise OSError(38, "not implemented")
 
-    monkeypatch.setattr(r.os, "pidfd_open", unsupported, raising=False)
-    monkeypatch.setattr(r.signal, "pidfd_send_signal", lambda *_args: None, raising=False)
+    _fake_pidfd(monkeypatch, unsupported)
     monkeypatch.setattr(
         r.platform_compat,
         "kill_pid",
@@ -264,8 +267,7 @@ def test_complete_tracking_snapshot_proceeds(monkeypatch, tmp_path):
     monkeypatch.setattr(r, "_instance_scope_dir", lambda: (tmp_path, ""))
     monkeypatch.setattr(session_pid, "_read_tracked_agent_pids", lambda: ({201}, True))
     monkeypatch.setattr(r, "_cached_gateway_boot_us", lambda: 1)
-    # flake-ok: pre-existing worker-wide rebind of the stdlib time.clock_gettime (r.time is the stdlib module) for one synchronous call, restored at teardown; moved verbatim, tracked for a de-flake pass
-    monkeypatch.setattr(r.time, "clock_gettime", lambda _clock: _NOW)
+    monkeypatch.setattr(r, "time", _ModuleProxy(r.time, clock_gettime=lambda _clock: _NOW))
 
     def fake_reap(*_args, **kwargs):
         seen.update(kwargs)
@@ -281,6 +283,7 @@ def test_complete_tracking_snapshot_proceeds(monkeypatch, tmp_path):
 
 def test_gateway_boot_monotonic_us_matches_real_proc_start():
     before_mono = r.time.clock_gettime(r.time.CLOCK_MONOTONIC)
+    before_boot = r.time.clock_gettime(r.time.CLOCK_BOOTTIME)
     boot_us = r.gateway_boot_monotonic_us()
     after_mono = r.time.clock_gettime(r.time.CLOCK_MONOTONIC)
     after_boot = r.time.clock_gettime(r.time.CLOCK_BOOTTIME)
@@ -290,12 +293,20 @@ def test_gateway_boot_monotonic_us_matches_real_proc_start():
     raw = Path("/proc/self/stat").read_bytes()
     start_ticks = int(raw[raw.rfind(b")") + 1 :].split()[19])
     clk_tck = r.os.sysconf("SC_CLK_TCK")
-    expected_us = int((after_mono - (after_boot - start_ticks / clk_tck)) * 1_000_000)
+    start_s = start_ticks / clk_tck
 
     assert isinstance(boot_us, int)
     assert int(before_mono * 1_000_000) >= boot_us
-    # flake-ok: pre-existing 2 s tolerance between real CLOCK_MONOTONIC and CLOCK_BOOTTIME samples and the kernel's own stat line; moved verbatim, tracked for a de-flake pass
-    assert abs(boot_us - expected_us) < 2_000_000
+    # The reader's boot time is monotonic minus (boot clock minus process start), and
+    # each of its two readings lies between the samples taken on either side of the call.
+    # The kernel reports the start in whole ticks, so the true start lies in
+    # [start_s, start_s + one tick). The bounds are the measured samples, not a tolerance;
+    # the 1e-6 s slack covers the reader's truncation to whole microseconds.
+    lower_s = before_mono - after_boot + start_s
+    upper_s = after_mono - before_boot + start_s + 1 / clk_tck
+    assert (
+        lower_s - 1e-6 <= boot_us / 1_000_000 <= upper_s + 1e-6
+    ), f"boot_us={boot_us} outside the bracket [{lower_s}, {upper_s}] s"
 
 
 def _own_stat(proc_root: Path, raw: bytes) -> None:
@@ -438,12 +449,8 @@ def test_pidfd_send_error_survives_close_error(monkeypatch, tmp_path):
         closed.append(fd)
         raise OSError(5, "close failed")
 
-    monkeypatch.setattr(
-        r,
-        "os",
-        _ModuleProxy(real_os, pidfd_open=lambda _pid: 71, close=close_error),
-    )
-    monkeypatch.setattr(r.signal, "pidfd_send_signal", send_error, raising=False)
+    monkeypatch.setattr(r, "os", _ModuleProxy(real_os, close=close_error))
+    _fake_pidfd(monkeypatch, lambda _pid: 71, send_error)
 
     sent, reason = r._pidfd_signal_owned(201, signal.SIGTERM, [201], scope, proc, {})
 
@@ -604,8 +611,10 @@ async def test_periodic_ticks_reclaim_successive_runtime_trees_without_gateway_r
     monkeypatch.setattr(cleanup, "_sweep_untracked_mcps", record_tick)
     with ThreadPoolExecutor(max_workers=1) as executor:
         monkeypatch.setattr(session, "maintenance_executor", lambda: executor)
-        # flake-ok: pre-existing 10 s ceiling over a real one-worker executor hop; moved verbatim, tracked for a de-flake pass
-        await asyncio.wait_for(cleanup._run_cleanup_ticks(cleanup._adopt_idle_policy()), 10)
+        await finished(
+            cleanup._run_cleanup_ticks(cleanup._adopt_idle_policy()),
+            "ten cleanup ticks over the one-worker executor",
+        )
     assert ticks == list(range(5)) * 2
     assert summaries == [0, 0, 1, 0] * 2
     assert rec.killed == rec.slept == []

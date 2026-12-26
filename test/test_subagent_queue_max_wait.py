@@ -1,17 +1,11 @@
 """A spawn queued for memory waits at most ``agent.subagent_queue_max_wait_secs``.
 
-Owner decision A1: a memory wait is finite. A row the memory floor keeps deferring
-past the bound ends in ONE delivered terminal,
-``never started: waiting for memory``, and leaves its parent's queued count at 0.
-The bound is read live (no restart) and ``0`` turns it off.
+Past the bound a deferred row ends in one delivered terminal, ``never started: waiting for
+memory``, with its parent's queued count at 0. The bound is read live and ``0`` turns it off.
 
-Every test drives the real ``SubagentManager`` pump against a real task store on
-a virtual store clock (``overload_fakes.Clock``), so "thirty minutes later" is one
-``advance`` and nothing sleeps for it. The admit wait is the production 30 s on
-that clock, so each deferral parks a row for 30 virtual seconds and the time a
-row spends parked is what the bound measures; the pump's own wall-clock wake-ups
-(``call_later(30)``) never fire inside a test, so only the passes a test drives
-run.
+Tests drive the real pump against a real task store on a virtual clock
+(``overload_fakes.Clock``). Each deferral parks a row for the production 30 s admit wait on
+that clock; the pump's wall-clock ``call_later(30)`` never fires, so only driven passes run.
 """
 
 from __future__ import annotations
@@ -27,6 +21,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _hot_reload_helpers import change
+from idle_tab_drain_helpers import (  # noqa: F401 -- the autouse fixture registers by import
+    _idle_tab_drains_head_as_turn,
+    open_idle_tab,
+)
 from overload_fakes import (
     Clock,
     mock_ctx,
@@ -581,7 +579,9 @@ def _later_store(h: _Harness) -> taskq.TaskStore:
     return taskq.TaskStore(h.mgr._taskq.path, clock=h.clock, network_fs=False).open()
 
 
-def _write_lost_expiries(path: Path, agent_ids: list[str]) -> None:
+def _write_lost_expiries(
+    path: Path, agent_ids: list[str], *, error: str = QUEUED_WAIT_EXPIRED_TEXT
+) -> None:
     """An earlier process ended each wait and was lost before reporting it."""
     earlier = taskq.TaskStore(path, network_fs=False).open()
     try:
@@ -594,9 +594,7 @@ def _write_lost_expiries(path: Path, agent_ids: list[str]) -> None:
                     params={"task": "lost report", "parent_session_key": _PARENT},
                 )
             )
-            assert earlier.finish(
-                agent_id, taskq.FAILED, error=QUEUED_WAIT_EXPIRED_TEXT, report_owed=True
-            )
+            assert earlier.finish(agent_id, taskq.FAILED, error=error, report_owed=True)
     finally:
         earlier.close()
 
@@ -810,6 +808,30 @@ class TestAnExpiryOutlivesItsProcess:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
+    async def test_a_replay_reports_the_terminal_each_row_was_failed_with(
+        self, monkeypatch, caplog
+    ) -> None:
+        # The sweep fails a row the per-lane share held with the share's terminal;
+        # replayed after a lost process, its report and its WARNING say the same.
+        from kiro_crew.subagent_wait_reasons import LANE_SHARE_NEVER_STARTED
+
+        caplog.set_level(logging.WARNING, logger="kiro_crew.subagent_manager.admission")
+        async with _harness(monkeypatch) as h:
+            _write_lost_expiries(h.mgr._taskq.path, ["deadbeefdeadbeef"])
+            _write_lost_expiries(
+                h.mgr._taskq.path, ["feedfacefeedface"], error=LANE_SHARE_NEVER_STARTED
+            )
+            h.mgr._admission.taskq_boot_dispatch()
+            await _until_delivered(h, 2)
+            assert {d.id: d.error for d in h.delivered} == {
+                "deadbeefdeadbeef": QUEUED_WAIT_EXPIRED_TEXT,
+                "feedfacefeedface": LANE_SHARE_NEVER_STARTED,
+            }
+        (line,) = [r.getMessage() for r in caplog.records if "feedfacefeedface" in r.getMessage()]
+        assert LANE_SHARE_NEVER_STARTED in line and "memory" not in line, line
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(60)
     async def test_a_refused_read_leaves_the_replay_to_the_next_sweep(self, monkeypatch) -> None:
         async with _harness(monkeypatch) as h:
             _write_lost_expiries(h.mgr._taskq.path, ["deadbeefdeadbeef"])
@@ -880,12 +902,9 @@ _WAVE_PARENT = "dashboard:main"
 def _through_the_gateway(h: _Harness, stream: Any = None) -> Any:
     """The real gateway ``_subagent_done`` as *h*'s ``on_done``, over an idle slot.
 
-    The slot keeps a real content-keyed delivery ledger and the dashboard settles
-    it through the real manager, as production wires ``DashboardState(subagents=
-    <the manager>)``. Yields ``(injected, marked)``: the turns injected into the
-    parent, and the run folders ``mark_delivered`` tombstoned. A channel or cron
-    parent is injected through the parent's session instead, by *stream* in
-    place of ``stream_and_collect``.
+    The slot keeps a real delivery ledger settled through the real manager. Yields
+    ``(injected, marked)``. A channel or cron parent is injected by *stream* in place of
+    ``stream_and_collect``.
     """
     from unittest.mock import patch
 
@@ -900,6 +919,7 @@ def _through_the_gateway(h: _Harness, stream: Any = None) -> Any:
     orch.ctx_builder.build_message = MagicMock(return_value=("the announce", None))
     orch.dashboard_state = _mock_dashboard_state()
     slot = MagicMock()
+    open_idle_tab(slot)
     slot.mode = "chat"
     slot.running = False
     slot.task = None
@@ -929,7 +949,7 @@ def _through_the_gateway(h: _Harness, stream: Any = None) -> Any:
             _on_consumed()
 
     with (
-        patch("kiro_crew.slack.gateway._run_chat", consuming_run_chat),
+        patch("kiro_crew.dashboard.chat_runner._run_chat", consuming_run_chat),
         patch("kiro_crew.slack.gateway.session_store_for_turn", AsyncMock(return_value="")),
         patch(
             "kiro_crew.slack.gateway.stream_and_collect",
@@ -1081,6 +1101,7 @@ class TestADigestHeldExpiryStaysOwed:
         info = subagent_mod.SubagentInfo(id="e1", task="t", error=QUEUED_WAIT_EXPIRED_TEXT)
         info._report_owed = True
         slot = MagicMock()
+        open_idle_tab(slot)
         GatewayOrchestrator._defer_queued_delivery(slot, "announce", info, flush_only=False)
         slot.note_pending_subagent_delivery.assert_called_once_with(
             "announce", [SubagentDelivery("e1", 0.0, 0.0, report_owed=True)]
@@ -1089,6 +1110,7 @@ class TestADigestHeldExpiryStaysOwed:
         # An ordinary failed run still owes no mark: its own tombstone stands.
         plain = subagent_mod.SubagentInfo(id="f1", task="t", error="boom")
         slot = MagicMock()
+        open_idle_tab(slot)
         GatewayOrchestrator._defer_queued_delivery(slot, "announce", plain, flush_only=False)
         slot.note_pending_subagent_delivery.assert_called_once_with("announce", [])
 

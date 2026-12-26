@@ -112,14 +112,16 @@ class TestNotifMeta:
         assert "slack_link" in result
         assert "C123" in result["slack_link"]
 
-    def test_cron_key_returns_none(self):
-        assert GatewayOrchestrator._notif_meta("cron:j1") is None
-
-    def test_subagent_key_returns_none(self):
-        assert GatewayOrchestrator._notif_meta("subagent:a1") is None
-
-    def test_hook_key_returns_none(self):
-        assert GatewayOrchestrator._notif_meta("hook:h1") is None
+    @pytest.mark.parametrize(
+        "key",
+        [
+            pytest.param("cron:j1", id="test_cron_key_returns_none"),
+            pytest.param("subagent:a1", id="test_subagent_key_returns_none"),
+            pytest.param("hook:h1", id="test_hook_key_returns_none"),
+        ],
+    )
+    def test_background_key_returns_none(self, key: str):
+        assert GatewayOrchestrator._notif_meta(key) is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -186,8 +188,15 @@ class TestNotifyNudgeExpired:
             )
             state = MagicMock()
             GatewayOrchestrator._notify_nudge_expired(self._orch(state), loop)
-            _args, _kwargs = state.notify.call_args
-            body = _args[2]
+            if expect_no_action:
+                # A merge needs nothing from the user: a passive payload on the bus.
+                state.notify.assert_not_called()
+                payload = state.notification_bus.push.call_args.args[0]
+                assert payload.priority == "passive"
+                body = payload.body
+            else:
+                state.notification_bus.push.assert_not_called()
+                body = state.notify.call_args.args[2]
             assert ("No action needed" in body) is expect_no_action, (outcome, body)
             if not expect_no_action:
                 assert "reopen" in body.lower(), body
@@ -201,7 +210,10 @@ class TestNotifyNudgeExpired:
         assert "24 of 24" in args[2]
         # Dashboard loops bind on the BARE slot key; the notification must
         # still deep-link, which requires re-qualifying it for _notif_meta.
-        assert kwargs["meta"] == {"slot": "chat-7-1700000000"}
+        assert kwargs["meta"] == {
+            "slot": "chat-7-1700000000",
+            "loop_waits": "chat-7-1700000000",
+        }
 
     def test_channel_loop_gets_no_synthesized_meta(self):
         """A channel key must not be fed to _notif_meta at all.
@@ -209,25 +221,28 @@ class TestNotifyNudgeExpired:
         Its generic ``chan:ts`` split would read the NAMESPACE as the channel
         id — ``slack:1700000000.123456`` became a link to an "archives/slack"
         channel, and a Discord loop got a Slack URL. Asserting only "not a
-        slot" passed on exactly that bogus link, so assert the value exactly.
+        slot" passed on exactly that bogus link, so assert the value exactly: the
+        loop's own key, which names the wait and links nowhere.
         """
         for key in ("slack:1700000000.123456", "discord:kirocrew:direct:42"):
             state = MagicMock()
             loop = self._loop(slot_key=key)
-            GatewayOrchestrator._notify_nudge_expired(self._orch(state), loop)
+            assert GatewayOrchestrator._notify_nudge_expired(self._orch(state), loop) is True, key
             state.notify.assert_called_once()
-            assert state.notify.call_args.kwargs["meta"] is None, key
+            assert state.notify.call_args.kwargs["meta"] == {"loop_waits": key}, key
 
     def test_no_dashboard_state_is_a_noop(self):
-        # Must not raise when the dashboard isn't wired up (Slack-only host).
-        GatewayOrchestrator._notify_nudge_expired(self._orch(None), self._loop())
+        # A Slack-only host has no dashboard to notify, so nothing was delivered.
+        assert GatewayOrchestrator._notify_nudge_expired(self._orch(None), self._loop()) is False
 
     def test_notify_failure_never_propagates(self):
         """Runs inside the observer loop — an exception here would also skip
         the WS broadcast that follows it, so it must be swallowed."""
         state = MagicMock()
         state.notify.side_effect = RuntimeError("bus down")
-        GatewayOrchestrator._notify_nudge_expired(self._orch(state), self._loop())
+        delivered = GatewayOrchestrator._notify_nudge_expired(self._orch(state), self._loop())
+        state.notify.assert_called_once()
+        assert delivered is False
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -320,7 +335,6 @@ class TestHeartbeatCallback:
             mock_hs.return_value = mock_hs_inst
             await orch._init_heartbeat()
 
-        # Get the on_task callback
         callback = mock_hs.call_args[1]["on_task"]
 
         with patch(
@@ -411,13 +425,11 @@ class TestDeliverResultTruncation:
         slot.queue_depth = 0
         ds.resolve_slot = MagicMock(return_value=slot)
         orch.dashboard_state = ds
-        # Create a result larger than MAX_PROMPT_BYTES
         large_result = "x" * 200000
         with patch("kiro_crew.slack.gateway.sel") as mock_sel:
             mock_sel.return_value.log_api_access = MagicMock()
             await orch._deliver_result("T", "s", large_result, "prompt:dashboard:s1")
         slot.enqueue_or_run_prompt.assert_called_once()
-        # Verify the prompt was truncated
         call_args = slot.enqueue_or_run_prompt.call_args[0]
         assert len(call_args[0].encode("utf-8")) <= 131072 + 100  # MAX_PROMPT_BYTES + overhead
 
@@ -443,7 +455,6 @@ class TestAutonudgeFire:
                 mock_ans.return_value = mock_inst
                 await orch._init_autonudge()
 
-        # Get the on_fire callback
         on_fire = mock_ans.call_args[1]["on_fire"]
         loop = MagicMock()
         loop.id = "loop1"
@@ -458,12 +469,8 @@ class TestAutonudgeFire:
     async def test_fire_slot_missing(self):
         """Fire with missing slot → removes loop.
 
-        The rehydrate fallback is stubbed to a miss because that is what "slot
-        missing" means here. It is stubbed explicitly rather than relying on the
-        mock dashboard state's MagicMock metadata reading as ``closed`` and the
-        rehydrate helper's closed-guard bailing: the fire path passes
-        ``adopt_closed=True`` (idle archival must not destroy a loop), so that
-        accident does not stop the walk.
+        The rehydrate fallback is stubbed to a miss explicitly: the fire path passes
+        ``adopt_closed=True``, so MagicMock metadata reading as ``closed`` would not stop it.
         """
         orch = _make_orchestrator()
         ds = _mock_dashboard_state()

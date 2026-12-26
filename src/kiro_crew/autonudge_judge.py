@@ -46,6 +46,8 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from kiro_crew import validation as _validation
+from kiro_crew.autonudge_judge_phrases import ending_phrase, screen_phrase  # noqa: F401
+from kiro_crew.credential_cut import MARK, cut_head, hides
 from kiro_crew.decisions.log import MAX_VERDICT_ID_CHARS as _MAX_VERDICT_ID_CHARS
 from kiro_crew.decisions.points import nudge_wake as point
 from kiro_crew.hooks import _HOST_READ_ONLY_BUILTIN_TOOLS
@@ -143,11 +145,12 @@ def parse_targets(
     # default to what the MESSAGE names. Both shapes, not just pull requests -- a
     # conductor's instruction names the sessions it patrols, and requiring those to be
     # repeated in ``targets`` would mean a brief that looks armed and watches nothing.
+    # Not cut at MAX_TARGETS: the collector reads only the first MAX_TARGETS and
+    # counts the rest as dropped, and cutting here would hide that overflow from it,
+    # so a calm reading of the sessions that fit would pass for a complete one.
     for match in SESSION_TARGET_IN_TEXT_RE.findall(message or ""):
         if match not in out and SESSION_TARGET_RE.fullmatch(match):
             out.append(match)
-        if len(out) >= MAX_TARGETS:
-            break
     if _pr_subject(message):
         # The whole message, because pull-request inference reads the original
         # spelling (it carries the host a URL-armed watch is entitled to) rather
@@ -690,7 +693,9 @@ def pr_observation_is_about(
     Otherwise *target* is put through the same inference :func:`parse_targets`
     already admits it by, and either the watched side infers to the same identity --
     host included, since one slug on two servers is two pull requests -- or the
-    inferred ``kind`` and ``subject`` equal the pair the monitor is bound to.
+    inferred ``kind`` and ``subject`` equal the pair the monitor is bound to. Subjects
+    compare through :func:`~kiro_crew.probes.targets.same_subject`, so a brief
+    spelling the slug in another letter case still names the watched pull request.
 
     That third way is what a GATED loop needs. ``monitor_watch`` stores the caller's
     own canonical URL, so the first two ways cover it; ``infer_monitor`` stores the
@@ -708,6 +713,8 @@ def pr_observation_is_about(
     ``False`` on every doubtful case, which drops the target: the collector counts a
     drop, and a tick with no evidence answers FALLBACK, which fires.
     """
+    from kiro_crew.probes.targets import same_subject
+
     kind = (monitor_kind or "").strip()
     watched = (monitor_target or "").strip()
     requested = (target or "").strip()
@@ -715,7 +722,11 @@ def pr_observation_is_about(
         return False
     if isinstance(observation, Mapping):
         labelled = observation.get("target")
-        if isinstance(labelled, str) and labelled.strip() and labelled.strip() != watched:
+        if (
+            isinstance(labelled, str)
+            and labelled.strip()
+            and not same_subject(kind, labelled.strip(), kind, watched)
+        ):
             return False
         observed_kind = observation.get("kind")
         if (
@@ -729,9 +740,10 @@ def pr_observation_is_about(
     identity = _pr_identity(requested)
     if identity is None:
         return False
-    if identity == _pr_identity(watched):
+    other = _pr_identity(watched)
+    if other is not None and other[2] == identity[2] and same_subject(*identity[:2], *other[:2]):
         return True
-    return (identity[0], identity[1]) == (kind, watched)
+    return same_subject(identity[0], identity[1], kind, watched)
 
 
 #: The remark kinds the fetcher reports, mapped to the evidence kind each becomes.
@@ -797,8 +809,24 @@ def _remark_items(
         # from "we lost the same thing we already answered about hours ago".
         if isinstance(first_seen, bool):
             row["first_seen_this_tick"] = first_seen
+        # The lead puts the body in the middle of a line, where a key read only at a
+        # line's start is not read. A body cut to the mark alone (one long run with no
+        # space) says nothing either.
+        if entry.get("credential_cut") is True or text == MARK or hides(text, rendered):
+            row["credential_cut"] = True
         items.append(row)
     return items
+
+
+def _finite_float(value: object) -> float | None:
+    """*value* as a finite float; None for a bool, a non-number, NaN, infinity or an oversized int."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _age_seconds_of(age: object, at: object, clock: float) -> float:
@@ -808,8 +836,9 @@ def _age_seconds_of(age: object, at: object, clock: float) -> float:
     it is the age at observation rather than at judging, so two remarks fetched
     together keep their relative order even when the tick takes a moment.
     """
-    if isinstance(age, (int, float)) and not isinstance(age, bool) and math.isfinite(float(age)):
-        return max(0.0, float(age))
+    measured = _finite_float(age)
+    if measured is not None:
+        return max(0.0, measured)
     return _age_from_ts(at, clock)
 
 
@@ -1003,8 +1032,8 @@ def criteria_of(spec: Mapping[str, Any] | None) -> tuple[str, str]:
     wake = spec.get("wake_when", "")
     quiet = spec.get("quiet_when", "")
     return (
-        wake[: point.MAX_CRITERION_CHARS] if isinstance(wake, str) else "",
-        quiet[: point.MAX_CRITERION_CHARS] if isinstance(quiet, str) else "",
+        cut_head(wake, point.MAX_CRITERION_CHARS) if isinstance(wake, str) else "",
+        cut_head(quiet, point.MAX_CRITERION_CHARS) if isinstance(quiet, str) else "",
     )
 
 
@@ -1075,39 +1104,6 @@ DEFAULT_QUIET_WHEN = (
 #: default, because only the first is evidence that their criterion works.
 BRIEF_DEFAULT = "default"
 BRIEF_CUSTOM = "custom"
-
-
-def screen_phrase() -> str:
-    """What a gated loop's wake depends on, as one clause for a user-facing text.
-
-    Named from the SCREEN rather than from a fixed set of signals, because there is
-    no fixed set any more: every tick is read against the loop's own wake criteria,
-    or against the shipped default when it named none. A text that spelled out a
-    list of wake reasons would be promising a rule the judge does not follow.
-
-    The second clause is there because the screening is not always available: a loop
-    that names no criteria is screened only where its owner granted this point's
-    egress scope, and one that names its own needs a judge lane armed. Neither holds
-    on a stock install, and a promise that every tick is screened would be read as
-    covering exactly the machine where it is not. What is still free there is a
-    subject that did not change, which the reading answers on its own.
-    """
-    return (
-        "every tick is read against your own wake criteria, or the shipped default "
-        "brief when you name none, so progress that does not need you costs no turn; "
-        "where no judge lane is available only an unchanged subject is free, and "
-        "anything else spends the turn"
-    )
-
-
-def ending_phrase() -> str:
-    """What ENDS a watch, as one clause. Capitalised to open a sentence.
-
-    One mapping, and it is deterministic: the judge cannot end a watch, because
-    ending one is the verdict an owner cannot recover by waiting and the judge reads
-    text a third party wrote.
-    """
-    return "A merge or a close"
 
 
 def default_spec() -> dict[str, Any]:
@@ -1185,17 +1181,17 @@ READ_ONLY_BUILTIN_TOOLS: frozenset[str] = _HOST_READ_ONLY_BUILTIN_TOOLS | frozen
 
 #: An MCP tool call ALWAYS counts as mutating. There is deliberately no read-only
 #: allowlist for the MCP tier, and that is a conclusion from evidence rather than an
-#: oversight. Three review rounds on this change found three separate tools whose names
+#: oversight. At least three separate tools have names that
 #: read but whose implementations lazily BUILD what they serve, each on an ordinary
 #: cold-cache path: ``local_knowledge_search`` reaches the FTS index migration,
 #: ``skill_search`` reaches ``SkillSearchIndex.sync`` (DDL, INSERT, and a DROP on a
 #: tokenizer bump), and ``list_sessions(summarize=true)`` persists a summary sidecar and
-#: spends an LLM call. The set that named them held 25 entries, each asserting "this
-#: cannot write", and nothing anywhere checked one of those claims.
+#: spends an LLM call. A read-only set would assert "this cannot write" for each entry,
+#: and nothing would check one of those claims.
 #:
-#: A fourth round settled it past argument by naming ``memory_recall``, ``learn_list`` and
-#: ``search_chat_history`` -- including the one entry that had been audited and judged the
-#: right SHAPE, because it issues a GET rather than a POST. The shape was irrelevant: the
+#: ``memory_recall``, ``learn_list`` and ``search_chat_history`` show the same thing,
+#: including the one entry that looks like the right SHAPE because it issues a GET rather
+#: than a POST. The shape is irrelevant: the
 #: handler behind that GET reaches ``_repair_notebook_index``, and
 #: ``search_chat_history`` reaches ``history_index._ensure_open``, which does ``mkdir``,
 #: sets ``journal_mode=WAL`` and runs ``DROP TABLE IF EXISTS`` on an index-version bump.
@@ -1215,6 +1211,11 @@ READ_ONLY_BUILTIN_TOOLS: frozenset[str] = _HOST_READ_ONLY_BUILTIN_TOOLS | frozen
 #: say -- labelled acted. That is one flat row in the curve, the error this module
 #: already prices as cheap. ``test_wake_judge_feedback`` pins the absence, so re-adding
 #: a tier reddens rather than passing quietly.
+#:
+#: The approval gate's ``hooks._FIRST_PARTY_READ_ONLY_MCP_TOOLS`` is not that tier and
+#: is deliberately not reused here. It answers a different question -- whether the
+#: agent can change the USER'S world, which an index build inside the gateway's own
+#: data directory does not -- so a name on it still counts as acted for this label.
 
 
 def tool_changed_something(
@@ -1603,13 +1604,9 @@ def label_latest_delivery(
     rows[index]["owner_acted"] = bool(acted)
     changed.append(dict(rows[index]))
     delivery_at = rows[index].get("at")
-    delivery_clock = (
-        float(delivery_at)
-        if isinstance(delivery_at, (int, float))
-        and not isinstance(delivery_at, bool)
-        and math.isfinite(float(delivery_at))
-        else point.now()
-    )
+    delivery_clock = _finite_float(delivery_at)
+    if delivery_clock is None:
+        delivery_clock = point.now()
     for position in range(index - 1, -1, -1):
         row = rows[position]
         if row.get("delivered") is True:
@@ -1657,10 +1654,8 @@ def since_last_wake_s(last_fire_ts: object, *, now_ts: float | None = None) -> f
     ``None`` is the honest answer for a loop on its first tick, and the point omits the
     field rather than sending a zero that would read as a delivery this instant.
     """
-    if isinstance(last_fire_ts, bool) or not isinstance(last_fire_ts, (int, float)):
-        return None
-    stamp = float(last_fire_ts)
-    if not math.isfinite(stamp) or stamp <= 0:
+    stamp = _finite_float(last_fire_ts)
+    if stamp is None or stamp <= 0:
         return None
     clock = point.now() if now_ts is None else now_ts
     elapsed = clock - stamp
@@ -1699,7 +1694,7 @@ def _age_from_ts(raw: object, clock: float) -> float:
         return 0.0
     stamp: float | None = None
     if isinstance(raw, (int, float)):
-        stamp = float(raw)
+        stamp = _finite_float(raw)
     elif isinstance(raw, str) and raw.strip():
         text = raw.strip()
         # ``fromisoformat`` handles the trailing 'Z' only from 3.11, and the gateway

@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
-interface Req { kind: string; value?: string; location?: string; when?: string; id?: string }
+interface Req { kind: string; value?: string; location?: string; when?: string; id?: string; flag?: string }
 interface Placement { surface_id: string; route: string; parent_ids: string[]; entry_kind: string; requires: Req[] }
 interface Loc { id: string; kind: string; label_key: string; alias_keys?: string[]; terms?: Record<string, string[]>; placements: Placement[] }
 
@@ -23,6 +23,8 @@ const TERMINAL_SRC = src('../components/BottomTerminalPanel.tsx')
 // The shell's rail chrome and notification sheet moved out of App.tsx.
 const RAIL_SRC = src('../shell/nav/railChrome.tsx')
 const SHEET_SRC = src('../shell/notifications/notificationSheet.tsx')
+// The bell's inbox, drawn in the feed's place while Smart notification is on.
+const INBOX_SRC = src('../components/notifications/NotificationInbox.tsx')
 
 const cond = (id: string): Req => ({ kind: 'condition', id })
 const vp = (value: 'desktop' | 'mobile'): Req => ({ kind: 'viewport', value })
@@ -43,7 +45,6 @@ const page = (entry: string, requires: Req[]): P => ({ surface: 'notifications',
 type Expect = { kind: string; labelKey: string; aliasKeys?: string[]; source: string; en: string; zh: string; placements: P[] }
 
 const EXPECTED: Record<string, Expect> = {
-  'shell.developer': { kind: 'button', labelKey: 'app.developer', source: APP_SRC, en: 'Developer', zh: '开发者', placements: railAndMenu('developer_mode') },
   'shell.terminal': { kind: 'toggle', labelKey: 'app.terminal', source: APP_SRC, en: 'Terminal', zh: '终端', placements: railAndMenu('terminal_enabled') },
   // The docked terminal panel's ⋯ menu and its dock-position item (side by side).
   'shell.terminal-more': {
@@ -56,10 +57,6 @@ const EXPECTED: Record<string, Expect> = {
     placements: [shell('menu', ['shell.terminal-more'], TERMINAL_OPEN)],
   },
   'shell.connect-phone': { kind: 'button', labelKey: 'app.connect_your_phone', source: APP_SRC, en: 'Connect your phone', zh: '连接手机', placements: railAndMenu('phone_connect_available') },
-  'shell.kiro-account': {
-    kind: 'button', labelKey: 'components.kiroAccountModal.kiro_account', source: APP_SRC, en: 'Kiro Account', zh: 'Kiro 账户',
-    placements: [shell('menu', ['shell.mobile-menu'], [...MENU_GATES, cond('kiro_account_entry')])],
-  },
   'shell.report-problem': {
     kind: 'button', labelKey: 'app.report_issue', aliasKeys: ['app.report_a_problem_with_diagnostics'], source: RAIL_SRC, en: 'Report issue', zh: '反馈问题',
     placements: [
@@ -84,12 +81,17 @@ const EXPECTED: Record<string, Expect> = {
     kind: 'toggle', labelKey: 'app.focus_mode', source: APP_SRC, en: 'Focus mode', zh: '专注模式',
     placements: [shell('header', [], [vp('desktop')])],
   },
+  // The Chinese labels are the approved design's words (the parent's translation pass supplies them).
+  'notifications.inbox.list': {
+    kind: 'list', labelKey: 'components.notifications.notificationInbox.title', source: INBOX_SRC, en: 'Waiting on you', zh: '等你回应',
+    placements: [shell('content', ['shell.notifications'], [cond('smart_notification_on')])],
+  },
   'notifications.mark-all-read': {
     kind: 'button', labelKey: 'components.notifications.notificationFeed.mark_all_as_read', source: FEED_SRC, en: 'Mark all as read', zh: '全部标为已读',
     placements: [shell('menu', ['shell.notifications'], [cond('has_unread_notifications')])],
   },
   'notifications.clear-all': {
-    kind: 'button', labelKey: 'components.notifications.notificationFeed.clear_all_notifications', source: FEED_SRC, en: 'Clear all notifications?', zh: '清除所有通知？',
+    kind: 'button', labelKey: 'components.notifications.notificationFeed.clear_all_notifications', source: FEED_SRC, en: 'Clear all notifications', zh: '清除所有通知',
     placements: [shell('menu', ['shell.notifications'], [cond('has_notifications')])],
   },
   'notifications.page-mark-all-read': {
@@ -97,8 +99,8 @@ const EXPECTED: Record<string, Expect> = {
     source: FEED_SRC, en: 'All', zh: '全部', placements: [page('toolbar', [cond('has_unread_notifications')])],
   },
   'notifications.page-clear-all': {
-    kind: 'button', labelKey: 'components.notifications.notificationFeed.clear', aliasKeys: ['components.notifications.notificationFeed.clear_all_notifications'],
-    source: FEED_SRC, en: 'Clear', zh: '清除', placements: [page('toolbar', [cond('has_notifications')])],
+    kind: 'button', labelKey: 'components.notifications.notificationFeed.clear_all', aliasKeys: ['components.notifications.notificationFeed.clear_all_notifications'],
+    source: FEED_SRC, en: 'Clear all', zh: '全部清除', placements: [page('toolbar', [cond('has_notifications')])],
   },
   'notifications.detail.mark-unread': {
     kind: 'button', labelKey: 'components.notifications.notificationDetailPanel.mark_unread', source: DETAIL_SRC, en: 'Mark unread', zh: '标为未读',
@@ -142,7 +144,7 @@ describe('shell and notifications area locations', () => {
       // Exactly one marker, in the render file this batch owns.
       const marker = `uiLocation('${id}'`
       expect(e.source.split(marker).length - 1, id).toBe(1)
-      for (const other of [APP_SRC, FEED_SRC, DETAIL_SRC, TERMINAL_SRC, RAIL_SRC, SHEET_SRC].filter(s => s !== e.source)) {
+      for (const other of [APP_SRC, FEED_SRC, DETAIL_SRC, TERMINAL_SRC, RAIL_SRC, SHEET_SRC, INBOX_SRC].filter(s => s !== e.source)) {
         expect(other.includes(marker), id).toBe(false)
       }
       // Every location carries newcomer terms in English and Chinese.
@@ -151,7 +153,7 @@ describe('shell and notifications area locations', () => {
     })
   }
 
-  it('marks the bell popover footer, not the crash fallback, as Open inbox', () => {
+  it('marks the link both sheet bodies draw, not the crash fallback, as Open inbox', () => {
     const footer = SHEET_SRC.indexOf("{...uiLocation('shell.notifications.open-inbox')}")
     expect(SHEET_SRC.indexOf("{i18nT('app.open_inbox')}", footer) - footer).toBeLessThan(200)
   })
@@ -159,6 +161,6 @@ describe('shell and notifications area locations', () => {
   it('marks the bell feed on the mac variant and the page feed on the panel variant', () => {
     const line = (id: string) => FEED_SRC.split('\n').find(l => l.includes(`uiLocation('${id}'`)) ?? ''
     expect(line('notifications.page-mark-all-read')).toContain('!mac && unread > 0')
-    expect(line('notifications.page-clear-all')).toContain('!mac && items.length > 0')
+    expect(line('notifications.page-clear-all')).toContain('!mac && bulk.length > 0')
   })
 })

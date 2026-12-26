@@ -39,6 +39,7 @@ import { SUPPORTED_LANGUAGES } from './languages'
 import {
   activeLocale,
   collator,
+  compactPluralCount,
   compareText,
   fmtBytes,
   fmtCompact,
@@ -55,6 +56,7 @@ import {
   fmtList,
   fmtNumber,
   fmtPercent,
+  fmtPercentFloor,
   fmtRelative,
   fmtTime,
   fmtUnit,
@@ -143,6 +145,21 @@ describe('fmtPercent', () => {
   })
 })
 
+describe('fmtPercentFloor', () => {
+  it('cuts down to a tenth without float noise pulling an exact tenth under', () => {
+    expect(fmtPercentFloor(0.9996)).toBe('99.9%')
+    expect(fmtPercentFloor(0.8996)).toBe('89.9%')
+    // 167 / 1000 is 0.16699999… as a double; a bare trunc prints 16.6%.
+    expect(fmtPercentFloor(167 / 1000 * 100 / 100)).toBe('16.7%')
+    for (let used = 0; used <= 10_000; used++) {
+      const exact = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 })
+        .format(Math.floor(used * 1000 / 10_000) / 1000)
+      expect(fmtPercentFloor(used / 10_000 * 100 / 100)).toBe(exact)
+    }
+    expect(fmtPercentFloor(NaN)).toBe('—')
+  })
+})
+
 describe('fmtCurrency', () => {
   it('places the symbol per locale', async () => {
     expect(fmtCurrency(12.5)).toBe('$12.50') // golden (en)
@@ -176,6 +193,42 @@ describe('fmtUnit', () => {
           .format(90).replace(/ /g, '\u00A0'),
       )
     })
+  })
+
+  it('spaces a zh-CN digit from its Han unit in the sentence forms (#52750)', async () => {
+    // Golden (zh-CN): CLDR writes `6小时`; the zh-CN style guide wants one space
+    // between a digit and a Chinese character, as zh-TW and ja already have.
+    await withLanguage('zh-CN', () => {
+      expect(fmtUnit(6, 'hour', { unitDisplay: 'short' })).toBe('6\u00A0小时')
+      expect(fmtUnit(30, 'minute', { unitDisplay: 'long' })).toBe('30\u00A0分钟')
+      expect(fmtUnit(1280, 'day', { unitDisplay: 'short' })).toBe('1,280\u00A0天')
+      // The narrow form is CLDR's own: fmtDuration's compound `6分钟38秒` rests on it.
+      expect(fmtUnit(6, 'hour')).toBe(
+        new Intl.NumberFormat('zh-CN', { style: 'unit', unit: 'hour', unitDisplay: 'narrow' }).format(6),
+      )
+    })
+  })
+
+  it('keeps the zh-CN catalog line that takes a sentence-width duration spaced on the left', async () => {
+    // The one zh-CN line that welded a Chinese character to the duration it is
+    // filled with (`超过{{duration}}`) would read `超过15 秒钟` once the quantity
+    // is spaced inside, so the line itself carries the space.
+    await withLanguage('zh-CN', () => {
+      expect(i18next.t('pages.settings.notificationsPanel.notify_min_turn_longer_than', {
+        duration: fmtUnit(15, 'second', { unitDisplay: 'long' }),
+      })).toBe('超过 15\u00A0秒钟')
+    })
+  })
+
+  it('leaves locales whose sentence forms are already spaced unchanged', async () => {
+    for (const lng of ['ja', 'ko', 'de']) {
+      await withLanguage(lng, () => {
+        expect(fmtUnit(6, 'hour', { unitDisplay: 'short' })).toBe(
+          new Intl.NumberFormat(lng, { style: 'unit', unit: 'hour', unitDisplay: 'short' })
+            .format(6).replace(/ /g, '\u00A0'),
+        )
+      })
+    }
   })
 })
 
@@ -343,6 +396,13 @@ describe('fmtRelative', () => {
     expect(fmtRelative(new Date(now + 300_000), { now })).toBe('in 5m')
   })
 
+  it('keeps the number when asked, so a countdown never reads "tomorrow"', () => {
+    const in47h = new Date(now + 47 * 3600 * 1000)
+    expect(fmtRelative(in47h, { now })).toBe('tomorrow')
+    expect(fmtRelative(in47h, { now, numeric: 'always' })).toBe('in 1d')
+    expect(fmtRelative(at(86400), { now, numeric: 'always' })).toBe('1d ago')
+  })
+
   it('renders a missing timestamp as an em dash', () => {
     expect(fmtRelative(null)).toBe('—')
     expect(fmtRelative(0)).toBe('—')
@@ -387,6 +447,28 @@ describe('fmtDuration', () => {
     })
   })
 
+  it('spaces the joint of a zh-CN sentence-width compound like its parts (#52750)', async () => {
+    // Golden (zh-CN): ListFormat joins zh parts with nothing, so after fmtUnit
+    // spaced each part the next digit sat welded to the previous unit
+    // (`6 小时15 分钟`). The joint is a plain space; the inner gap stays U+00A0.
+    await withLanguage('zh-CN', () => {
+      expect(fmtDuration([[6, 'hour'], [15, 'minute']], { unitDisplay: 'short' })).toBe('6\u00A0小时 15\u00A0分钟')
+      expect(fmtDuration([[1, 'hour'], [30, 'minute']], { unitDisplay: 'long' })).toBe('1\u00A0小时 30\u00A0分钟')
+      expect(fmtDuration([[0, 'hour'], [30, 'minute']], { unitDisplay: 'short', dropZero: true })).toBe('30\u00A0分钟')
+    })
+  })
+
+  it('leaves a ja sentence-width compound as CLDR joins it', async () => {
+    // ja's style guide has no digit-to-kanji spacing rule, so its joint is not touched.
+    await withLanguage('ja', () => {
+      const part = (value: number, unit: 'hour' | 'minute') =>
+        new Intl.NumberFormat('ja', { style: 'unit', unit, unitDisplay: 'short' }).format(value).replace(/ /g, '\u00A0')
+      expect(fmtDuration([[6, 'hour'], [15, 'minute']], { unitDisplay: 'short' })).toBe(
+        new Intl.ListFormat('ja', { type: 'unit', style: 'narrow' }).format([part(6, 'hour'), part(15, 'minute')]),
+      )
+    })
+  })
+
   it('renders zero parts by default, because callers depend on it', () => {
     // `fmtTurnElapsed` rounds to whole seconds BEFORE splitting precisely so
     // 119.6s reads `2m 0s` and never the invalid `1m 60s`. Dropping the zero by
@@ -416,8 +498,35 @@ describe('fmtElapsed', () => {
     // magnitude: a tenth matters on a 4-second step and is noise on a 37-second
     // one.
     expect(fmtElapsed(4_200)).toBe('4.2s')
-    expect(fmtElapsed(9_990)).toBe('10.0s')
+    expect(fmtElapsed(9_900)).toBe('9.9s')
     expect(fmtElapsed(37_400)).toBe('37s')
+  })
+
+  it('never prints a band\'s own ceiling', () => {
+    // #24758. Each band used to be chosen by the raw value and then printed
+    // rounded, so a span just under a ceiling rendered AS that ceiling: `60s`
+    // inside the sub-minute band, `10.0s` inside the tenths band. Both are a
+    // unit the band it came from cannot express.
+    expect(fmtElapsed(59_500)).toBe('1m 0s')
+    expect(fmtElapsed(59_600)).toBe('1m 0s') // the issue's own repro
+    expect(fmtElapsed(59_990)).toBe('1m 0s')
+    expect(fmtElapsed(9_950)).toBe('10s')
+    expect(fmtElapsed(9_960)).toBe('10s') // the issue's own repro
+    expect(fmtElapsed(9_990)).toBe('10s')
+  })
+
+  it('leaves a span just below each ceiling in its own band', () => {
+    // The other half of the fix: rounding to the displayed precision must move
+    // only the values that would have printed the ceiling, not the band edge.
+    expect(fmtElapsed(59_490)).toBe('59s')
+    expect(fmtElapsed(9_940)).toBe('9.9s')
+  })
+
+  it('rolls a whole-second counter over the minute too', () => {
+    // `wholeSeconds` skips the tenths band, so the minute test is the only one
+    // left to get wrong.
+    expect(fmtElapsed(59_990, { wholeSeconds: true })).toBe('1m 0s')
+    expect(fmtElapsed(59_490, { wholeSeconds: true })).toBe('59s')
   })
 
   it('rounds the tenth up at the midpoint', () => {
@@ -499,6 +608,29 @@ describe('fmtCompact', () => {
   })
 })
 
+describe('compactPluralCount', () => {
+  it('is the quantity fmtCompact shows, so a plural form agrees with the screen', async () => {
+    expect(compactPluralCount(999)).toBe(999)
+    expect(compactPluralCount(1001)).toBe(1000)
+    expect(compactPluralCount(1234)).toBe(1200)
+    expect(compactPluralCount(2_400_000)).toBe(2_400_000)
+    await withLanguage('ru', () => {
+      // 1001 alone selects `one`; shown as `1 тыс.` it must select `many`.
+      const rules = new Intl.PluralRules('ru')
+      expect(rules.select(1001)).toBe('one')
+      expect(rules.select(compactPluralCount(1001))).toBe('many')
+      expect(rules.select(compactPluralCount(21_001))).toBe('many')
+      expect(rules.select(compactPluralCount(1_000_001))).toBe('many')
+    })
+    await withLanguage('zh-CN', () => {
+      expect(compactPluralCount(15_300)).toBe(15_000)
+    })
+    await withLanguage('bn', () => {
+      expect(compactPluralCount(1_234_567)).toBe(1_230_000)
+    })
+  })
+})
+
 describe('fmtBytes', () => {
   it('formats each magnitude with one shared implementation', () => {
     // Golden (en). `kB` is the SI spelling CLDR uses.
@@ -513,6 +645,31 @@ describe('fmtBytes', () => {
     // 1000 bytes is `1kB`, not 1024. Intl offers no binary (kibibyte) unit, so
     // the divisor is 1000.
     expect(fmtBytes(1000)).toBe('1kB')
+  })
+
+  it('never prints a band\'s own ceiling', () => {
+    // Same class as #24758's `60s`: the band was chosen by the raw count and
+    // then printed to one decimal, so a size just under the next unit rendered
+    // as `1,000kB` — a quantity the kilobyte band cannot mean.
+    expect(fmtBytes(999_950)).toBe('1MB')
+    expect(fmtBytes(999_950_000)).toBe('1GB')
+    expect(fmtBytes(999_950_000_000)).toBe('1TB')
+    // The byte band prints no decimal at all, so its ceiling needs a fraction.
+    expect(fmtBytes(999.6)).toBe('1kB')
+  })
+
+  it('leaves a size just below each ceiling in its own band', () => {
+    expect(fmtBytes(999_940)).toBe('999.9kB')
+    expect(fmtBytes(999_940_000)).toBe('999.9MB')
+    expect(fmtBytes(999)).toBe('999B')
+  })
+
+  it('still honours a caller-supplied precision', () => {
+    // The band test reads `maximumFractionDigits`, so an override must move the
+    // ceiling with it rather than being ignored or double-rounded.
+    expect(fmtBytes(999_500, { maximumFractionDigits: 0 })).toBe('1MB')
+    expect(fmtBytes(999_400, { maximumFractionDigits: 0 })).toBe('999kB')
+    expect(fmtBytes(999_994, { maximumFractionDigits: 2 })).toBe('999.99kB')
   })
 
   it('localizes the unit and the separator', async () => {

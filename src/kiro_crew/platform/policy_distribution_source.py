@@ -19,6 +19,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import stat
 import threading
 import urllib.error
@@ -28,6 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
+from kiro_crew.bounded_read import bounded_read
 from kiro_crew.constants import ENV_TRUTHY
 from kiro_crew.platform.context import PlatformCompositionError
 from kiro_crew.platform.governance import (
@@ -54,6 +56,22 @@ POLICY_UNAVAILABLE_ENV = "KIROCREW_POLICY_ON_UNAVAILABLE"
 #: Set by the gateway on a child that must inherit the fleet ceiling WITHOUT being
 #: handed the means to fetch it — see :func:`cache_only`.
 POLICY_CACHE_ONLY_ENV = "KIROCREW_POLICY_CACHE_ONLY"
+
+#: The scheme of the LTS build's policy source: the Kiro control plane's
+#: enterprise-management read for the signed-in profile
+#: (:mod:`kiro_crew.platform.enterprise_policy_fetch`). Not a URL scheme anyone types:
+#: the host is not in the URL at all, it comes from the build's control-plane region
+#: table (``kiro_crew.auth.login.control_plane``).
+ENTERPRISE_POLICY_SCHEME = "kirocps"
+
+#: The LTS build's policy source (RFC rfc-crew-lts-edition, D2). In an
+#: LTS build this is the ONLY source: :data:`POLICY_URL_ENV`, the other
+#: ``KIROCREW_POLICY_*`` settings and any ``distribution.source`` in a local or fetched
+#: document are ignored. The host part names WHAT is read, not where: the address is the
+#: control-plane host for the signed-in profile's region, from a table fixed in the
+#: build. It is a word no message uses, because the core redacts the source's host
+#: from every message. An oss build never reads it.
+ENTERPRISE_POLICY_URL = f"{ENTERPRISE_POLICY_SCHEME}://enterprise-management"
 
 #: Every environment variable this tier reads, owned in one place.
 #:
@@ -342,6 +360,34 @@ def _fetch_http(request: FetchRequest) -> FetchedPolicy:
     return FetchedPolicy(body=raw, etag=etag, last_modified=last_modified)
 
 
+#: A leading ``/<letter><separator>`` where the letter, the separator or both may be
+#: percent-encoded: ``:`` or the legacy ``|``.
+_ENCODED_DRIVE_PREFIX = re.compile(r"\A/([A-Za-z]|%[0-9A-Fa-f]{2})(:|\||%3[Aa]|%7[Cc])(?=/|\Z)")
+
+
+def _windows_drive_prefix(path: str) -> str:
+    """*path* with an encoded drive prefix spelled ``/X:``, the rest untouched."""
+    match = _ENCODED_DRIVE_PREFIX.match(path)
+    if match is None:
+        return path
+    letter = urllib.parse.unquote(match.group(1))
+    if not (len(letter) == 1 and letter.isascii() and letter.isalpha()):
+        return path
+    return f"/{letter}:{path[match.end():]}"
+
+
+def _windows_url_path(url: str, path: str) -> str:
+    """``url2pathname`` of *path*, a conversion failure as the configuration refusal it is."""
+    try:
+        return urllib.request.url2pathname(path)
+    except (OSError, ValueError):
+        # Not the outage path: the URL itself names no path Windows can open.
+        raise PlatformCompositionError(
+            f"policy source {url!r} is not a local file path Windows can read; a "
+            "file:// source must name a drive path such as file:///C:/policies/ceiling.json"
+        ) from None
+
+
 def _fetch_file(request: FetchRequest) -> FetchedPolicy:
     """Read a ``file://`` source — a read-only mount or a management drop point.
 
@@ -378,7 +424,29 @@ def _fetch_file(request: FetchRequest) -> FetchedPolicy:
             f"policy source {request.url!r} names remote host {parts.netloc!r}; a "
             "file:// source must be a local path (mount it and name the mount point)"
         )
-    path = Path(urllib.request.url2pathname(urllib.parse.unquote(parts.path)))
+    # The path is percent-decoded exactly once: a second decode turns ``%255C`` into a
+    # separator after the host screen. POSIX decodes it with ``unquote`` (a newer
+    # ``url2pathname`` reads a ``//srv/x`` path's ``srv`` as a host); Windows converts it
+    # with ``url2pathname``, which decodes too.
+    from kiro_crew import platform_compat
+    from kiro_crew.hooks import is_unc_shape
+
+    if platform_compat.IS_POSIX:
+        raw_path = urllib.parse.unquote(parts.path)
+    else:
+        # An encoded drive letter or separator (``/%43:/x``, ``/C%3A/x``, ``/C%7C/x``,
+        # ``/C|/x``) names the drive as ``/C:/x`` does; that prefix is decoded first, so
+        # the converter reads a drive, and the rest still once.
+        raw_path = _windows_url_path(request.url, _windows_drive_prefix(parts.path))
+    # On Windows a converted path with two leading separators names a share on another
+    # host, the same remote read the netloc screen above refuses. The path is not
+    # quoted: the configured URL is redacted from the detail, a path beside it is not.
+    if not platform_compat.IS_POSIX and is_unc_shape(raw_path):
+        raise PlatformCompositionError(
+            f"policy source {request.url!r} names a remote host; a "
+            "file:// source must be a local path (mount it and name the mount point)"
+        )
+    path = Path(raw_path)
     # O_NONBLOCK so opening a FIFO cannot block before the regular-file check runs;
     # it is harmless on a regular file, where reads are never short for this reason.
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -390,6 +458,18 @@ def _fetch_file(request: FetchRequest) -> FetchedPolicy:
                 "must be a file whose size can be bounded before it is read"
             )
         if stat_writable_by_current_user(st) or path_writable_by_current_user(path):
+            # Off POSIX the predicates answer "writable" because a Windows ACL is
+            # not read yet, so every source lands here. Say that, not "writable".
+            # Read at call time so a test that patches the flag reaches this branch.
+            from kiro_crew import platform_compat
+
+            if not platform_compat.IS_POSIX:
+                raise PlatformCompositionError(
+                    f"policy source {request.url!r} is refused on Windows, because "
+                    "Kiro Crew cannot yet read a Windows ACL to confirm that the "
+                    "account it runs as has no write access. Use an https source, or "
+                    "KIROCREW_SECURITY_POLICY for a local, editable policy."
+                )
             raise PlatformCompositionError(
                 f"policy source {request.url!r} is writable by the account Kiro Crew runs "
                 "as. A file:// distribution source must be read-only to it, or an agent "
@@ -399,7 +479,7 @@ def _fetch_file(request: FetchRequest) -> FetchedPolicy:
                 "it; it tightens this tier."
             )
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            body = handle.read(MAX_POLICY_BYTES + 1)
+            body = bounded_read(handle, MAX_POLICY_BYTES + 1)
     finally:
         os.close(fd)
     if len(body) > MAX_POLICY_BYTES:
@@ -417,6 +497,57 @@ register_policy_fetcher("https", _fetch_http)
 # plain-http case loopback-only, so there is one code path and one place that decides.
 register_policy_fetcher("http", _fetch_http)
 register_policy_fetcher("file", _fetch_file)
+
+
+def _fetch_enterprise(request: FetchRequest) -> FetchedPolicy:
+    """The LTS build's transport, imported on first use.
+
+    Lazy so this module binds no new project module and an oss process never imports
+    the control-plane client. The fetcher itself refuses in an oss build.
+    """
+    from kiro_crew.platform.enterprise_policy_fetch import fetch
+
+    return fetch(request)
+
+
+register_policy_fetcher(ENTERPRISE_POLICY_SCHEME, _fetch_enterprise)
+
+
+def _source_identity(source: str, body: Optional[bytes] = None) -> str:
+    """WHICH copy of *source* a document is: what the cache records it against.
+
+    Every source but the enterprise one answers *source* unchanged. The enterprise source
+    is shared by every profile, so its identity adds the profile: the one *body* was read
+    for (its ``identity.issuer``) when *body* is given, else the one this process is
+    PINNED to (``enterprise_policy_fetch.pinned_scope``; a cache-only child's pin comes
+    from its gateway). The repoint rule then refuses another profile's copy at every
+    cache read. A body with no profile and a process with no pin get two different
+    markers, so neither ever matches anything.
+    """
+    if _split_url(source).scheme.lower() != ENTERPRISE_POLICY_SCHEME:
+        return source
+    from kiro_crew.platform import enterprise_policy_fetch as epf
+    from kiro_crew.platform.enterprise_policy_translate import TRANSLATION_TAG
+
+    if body is not None:
+        scope = epf.document_scope(body) or "unscoped-document"
+    else:
+        scope = epf.pinned_scope() or "signed-out"
+    # The cached body is a translation, so a copy another translation table wrote
+    # (one that dropped a rule this one maps) is never served in place of a fetch.
+    return f"{source}?profile={scope}&translation={TRANSLATION_TAG}"
+
+
+def _assert_signed_in_unchanged(source: str, body: Optional[bytes] = None) -> None:
+    """Before an install: refuse when the sign-in (or *body*'s profile) is not the pinned one.
+
+    A no-op for every source but the enterprise one.
+    """
+    if _split_url(source).scheme.lower() != ENTERPRISE_POLICY_SCHEME:
+        return
+    from kiro_crew.platform.enterprise_policy_fetch import assert_signed_in_unchanged
+
+    assert_signed_in_unchanged(body)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -443,8 +574,19 @@ def cache_only() -> bool:
     The recorded-source check is skipped in this mode, and that is sound rather than a
     relaxation: there is one cache, the parent wrote it, and the parent applied the
     repoint rule when it did. The child is inheriting a decision, not making one.
+
+    **An LTS build puts every sandboxed process in this mode too**, with no flag:
+    a Kiro Crew MCP server kiro-cli starts inside the agent sandbox enters the central
+    tier (RFC D2) but can reach neither the sign-in nor the control plane, and the
+    sandbox shows it the cache read-only (``sandbox_tiers.enterprise_policy_cache_view``).
+    "Sandboxed" is the launcher's marker, which the entry points note before they drop it
+    (``sandbox_launch_mark``).
     """
-    return os.environ.get(POLICY_CACHE_ONLY_ENV, "").strip().lower() in ENV_TRUTHY
+    if os.environ.get(POLICY_CACHE_ONLY_ENV, "").strip().lower() in ENV_TRUTHY:
+        return True
+    from kiro_crew import sandbox_launch_mark
+
+    return _is_lts() and sandbox_launch_mark.launched_in_sandbox()
 
 
 def _env_number(name: str, *, whole: bool) -> Optional[float]:
@@ -511,8 +653,18 @@ def resolve_distribution(declared: Optional[PolicyDistribution] = None) -> Polic
     Per-setting rather than all-or-nothing, so a fleet can retune one value —
     redirect a host to a canary endpoint, lengthen an interval during an incident —
     without editing (and re-signing) the published document.
+
+    **LTS build (RFC D2): no local channel.** The source is
+    :data:`ENTERPRISE_POLICY_URL`, every ``KIROCREW_POLICY_*`` setting is ignored, and
+    ``on_unavailable`` is ``fail_closed`` whatever *declared* says. The cadence, timeout
+    and staleness bound come from *declared* alone, and every caller hands an
+    LTS build only the FETCHED document's block: ``load_security_policy`` passes
+    no local declaration, and ``compose_tier_ladder`` keeps the central block.
     """
     base = declared or PolicyDistribution()
+
+    if _is_lts():
+        return replace(base, source=ENTERPRISE_POLICY_URL, on_unavailable=UNAVAILABLE_FAIL_CLOSED)
 
     source = os.environ.get(POLICY_URL_ENV, "").strip() or base.source
     refresh = _env_number(POLICY_REFRESH_ENV, whole=True)
@@ -536,6 +688,18 @@ def resolve_distribution(declared: Optional[PolicyDistribution] = None) -> Polic
     )
 
 
+def host_pinned_source() -> str:
+    """The source this host names outside any document, or ``""``.
+
+    The build-time :data:`ENTERPRISE_POLICY_URL` in an LTS build, otherwise
+    :data:`POLICY_URL_ENV`. A non-empty answer means a document's own
+    ``distribution.source`` is not followed.
+    """
+    if _is_lts():
+        return ENTERPRISE_POLICY_URL
+    return os.environ.get(POLICY_URL_ENV, "").strip()
+
+
 def _body_digest(body: bytes) -> str:
     """A stable digest of a policy document's bytes.
 
@@ -544,3 +708,14 @@ def _body_digest(body: bytes) -> str:
     signing. That is what ``identity.signature`` is for.
     """
     return hashlib.sha256(body).hexdigest()
+
+
+def _is_lts() -> bool:
+    """``kiro_crew.edition.is_lts()``, read at call time.
+
+    Imported here rather than at module scope so the facade family binds no new project
+    module name (``test_policy_distribution_facade`` keeps that set closed).
+    """
+    from kiro_crew.edition import is_lts
+
+    return is_lts()

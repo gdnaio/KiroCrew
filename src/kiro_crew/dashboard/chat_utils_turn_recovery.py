@@ -49,8 +49,7 @@ _STOP_REFUSAL = "refusal"
 #: path leaves it unset on every normal completion), but here the two are the
 #: whole question — "the provider said the turn ended and produced nothing" is a
 #: model-side event, while "the provider never said why it stopped" is a
-#: transport-side one, and the incident that motivated these diagnostics could
-#: not tell them apart.
+#: transport-side one, and these diagnostics exist to tell them apart.
 STOP_REASON_ABSENT = "absent"
 #: A terminal stop reason outside the closed set above.
 STOP_REASON_OTHER = "other"
@@ -69,6 +68,8 @@ EMPTY_CAUSE_OTHER = "other"
 #: Which rung of the empty-response ladder claimed the turn.
 EMPTY_RUNG_REPLAY = "replay"
 EMPTY_RUNG_CONTINUE = "continue"
+#: No rung: the L1 gateway-capacity retry continues the turn instead.
+EMPTY_RUNG_CAPACITY_RETRY = "capacity_retry"
 EMPTY_RUNG_GIVE_UP = "give_up"
 
 
@@ -121,7 +122,7 @@ class EmptyTurnActivity:
     saw_text: bool = False
     #: A visible assistant segment was FLUSHED and persisted at a tool boundary,
     #: so the user has already read text this turn even though the final segment
-    #: is empty. This is the incident's own shape.
+    #: is empty.
     flushed_visible: bool = False
     #: At least one tool call was dispatched.
     had_tools: bool = False
@@ -397,6 +398,7 @@ def should_continue_after_compaction(
     stop_generation_unchanged: bool = True,
     queue_empty: bool = True,
     no_pending_steers: bool = True,
+    taken: bool = False,
 ) -> bool:
     """Decide whether to inject ONE post-compaction continuation.
 
@@ -438,7 +440,10 @@ def should_continue_after_compaction(
         stream and persist, so the text path stays untouched and only this gate —
         the one reader that asks "did the turn answer?" — discounts it;
       * the turn ended NORMALLY (``end_turn``), was not cancelled, and carried
-        no tool refusals — those have their own paths;
+        no refusal left unexplained in-band — those have their own paths;
+      * the continuation is this turn's to send (``taken`` is False): not for a turn that
+        only reads the engine's own turn, not after a gateway-capacity refusal, which its
+        own retry continues, nor in a chat that left the turn's conversation;
       * no Stop is in progress, no Stop was pressed at any point in the turn,
         no user follow-up is queued, and no mid-turn steer is pending. Same four
         user-intent gates every sibling recovery path uses, for the same reason:
@@ -456,7 +461,7 @@ def should_continue_after_compaction(
     """
     if not compaction_started or not compaction_settled:
         return False
-    if user_requested_compaction:
+    if user_requested_compaction or taken:
         return False
     if stop_in_progress or not stop_generation_unchanged or not queue_empty:
         return False

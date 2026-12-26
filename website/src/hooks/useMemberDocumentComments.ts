@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useEffect, useRef, useState, type MutableRefObject } from 'react'
 import { sendTurn } from '../chat-core/transport/sendTurn'
+import { announceSentIn } from './useTranscriptAnnouncement'
 import { commentsRefusedCopy, commentsSentCopy, deliveryUnconfirmedCommentsCopy } from '../chat-core/transport/receiptCopy'
 import { slotBusySteer } from '../components/chat-input/busySend'
 import { useAppStore } from '../store'
 import { useJevAutoSend } from '../pages/chat/useJevAutoSend'
+import { useStableCallbackProps } from '../pages/chat/useStableCallbackProps'
 
 /** How long the "N comments sent" status line stays up. */
 const SENT_LINE_MS = 5000
@@ -55,6 +57,9 @@ interface Options {
  *
  * Returns the panel's `onSubmitComments` (its boolean verdict tells the panel
  * whether to clear the batch) and the status line to render.
+ *
+ * The file pop-out window (`FilePopoutFrame`) sends its comments through this
+ * hook too, into the chat it was opened for, with the chat's title as the name.
  */
 export function useMemberDocumentComments({
   connected, slotRef, besideRef, crewmateLabel, showActionError, clearActionError,
@@ -65,11 +70,16 @@ export function useMemberDocumentComments({
   const infoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => { if (infoTimerRef.current) clearTimeout(infoTimerRef.current) }, [])
 
-  const submitComments = useCallback(async (message: string, count = 0) => {
+  // Handed out as a stable forwarder to the latest handler: the side panel can
+  // keep the callback of an earlier render (it sits under AnimatePresence), and a
+  // Submit must still send with the latest Auto (decision model) answer and connection.
+  const { submitComments } = useStableCallbackProps({ submitComments: async (message: string, count = 0): Promise<boolean> => {
     if (!connected) return false
     const slot = slotRef.current
     if (!slot) return false
     const steer = slotBusySteer(appStore.getState(), slot, jevAutoConsented)
+    // Spoken at the send, as the composer's own send is.
+    announceSentIn(slot, message)
     const receipt = await sendTurn({ message, slot, ...(steer ? { steer } : {}) })
     if (receipt.status === 'refused') {
       // Log the raw server reason for debugging; never show it in the UI.
@@ -90,7 +100,7 @@ export function useMemberDocumentComments({
       infoTimerRef.current = setTimeout(() => setInfo(''), SENT_LINE_MS)
     }
     return true
-  }, [connected, slotRef, besideRef, appStore, jevAutoConsented, crewmateLabel, showActionError, clearActionError])
+  } })
 
   return { info, submitComments }
 }

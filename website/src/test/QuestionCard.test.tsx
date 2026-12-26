@@ -153,6 +153,19 @@ describe('QuestionCard', () => {
     expect(notif).toHaveAttribute('aria-pressed', 'true')
   })
 
+  it('names the single-select options group by its question and describes its one-choice rule', () => {
+    render(<QuestionCard questions={singleQuestion} onSubmit={vi.fn()} />)
+    const group = screen.getByRole('group', { name: 'What is your favorite color?' })
+    expect(group).toHaveAccessibleDescription('Choose one option. Choose it again to clear it.')
+    expect(group).toContainElement(screen.getByText('Red').closest('button'))
+  })
+
+  it('describes the multi-select options group with its many-choice rule', () => {
+    render(<QuestionCard questions={multiQuestion} onSubmit={vi.fn()} />)
+    const group = screen.getByRole('group', { name: 'Which features do you want?' })
+    expect(group).toHaveAccessibleDescription('Choose one or more options.')
+  })
+
   it('submit button disabled when nothing selected', () => {
     render(<QuestionCard questions={singleQuestion} onSubmit={vi.fn()} />)
     const submit = screen.getByText('Submit').closest('button')!
@@ -644,7 +657,7 @@ describe('QuestionCard — paging', () => {
     render(<QuestionCard questions={singleQuestion} onSubmit={vi.fn()} onDraftChange={onDraftChange} />)
     onDraftChange.mockClear()
     fireEvent.click(screen.getByText('Red').closest('button')!)
-    expect(onDraftChange).toHaveBeenLastCalledWith({ 'What is your favorite color?': 'Red' })
+    expect(onDraftChange).toHaveBeenLastCalledWith({ 'What is your favorite color?': ['Red'] })
     fireEvent.click(screen.getByText('Red').closest('button')!)
     expect(onDraftChange).toHaveBeenLastCalledWith({})
   })
@@ -653,7 +666,7 @@ describe('QuestionCard — paging', () => {
     render(
       <QuestionCard
         questions={singleQuestion}
-        draftAnswers={{ 'What is your favorite color?': 'Red' }}
+        draftAnswers={{ 'What is your favorite color?': ['Red'] }}
         onSubmit={vi.fn()}
       />,
     )
@@ -664,7 +677,7 @@ describe('QuestionCard — paging', () => {
 
   it('seeds a multi-select draft of several picks back as selections', () => {
     const multi = [{ question: 'Which toppings?', header: 'TOP', multiSelect: true, options: [{ label: 'Basil' }, { label: 'Olives' }, { label: 'Cheese' }] }]
-    render(<QuestionCard questions={multi} draftAnswers={{ 'Which toppings?': 'Basil, Olives' }} onSubmit={vi.fn()} />)
+    render(<QuestionCard questions={multi} draftAnswers={{ 'Which toppings?': ['Basil', 'Olives'] }} onSubmit={vi.fn()} />)
     expect(screen.getByText('Basil').closest('button')).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('Olives').closest('button')).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText('Cheese').closest('button')).toHaveAttribute('aria-pressed', 'false')

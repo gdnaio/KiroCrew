@@ -56,7 +56,7 @@ def test_policy_prefix_matches_template_bucket():
     _CfnLoader.add_multi_constructor(None, _cfn_ignore)
 
     template_path = _PKG / "skills" / "artifact-deploy" / "templates" / "base-stack.yaml"
-    with open(template_path) as f:
+    with open(template_path, encoding="utf-8") as f:
         tmpl = load_with(_CfnLoader, f)
     bucket_name = tmpl["Resources"]["OriginBucket"]["Properties"]["BucketName"]
     # Template uses !Sub 'kirocrew-deploy-${AWS::AccountId}-${AWS::Region}'
@@ -91,7 +91,7 @@ def test_audit_log_bucket_has_versioning_enabled():
     _CfnLoader.add_multi_constructor(None, _cfn_ignore)
 
     template_path = _PKG / "skills" / "artifact-deploy" / "templates" / "base-stack.yaml"
-    with open(template_path) as f:
+    with open(template_path, encoding="utf-8") as f:
         tmpl = load_with(_CfnLoader, f)
 
     resources = tmpl["Resources"]
@@ -379,7 +379,7 @@ def test_reaper_template_includes_engine_arch_permissions():
         )
 
     template_path = _PKG / "skills" / "artifact-deploy" / "templates" / "reaper.yaml"
-    with open(template_path) as f:
+    with open(template_path, encoding="utf-8") as f:
         tmpl = load_with(_CfnLoader, f)
 
     role_props = tmpl["Resources"]["ReaperRole"]["Properties"]
@@ -402,3 +402,33 @@ def test_reaper_template_includes_engine_arch_permissions():
     # S3EngineSites must be scoped to kirocrew-web-*
     s3_engine = next(s for s in stmts if s["Sid"] == "S3EngineSites")
     assert "arn:aws:s3:::kirocrew-web-*" in s3_engine["Resource"]
+
+
+def test_drive_tier_is_self_contained_and_scoped():
+    """The policy an app hands out for its S3 drive (``ctx.aws_profiles.drive_policy``)."""
+    doc = iam_mod.policy_document(tier="drive")
+    by_sid = {s["Sid"]: s for s in doc["Statement"]}
+    assert list(by_sid) == [
+        "DriveBucketLevel",
+        "DriveObjectLevel",
+        "DriveBackupWriteOnly",
+        "DriveDiscovery",
+        "DriveBill",
+    ]
+    # Partition-neutral: the scoping that matters is the bucket-name pattern.
+    assert by_sid["DriveBucketLevel"]["Resource"] == ["arn:*:s3:::kirocrew-drive-*"]
+    assert by_sid["DriveObjectLevel"]["Resource"] == [
+        "arn:*:s3:::kirocrew-drive-*/drive/*",
+        "arn:*:s3:::kirocrew-drive-*/artifacts/*",
+    ]
+    # The recommended tier can WRITE backups but never read or delete them, and holds no
+    # bucket-policy write, with which this principal could grant itself backup reads.
+    backup = by_sid["DriveBackupWriteOnly"]
+    assert backup["Resource"] == ["arn:*:s3:::kirocrew-drive-*/backup/*"]
+    assert backup["Action"] == ["s3:PutObject"]
+    text = json.dumps(doc)
+    assert "s3:PutBucketPolicy" not in text
+    # No deploy-web statement leaks into the drive tier, and none of its own leaks out.
+    assert "kirocrew-web" not in text and "cloudfront" not in text.lower()
+    static = iam_mod.policy_document(tier="static")
+    assert not any(s["Sid"].startswith("Drive") for s in static["Statement"])

@@ -18,24 +18,21 @@
 // created in the page realm: notes are typed, stored and rendered in the panel
 // only, and the overlay never receives them (not even as a marker tooltip).
 //
-// A HUMAN action, so it deliberately bypasses the agent control plane
-// (browser-control.js) and the CDP wire ops: the overlay is injected with
+// A HUMAN action on the Preview tab's page: the overlay is injected with
 // `webContents.executeJavaScript`, state is read back by polling a small
 // snapshot function, and the screenshot is `webContents.capturePage()`. No
-// debugger attachment, no competition with the agent's single CDP owner,
-// and Browser Mode may be off.
+// debugger attachment; the agent never drives this view.
 //
-// Refs: the overlay splices in PAGE_HELPERS_SOURCE (browser-ops.js) -- the
-// SAME `assignRef`/`accName`/`roleFor` the agent's `snapshot` walker runs,
-// against the same `window.__kcRefs` map -- so the `eN` written into the chat
-// draft is the `eN` the agent can pass to `click`/`hover`/`evaluate` (refs
-// resolve through the map even for elements the outline does not list, e.g.
-// a paragraph).
+// Refs: the overlay splices in PAGE_HELPERS_SOURCE (browser-page-helpers.js):
+// `assignRef`/`accName`/`roleFor` against the `window.__kcRefs` map, so the
+// `eN` written into the chat draft names one element for the life of the
+// document (refs resolve through the map even for elements the outline does
+// not list, e.g. a paragraph).
 //
 // The page's own DOM is never modified beyond the one host element; the
 // overlay is torn down on `teardown`, and navigation drops it with the doc.
 
-const { PAGE_HELPERS_SOURCE, ANNOTATE_HOST_ID } = require("./browser-ops");
+const { PAGE_HELPERS_SOURCE, ANNOTATE_HOST_ID } = require("./browser-page-helpers");
 
 /** Ops the renderer may ask for. A closed set, like the control ops. */
 const ANNOTATE_OPS = Object.freeze(["start", "stop", "poll", "remove", "clear", "capture", "teardown"]);
@@ -125,13 +122,9 @@ const OVERLAY_SOURCE = `(() => {
 
   function inHost(node) { return !!(node && host.contains(node)); }
   function rectOf(el) { var r = el.getBoundingClientRect(); return { x: r.left, y: r.top, width: r.width, height: r.height }; }
-  function textOf(el) {
-    var t = (el.textContent || "").replace(/\\s+/g, " ").trim();
-    return t.length > CAP ? t.slice(0, CAP) + "\\u2026" : t;
-  }
   function describe(el) {
     var role = roleFor(el);
-    return { ref: assignRef(el), tag: el.tagName.toLowerCase(), role: role || "", name: accName(el), text: textOf(el), selector: selectorOf(el) };
+    return { ref: assignRef(el), tag: el.tagName.toLowerCase(), role: role || "", name: accName(el), selector: selectorOf(el) };
   }
   /** Deepest element at a point, descending open shadow roots; never our own host. */
   function deepElementAt(x, y) {
@@ -148,6 +141,9 @@ const OVERLAY_SOURCE = `(() => {
       if (!inner || inner === el) break;
       el = inner;
     }
+    // A point in a secret field picks the field: a part of it is part of its value, and
+    // the part's id or label would go out as its selector.
+    el = el && (secretAround(el) || el);
     if (!el || el === document.documentElement || el === document.body) return null;
     return el;
   }
@@ -155,7 +151,7 @@ const OVERLAY_SOURCE = `(() => {
   /** What crosses to the panel: identity, description, liveness. No note (the
    *  panel owns those), no element handle, no rect. */
   function publicItem(it) {
-    return { id: it.id, n: it.n, ref: it.ref, tag: it.tag, role: it.role, name: it.name, text: it.text, selector: it.selector, detached: !(it.el && it.el.isConnected) };
+    return { id: it.id, n: it.n, ref: it.ref, tag: it.tag, role: it.role, name: it.name, selector: it.selector, detached: !(it.el && it.el.isConnected) };
   }
 
   // ── hover highlight ──
@@ -235,7 +231,7 @@ const OVERLAY_SOURCE = `(() => {
       if (state.items[i].el === el) { state.editRequest = state.items[i].id; return; }
     }
     var d = describe(el);
-    var it = { id: ++state.idSeq, n: ++state.seq, el: el, ref: d.ref, tag: d.tag, role: d.role, name: d.name, text: d.text, selector: d.selector };
+    var it = { id: ++state.idSeq, n: ++state.seq, el: el, ref: d.ref, tag: d.tag, role: d.role, name: d.name, selector: d.selector };
     state.items.push(it);
     state.picked = it.id;
     renderMarks();
@@ -358,7 +354,7 @@ function callExpression(method, arg) {
       if (!it || typeof it !== "object") continue;
       out.items.push({
         id: N(it.id), n: N(it.n), ref: S(it.ref, 32), tag: S(it.tag, 32), role: S(it.role, 32),
-        name: S(it.name, ${REPLY_MAX_TEXT}), text: S(it.text, ${REPLY_MAX_TEXT}), selector: S(it.selector, ${REPLY_MAX_TEXT}),
+        name: S(it.name, ${REPLY_MAX_TEXT}), selector: S(it.selector, ${REPLY_MAX_TEXT}),
         detached: !!it.detached,
       });
     }
@@ -405,7 +401,6 @@ function sanitizeItem(it) {
     tag: typeof it.tag === "string" ? it.tag : "",
     role: typeof it.role === "string" ? it.role : "",
     name: typeof it.name === "string" ? it.name : "",
-    text: typeof it.text === "string" ? it.text : "",
     selector: typeof it.selector === "string" ? it.selector : "",
     detached: !!it.detached,
   };

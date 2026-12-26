@@ -48,11 +48,6 @@ vi.mock('../../api/client', () => ({
     // crash on an undefined queryFn; the section's behaviour is covered in
     // SecurityPanel.tailnet.test.tsx.
     tailnetStatus: vi.fn(),
-    // Read by the rail on every mount to summarise the flagged-file-delivery
-    // section, for the same reason as `tailnetStatus` above. The section's own
-    // behaviour is covered in SecurityPanel.fileDelivery.test.tsx.
-    fileDeliveryConsent: vi.fn(),
-    revokeFileDeliveryConsent: vi.fn(),
     listTrustedApps: vi.fn(),
     trustApp: vi.fn(),
     untrustApp: vi.fn(),
@@ -61,6 +56,8 @@ vi.mock('../../api/client', () => ({
     listTrustedRegistries: vi.fn(),
     grantTrustedRegistry: vi.fn(),
     revokeTrustedRegistry: vi.fn(),
+    viewerOwnerOk: vi.fn(),
+    viewerOwnerOnlyActions: vi.fn(),
   },
 }))
 
@@ -68,7 +65,7 @@ import { api } from '../../api/client'
 import type { TrustedRegistriesData } from '../../api/client'
 import { SecurityPanel } from './SecurityPanel'
 import { i18nT } from '../../i18n/t'
-import { TAILNET_OFF, CONSENT_NONE, snapshot, posture, govNoPolicy } from '../../test/SecurityPanelTestUtils'
+import { TAILNET_OFF, snapshot, posture, govNoPolicy } from '../../test/SecurityPanelTestUtils'
 
 /** Registry-trust copy, resolved the way the panel resolves it.
  *
@@ -91,7 +88,7 @@ const R = {
   rowMeta: (host: string, branch: string) => i18nT(`${RK}.row_meta`, { host, branch }),
   grantConfirmBody: (name: string) => i18nT(`${RK}.grant_confirm_body`, { name }),
   // Rendered through <Trans> with the URL in its own <url> span; match the plain text.
-  grantConfirmRepo: (repo: string) => i18nT(`${RK}.grant_confirm_repo`, { repo }).replace(/<\/?url>/g, ''),
+  grantConfirmRepo: (repo: string) => i18nT(`${RK}.grant_confirm_repo`).replace(/<url\s*\/>/, () => repo),
   grantConfirmOk: () => i18nT(`${RK}.grant_confirm_ok`),
   changeFailed: (detail: string) => i18nT(`${RK}.change_failed`, { detail }),
   unavailable: () => i18nT(`${RK}.unavailable`),
@@ -149,12 +146,13 @@ const getRegRow = (repo: string) => screen.getByTestId(regRowMatcher(repo))
 describe('SecurityPanel — registries trusted with the git identity', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(api.viewerOwnerOk).mockResolvedValue(true)
+    vi.mocked(api.viewerOwnerOnlyActions).mockResolvedValue(null)
     ;(api.deniedCommands as ReturnType<typeof vi.fn>).mockResolvedValue(snapshot())
     ;(api.governancePolicy as ReturnType<typeof vi.fn>).mockResolvedValue(govNoPolicy())
     ;(api.securityPosture as ReturnType<typeof vi.fn>).mockResolvedValue(posture())
     ;(api.kirocrewConfig as ReturnType<typeof vi.fn>).mockResolvedValue({})
     ;(api.tailnetStatus as ReturnType<typeof vi.fn>).mockResolvedValue(TAILNET_OFF)
-    ;(api.fileDeliveryConsent as ReturnType<typeof vi.fn>).mockResolvedValue(CONSENT_NONE)
     ;(api.listTrustedRegistries as ReturnType<typeof vi.fn>).mockResolvedValue(registries())
     ;(api.grantTrustedRegistry as ReturnType<typeof vi.fn>).mockResolvedValue(
       registries({
@@ -191,6 +189,16 @@ describe('SecurityPanel — registries trusted with the git identity', () => {
 
     // With rows present, the empty state must NOT also be on screen.
     expect(screen.queryByText(R.empty(), { exact: false })).not.toBeInTheDocument()
+  })
+
+  it('lets a teammate read the registries and change none', async () => {
+    vi.mocked(api.viewerOwnerOk).mockResolvedValue(false)
+    vi.mocked(api.viewerOwnerOnlyActions).mockResolvedValue(['security_policy.write'])
+    renderWithProviders(<SecurityPanel />, { route: '/?section=registries' })
+
+    expect(await screen.findByTestId('owner-only-notice')).toBeInTheDocument()
+    expect(within(await findRegRow(PRIVATE_REPO)).getByRole('button', { name: R.grant() })).toBeDisabled()
+    expect(within(getRegRow(PUBLIC_REPO)).getByRole('button', { name: R.revoke() })).toBeDisabled()
   })
 
   it('renders both rows when two config rows track one repo at different names/branches', async () => {

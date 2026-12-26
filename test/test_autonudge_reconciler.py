@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +44,7 @@ from kiro_crew.monitoring.models import (
     MonitorOutcome,
     MonitorState,
 )
+from kiro_crew.testing.wait import async_wait_until, finished
 
 
 @pytest.fixture(autouse=True)
@@ -54,27 +56,15 @@ def _enable(monkeypatch):
 def svc(tmp_path, event_loop):
     """Service with GUARANTEED teardown on every exit path.
 
-    Every test here calls ``start()``, which spawns the reconciler task and
-    publishes the module-global ``_INSTANCE``. A trailing ``svc.stop()`` in
-    the test body is skipped by any failing assertion before it, leaking a
-    pending task (and the global) past the test -- so the stop lives here,
-    where pytest runs it on failure too, and the cancelled reconciler is
-    drained on the test's still-open event loop. A SYNC fixture on purpose,
-    following the suite's convention for teardown that must await on the test's own loop: the drain goes
-    through the ``event_loop`` fixture, which outlives this one by fixture
-    ordering. ``stop()`` is idempotent, so the lifecycle test that exercises
-    it explicitly stays valid.
+    ``start()`` spawns the reconciler and publishes ``_INSTANCE``, so the stop lives
+    here where pytest runs it on failure too. SYNC on purpose: the drain runs on the
+    ``event_loop`` fixture, which outlives this one. ``stop()`` is idempotent.
     """
     service = AutoNudgeService(base_dir=tmp_path)
     yield service
-    # Snapshot EVERY background task the service may hold, not just the
-    # reconciler: ``stop()`` clears ``_timers`` (cancelling, not draining),
-    # and ``_inflight_adds`` holds detached ``_persist_locked`` writers --
-    # e.g. from a rescue's ``_persist_soon()`` -- that stop() deliberately
-    # leaves running. An undrained writer can recreate ``tmp_path`` AFTER
-    # pytest removes it, which is exactly the stray-directory shape the
-    # no-test-side-effects rule names. Draining here lets the writes finish
-    # while the directory still exists and retires every task in-loop.
+    # Snapshot EVERY background task: ``stop()`` cancels ``_timers`` without draining
+    # and leaves ``_inflight_adds`` writers running, which could recreate ``tmp_path``
+    # after pytest removes it.
     tasks = [
         t
         for t in (service._reconciler, *service._timers.values(), *service._inflight_adds)
@@ -83,9 +73,13 @@ def svc(tmp_path, event_loop):
     service.stop()
     live = [t for t in tasks if not t.done()]
     if live and not event_loop.is_closed():
-        with contextlib.suppress(asyncio.TimeoutError):
+        with contextlib.suppress(AssertionError):
             event_loop.run_until_complete(
-                asyncio.wait_for(asyncio.gather(*live, return_exceptions=True), timeout=5)
+                finished(
+                    asyncio.gather(*live, return_exceptions=True),
+                    "stopped service tasks",
+                    timeout=5,
+                )
             )
 
 
@@ -119,14 +113,10 @@ async def _run_timer_as_production_would(svc: AutoNudgeService, loop: NudgeLoop)
 
 @pytest.mark.asyncio
 async def test_delivered_fire_without_turn_complete_is_rescued_by_reconciler(svc, caplog):
-    """The stranding the issue observed: fire delivered, stop hook never came.
+    """A delivered fire whose ``notify_turn_complete`` never came is rescued.
 
-    The dashboard fire path deliberately does not self-re-arm (the nudge
-    turn's end is supposed to do it via ``notify_turn_complete``), so after
-    the timer coroutine returns the loop is active with no live timer. Two
-    consecutive reconciler passes must arm it again -- toward the loop's own
-    deadline, which the delivered fire cleared, so the rescue starts a fresh
-    full countdown rather than firing immediately.
+    The dashboard fire path does not self-re-arm. Two reconciler passes re-arm it with a
+    fresh full countdown, since the delivered fire cleared the deadline.
     """
     fired: list[str] = []
 
@@ -140,7 +130,7 @@ async def test_delivered_fire_without_turn_complete_is_rescued_by_reconciler(svc
     with caplog.at_level(logging.INFO, logger="kiro_crew.autonudge"):
         await _run_timer_as_production_would(svc, loop)
     assert fired == [loop.id]
-    # Delivered fires are logged at INFO -- the observability half of the fix.
+    # Delivered fires are logged at INFO.
     assert any("fired cycle" in r.message for r in caplog.records)
     # Stranded: active, deadline cleared, timer entry present but finished.
     assert loop.active
@@ -162,7 +152,7 @@ async def test_delivered_fire_without_turn_complete_is_rescued_by_reconciler(svc
 async def test_delivered_fire_never_rearms_a_dashboard_loop_by_itself(svc):
     """Without a reconciler PASS nothing revives it (the running periodic
     task's first beat is a full wall-clock interval away, far beyond this
-    test), which is exactly the pre-fix stranding."""
+    test)."""
 
     async def on_fire(loop: NudgeLoop) -> bool:
         return True
@@ -184,12 +174,8 @@ async def test_delivered_fire_never_rearms_a_dashboard_loop_by_itself(svc):
 async def test_gate_exception_falls_through_to_fire_and_keeps_loop_alive(svc, caplog):
     """A raising gate must neither kill the timer task nor mute the loop.
 
-    The module's own contract is that every uncertain observation resolves
-    toward spending a turn; an exception escaping the gate is the most
-    uncertain observation there is, so the tick fires exactly as it would
-    have before the gate existed. The timer task must complete without the
-    exception propagating (a strong ref in ``_timers`` means a task killed by
-    an exception is never even reported by asyncio).
+    Uncertainty resolves toward spending a turn, so the tick fires. The timer task
+    must not die: with a strong ref in ``_timers`` asyncio never reports the error.
     """
     fired: list[str] = []
 
@@ -336,17 +322,11 @@ async def test_reconciler_skips_dead_wake_claim_but_rescues_live_one(svc):
 
 @pytest.mark.asyncio
 async def test_reconciler_rescues_busy_retry_and_inactive_terminal_waiter(svc):
-    """Two structured-monitor recovery states the skip predicates must NOT
-    exclude, both mirrored from the store's own semantics:
+    """Two structured-monitor recovery states the skip predicates must NOT exclude.
 
-    * a ``BUSY`` retry has ``wake_in_flight`` and an intentionally empty
-      evidence deadline, yet ``_load`` resumes it at its persisted retry
-      deadline on restart -- the in-process backstop must treat it as live;
-    * an INACTIVE loop still waiting for terminal-completion evidence owns a
-      finite accepted-turn correlation whose expiry needs a timer
-      (``_timer``'s own re-arm guard includes it), and
-      ``notify_turn_complete`` ignores inactive loops, so a user-input
-      cancel would otherwise strand the claim forever.
+    A ``BUSY`` retry has no evidence deadline, yet ``_load`` resumes it on restart. An
+    INACTIVE terminal waiter needs a timer for its expiry, as ``notify_turn_complete``
+    ignores inactive loops, so it is rescued even while its slot runs a turn.
     """
     await svc.start()
     busy = await svc.add(slot_key="chat-1-111", message="a", idle_secs=300)
@@ -365,6 +345,8 @@ async def test_reconciler_rescues_busy_retry_and_inactive_terminal_waiter(svc):
     waiter.next_due_ts = waiter.monitor.completion_evidence_deadline
     svc._cancel_timer(busy.id)
     svc._cancel_timer(waiter.id)
+    # The waiter's slot runs a turn; that turn's end re-arms only active loops.
+    svc._slot_running_resolver = lambda key: key == waiter.slot_key
     _reconcile_twice(svc)
     assert _timer_is_live(svc, busy.id)
     assert _timer_is_live(svc, waiter.id)
@@ -455,6 +437,160 @@ async def test_pass_defers_while_mutation_lock_held_and_keeps_candidacy(svc):
     assert _timer_is_live(svc, loop.id)
 
 
+# ── A delivered fire whose own turn is still running ──
+
+
+def _pin_clock(monkeypatch, clock: list[float]) -> None:
+    """Pin the ``time`` bindings of ``firing`` and ``timers`` to ``clock[0]``."""
+    from kiro_crew.autonudge_service import firing, timers
+
+    real = timers.time
+    pinned = SimpleNamespace(**{n: getattr(real, n) for n in dir(real) if not n.startswith("__")})
+    pinned.time = lambda: clock[0]
+    monkeypatch.setattr(firing, "time", pinned)
+    monkeypatch.setattr(timers, "time", pinned)
+
+
+async def _fired_with_turn_running(svc, monkeypatch, clock, running):
+    """A loop whose delivered fire's turn is still running on its slot."""
+
+    async def on_fire(loop: NudgeLoop) -> bool:
+        running.add(loop.slot_key)
+        return True
+
+    svc._on_fire = on_fire
+    svc._slot_running_resolver = lambda key: key in running
+    _pin_clock(monkeypatch, clock)
+    await svc.start()
+    loop = await svc.add(slot_key="chat-1-123", message="watch the PR", idle_secs=300)
+    await _run_timer_as_production_would(svc, loop)
+    assert loop.next_due_ts == 0.0 and not _timer_is_live(svc, loop.id)
+    return loop
+
+
+def _stranded_records(caplog) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.INFO and "re-arming stranded loop" in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_running_nudge_turn_is_not_reported_stranded(svc, monkeypatch, caplog):
+    """Two passes during the loop's own turn are not a stranding: the turn's end re-arms."""
+    clock = [1_000_000.0]
+    running: set[str] = set()
+    loop = await _fired_with_turn_running(svc, monkeypatch, clock, running)
+    with caplog.at_level(logging.INFO, logger="kiro_crew.autonudge"):
+        clock[0] += 60
+        svc._reconcile_once()
+        clock[0] += 60
+        svc._reconcile_once()
+    assert _stranded_records(caplog) == []
+    assert not _timer_is_live(svc, loop.id)
+
+
+@pytest.mark.asyncio
+async def test_a_long_nudge_turn_keeps_the_next_fire_a_full_cadence_after_it(svc, monkeypatch):
+    """The turn's end starts the next full countdown, wherever the passes fell."""
+    clock = [1_000_000.0]
+    running: set[str] = set()
+    loop = await _fired_with_turn_running(svc, monkeypatch, clock, running)
+    clock[0] += 60
+    svc._reconcile_once()
+    clock[0] += 60
+    svc._reconcile_once()
+    clock[0] += 80
+    running.clear()
+    svc.notify_turn_complete(loop.slot_key, nudge_turn=True)
+    assert loop.next_due_ts == clock[0] + 300
+    assert _timer_is_live(svc, loop.id)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_ends_without_its_stop_hook_is_still_rescued(svc, monkeypatch, caplog):
+    """Once the slot reads idle with no re-arm, two passes rescue it and say so at INFO."""
+    clock = [1_000_000.0]
+    running: set[str] = set()
+    loop = await _fired_with_turn_running(svc, monkeypatch, clock, running)
+    clock[0] += 60
+    svc._reconcile_once()
+    clock[0] += 60
+    svc._reconcile_once()
+    running.clear()  # the turn died on a path that skips notify_turn_complete
+    with caplog.at_level(logging.INFO, logger="kiro_crew.autonudge"):
+        clock[0] += 60
+        svc._reconcile_once()
+        assert not _timer_is_live(svc, loop.id)  # one idle pass is only candidacy
+        clock[0] += 60
+        svc._reconcile_once()
+    assert _timer_is_live(svc, loop.id)
+    assert len(_stranded_records(caplog)) == 1
+    assert loop.next_due_ts == clock[0] + 300
+
+
+@pytest.mark.asyncio
+async def test_an_owed_worker_push_is_replayed_while_the_slot_runs(svc):
+    """A worker's push a person's message cancelled is owed, and a running turn does not hold it.
+
+    The rescue arms the pushed tick at once and leaves the deadline alone, so a
+    work-ledger wake can steer into the running turn.
+    """
+    await svc.start()
+    loop = await svc.add(slot_key="chat-1-123", message="patrol", idle_secs=300)
+    deadline = loop.next_due_ts
+    armed, _, status = await svc.fire_now(loop.id, defer_if_firing=True)
+    assert armed is loop and status == 200
+    svc.notify_user_input(loop.slot_key)
+    assert loop.id in svc._boot_replays and not _timer_is_live(svc, loop.id)
+    svc._slot_running_resolver = lambda key: True
+    _reconcile_twice(svc)
+    assert _timer_is_live(svc, loop.id)
+    assert loop.id in svc._pushed_ticks
+    assert loop.next_due_ts == deadline
+
+
+@pytest.mark.asyncio
+async def test_a_remote_patrol_is_rescued_while_its_slot_runs_and_a_local_one_waits(
+    svc, monkeypatch
+):
+    """The tick marks a patrol whose board needed a remote pull; that mark keeps it rescued."""
+    monkeypatch.setattr(AutoNudgeService, "_observes_work_ledger", lambda self, loop: True)
+    await svc.start()
+    remote = await svc.add(slot_key="chat-1-111", message="patrol", idle_secs=300)
+    local = await svc.add(slot_key="chat-2-222", message="patrol", idle_secs=300)
+
+    async def pull(board: str) -> bool:
+        return board == remote.slot_key
+
+    svc._remote_report_puller = pull
+    await svc._pull_remote_reports(remote)
+    await svc._pull_remote_reports(local)
+    assert svc._remote_patrols == {remote.id}
+    svc.notify_user_input(remote.slot_key)
+    svc.notify_user_input(local.slot_key)
+    svc._slot_running_resolver = lambda key: True
+    _reconcile_twice(svc)
+    assert _timer_is_live(svc, remote.id)
+    assert not _timer_is_live(svc, local.id)
+
+
+@pytest.mark.asyncio
+async def test_a_structured_monitor_is_rescued_while_its_slot_runs(svc):
+    """A structured watch's tick is the controller's probe, which needs no turn, so a turn does not hold it."""
+    await svc.start()
+    loop = await svc.add(slot_key="chat-1-123", message="watch the PR", idle_secs=300)
+    loop.monitor = _monitor()
+    deadline = loop.next_due_ts
+    svc.notify_user_input(loop.slot_key)
+    assert not _timer_is_live(svc, loop.id)
+    svc._slot_running_resolver = lambda key: True
+    _reconcile_twice(svc)
+    assert _timer_is_live(svc, loop.id)
+    assert loop.next_due_ts == deadline
+
+
 # ── Reconciler lifecycle ──
 
 
@@ -468,10 +604,10 @@ async def test_periodic_task_rescues_end_to_end(svc, monkeypatch):
     await svc.start()
     loop = await svc.add(slot_key="chat-1-123", message="go", idle_secs=300)
     svc._cancel_timer(loop.id)
-    deadline = time.time() + 5.0
-    while time.time() < deadline and not _timer_is_live(svc, loop.id):
-        await asyncio.sleep(0.05)
-    assert _timer_is_live(svc, loop.id)
+    await async_wait_until(
+        lambda: _timer_is_live(svc, loop.id),
+        describe=lambda: "the reconciler beat never re-armed the stranded loop's timer",
+    )
 
 
 @pytest.mark.asyncio

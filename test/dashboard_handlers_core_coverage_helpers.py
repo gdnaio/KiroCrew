@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
+from real_data_home import refuse_real_home
 
 from kiro_crew.config.loader import config_path
 
@@ -30,14 +32,8 @@ def _req(
 ) -> web.Request:
     """A stub request carrying only what these handlers read.
 
-    ``app_token`` is the verified app claim the auth middleware publishes, and it
-    is a different thing from ``app`` (the aiohttp application): ``""`` means the
-    dashboard user, a name means an app token, and ``None`` reproduces a path
-    where no auth middleware ran and the claim is absent.
-
-    The claims are exposed through ``in`` and ``[]`` as well as ``get``, because
-    an owner-gated handler distinguishes an ABSENT app claim from an empty one
-    and reads it with ``"app" in request``.
+    ``app_token``: ``""`` is the dashboard user, a name an app token, ``None`` no auth
+    middleware. ``in`` is supported because owner-gated handlers check ``"app" in request``.
     """
     req = MagicMock(spec=web.Request)
     req.remote = remote
@@ -45,6 +41,10 @@ def _req(
     req.query = query or {}
     req.app = app if app is not None else {}
     req.match_info = match_info or {}
+    # An empty body, as a request that sends none has.
+    req.content_length = 0
+    req.body_exists = False
+    req.content = SimpleNamespace(read=AsyncMock(return_value=b""))
     claims: dict = {"user": user, "app": app_token}
     # The auth predicates read a claim three ways -- ``.get``, ``in`` and ``[]`` --
     # so all three answer from one dict instead of returning default MagicMocks.
@@ -81,7 +81,9 @@ def fake_sel_fixture(monkeypatch) -> MagicMock:
 @pytest.fixture(name="seeded_config")
 def seeded_config_fixture() -> Path:
     """Write a minimal config into the isolated home and return its path."""
+    refuse_real_home()
     path = config_path()
+    refuse_real_home(path)  # what is written, when a test patched the resolver
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({"agent": {"approval_mode": "auto"}}) + "\n",

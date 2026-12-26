@@ -3,9 +3,9 @@
 ``start_enabled_app_backends`` reaps a prior generation's orphans, scrubs the MCP
 entries of disabled apps, revokes the executable resources of apps no activation
 boundary admits any more, vets the rest fail-closed, and spawns the admitted set
-concurrently with their fixed ports reserved first. The Dev Fleet backend is vetted
-with the rest but spawned by ``start_deferred_app_backends`` once the gateway's bound
-port exists.
+concurrently with their fixed ports reserved first. ``start_dashboard`` reserves
+the dashboard port and exports ``KIROCREW_BOUND_PORT`` before calling it, so a
+backend's ``KIROCREW_GATEWAY_ORIGIN`` is set in the same wave.
 """
 
 from __future__ import annotations
@@ -23,7 +23,11 @@ from kiro_crew.apps.backend_runtime.ports import (
 )
 from kiro_crew.apps.backend_runtime.registration import _app_enabled_state, _set_backend_health
 from kiro_crew.apps.backend_runtime.stale_reap import _reap_stale_app_backends
-from kiro_crew.apps.execution import app_execution_denied, shipped_builtin_app_root
+from kiro_crew.apps.execution import (
+    app_execution_denied,
+    exempt_from_admission,
+    shipped_builtin_app_root,
+)
 from kiro_crew.apps.manager import _app_activation_denied, get_app_manifest, list_apps
 from kiro_crew.sel import sel
 
@@ -36,23 +40,18 @@ logger = logging.getLogger(_FACADE)
 _BOOT_SPAWN_MAX_WORKERS = 8
 
 
-#: The one app backend that needs the gateway's ACTUALLY-bound port at spawn
-#: (``KIROCREW_BOUND_PORT``): it reads live-target pointer state through an
-#: in-gateway route. ``start_dashboard`` starts every other backend before
-#: ``runner.setup()`` so an app's startup hooks find its backend running, and starts
-#: this one only after ``_export_bound_port`` — the value does not exist before the bind.
-DEV_FLEET_APP_NAME: str = "dev-fleet"
-
-
 def start_enabled_app_backends() -> list[str]:
     """Start backends for all enabled apps that declare one.
 
     Called during gateway startup to restore app backends.
     Returns list of app names that were started.
 
-    The :data:`DEV_FLEET_APP_NAME` backend is vetted and reconciled like
-    every other app but NOT spawned here; ``start_dashboard`` starts it with
-    :func:`start_deferred_app_backends` once the bound port exists.
+    One wave for every admitted app, each handed the gateway's loopback origin
+    (``KIROCREW_GATEWAY_ORIGIN``, built from ``KIROCREW_BOUND_PORT``):
+    ``start_dashboard`` reserves the port and exports that value before this
+    runs. A callback a backend makes while the
+    gateway is still booting queues in the reserved socket's backlog until the
+    listener starts accepting.
     """
     # Reap app backends left running by a prior (e.g. SIGKILLed) gateway
     # generation before starting the new one. See the RFC,
@@ -102,8 +101,9 @@ def start_enabled_app_backends() -> list[str]:
                 _deregister_agents,
                 _deregister_mcp_servers,
                 _deregister_skills,
+                _scrub_legacy_shared_mcp,
                 reconcile_app_skills,
-                register_app,
+                reconcile_enabled_app_resources,
             )
         except Exception as exc:  # noqa: BLE001 — boot must never crash on reconcile
             logger.warning("Boot resource reconcile unavailable: %s", exc)
@@ -115,7 +115,7 @@ def start_enabled_app_backends() -> list[str]:
         try:
             gov_denied = _app_activation_denied(name)
             adm_denied = None
-            if not gov_denied and app_info.get("origin") != "builtin":
+            if not gov_denied and not exempt_from_admission(name, app_info.get("origin", "")):
                 adm_denied = app_admission_denied(
                     name, manifest=get_app_manifest(name), action="boot"
                 )
@@ -134,27 +134,37 @@ def start_enabled_app_backends() -> list[str]:
 
         denied = gov_denied or adm_denied or execution_denied
         if denied:
-            try:
-                _deregister_agents(name)
-                _deregister_skills(name)
-                _deregister_mcp_servers(name)
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "Boot resource reconcile: FAILED to revoke resources for " "denied app %s: %s",
-                    name,
-                    exc,
-                )
-            else:
+            revoke_failed = False
+            for resource_kind, deregister in (
+                ("agents", _deregister_agents),
+                ("skills", _deregister_skills),
+                ("MCP servers", _deregister_mcp_servers),
+            ):
+                try:
+                    deregister(name)
+                except Exception as exc:  # noqa: BLE001
+                    revoke_failed = True
+                    logger.error(
+                        "Boot resource reconcile: FAILED to revoke resources (%s) for "
+                        "denied app %s: %s",
+                        resource_kind,
+                        name,
+                        exc,
+                    )
+            if not revoke_failed:
                 logger.warning(
                     "Boot resource reconcile: revoked executable resources for "
                     "denied app %s: %s",
                     name,
                     denied,
                 )
+            # _deregister_mcp_servers leaves the legacy shared mcp.json alone; the
+            # boot reconcile is where every enabled app's entries leave it.
+            _scrub_legacy_shared_mcp(name)
             continue
 
         try:
-            registration = register_app(name)
+            registration = reconcile_enabled_app_resources(name)
             if registration.errors:
                 logger.warning(
                     "Boot resource reconcile for app %s completed with errors: %s",
@@ -191,7 +201,7 @@ def start_enabled_app_backends() -> list[str]:
         # across restarts. Builtins (origin == "builtin") are trusted first-party
         # code shipped unsigned, so they are exempt (same carve-out as enable_app)
         # — otherwise a require_signature policy would strand every core app.
-        if app_info.get("origin") != "builtin":
+        if not exempt_from_admission(name, app_info.get("origin", "")):
             try:
                 denied = app_admission_denied(name, manifest=get_app_manifest(name), action="boot")
             except Exception as exc:  # noqa: BLE001 — boot must never crash on re-vet
@@ -226,44 +236,41 @@ def start_enabled_app_backends() -> list[str]:
                 continue
         admitted.append(name)
 
-    global _DEV_FLEET_DEFERRED
-    _DEV_FLEET_DEFERRED = DEV_FLEET_APP_NAME in admitted
-    return _start_backends_concurrently([n for n in admitted if n != DEV_FLEET_APP_NAME])
+    # ``list_apps`` above is a snapshot, and the reconcile passes between it and
+    # here can take seconds, long enough for `kirocrew app disable` to land. Re-read
+    # enablement right before the spawn, fail-closed: ``True`` only, since an
+    # unreadable state (None) is not a licence to spawn.
+    still_enabled = [n for n in admitted if _app_enabled_state(n) is True]
+    for name in admitted:
+        if name not in still_enabled:
+            logger.info("Boot: %s is no longer enabled — not started", name)
+    started = _start_backends_concurrently(still_enabled)
+    _rederive_stale_worker_spec()
+    return started
 
 
-#: Whether the boot wave admitted Dev Fleet and held its spawn back for the bound port.
-_DEV_FLEET_DEFERRED: bool = False
+def _rederive_stale_worker_spec() -> None:
+    """Re-derive ``kirocrew-worker.json`` when the boot app pass changed what it mirrors.
 
-
-def start_deferred_app_backends() -> list[str]:
-    """Spawn the Dev Fleet backend ``start_enabled_app_backends`` held back.
-
-    Its admission and reconcile work already ran in the same boot, but the deferral
-    leaves a window (the rest of ``start_dashboard``) in which the operator can
-    disable the app or a policy can tighten — so enablement and governance are
-    re-checked here, fail-closed, immediately before the spawn. Same per-app
-    isolation as the main wave. Returns the names that started; a second call is a
-    no-op.
+    The boot rebuild derived it from ``kirocrew.json`` before the reconcile wrote each
+    app's MCP servers there again and the start wave registered an adopted backend's
+    live URL; a gateway that now runs from another interpreter moves an app's stdio
+    server to it. Left to the first worker spawn, the MCP broker's first rewrite after
+    the bind would build the worker's overlay from the old entries. The check is the
+    spawn gate's (``_derived_spec_matches_default``), so a boot that changed nothing
+    writes nothing; a default it cannot read is the spawn gate's to refuse.
     """
-    global _DEV_FLEET_DEFERRED
-    from kiro_crew.apps.manager import _app_activation_denied
+    # Deferred: a name this owner binds at module level becomes a backend facade export.
+    from kiro_crew import agent as agent_mod
+    from kiro_crew.agent_files import WORKER_AGENT_FILENAME
 
-    deferred, _DEV_FLEET_DEFERRED = _DEV_FLEET_DEFERRED, False
-    if not deferred:
-        return []
-    name = DEV_FLEET_APP_NAME
-    # ``True`` only: an unreadable state (None) is not a licence to spawn.
-    if _app_enabled_state(name) is not True:
-        logger.info("Deferred boot: %s is no longer enabled — not started", name)
-        return []
     try:
-        gov_denied = _app_activation_denied(name)
-    except Exception as exc:  # noqa: BLE001 — fail closed, never crash boot
-        gov_denied = f"activation re-vet error: {exc}"
-    if gov_denied:
-        logger.warning("Deferred boot: %s not started: %s", name, gov_denied)
-        return []
-    return _start_backends_concurrently([name])
+        if agent_mod._derived_spec_matches_default(WORKER_AGENT_FILENAME.removesuffix(".json")):
+            return
+    except Exception:  # noqa: BLE001 — boot must never crash on this check
+        logger.debug("Boot: the worker spec could not be checked", exc_info=True)
+        return
+    agent_mod.rederive_worker_agent("the boot app pass")
 
 
 def _preclaim_fixed_ports(names: list[str]) -> None:

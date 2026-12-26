@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from kiro_crew.cloud import aws
+from kiro_crew.constants import AWS_PROFILE_NAME_RE
 
 # Resource tag every launcher-created resource carries (mirrors deploy-web's
 # kirocrew:managed). Scopes the tag-conditioned statements below.
@@ -117,6 +118,23 @@ def boundary_policy_document(account: str = "*") -> dict[str, Any]:
     immutable across every region the operator launches in. ``account="*"`` yields
     the fully-wildcard form used only for display/tests; the real create path
     passes the resolved 12-digit account id.
+
+    An edition's ``cloud_instance_policy`` statements (see
+    :mod:`kiro_crew.cloud.host_policy`) are appended after the two built-in ones.
+    With none, the document is exactly :func:`base_boundary_policy_document`.
+    """
+    from kiro_crew.cloud import host_policy
+
+    doc = base_boundary_policy_document(account)
+    doc["Statement"].extend(host_policy.boundary_statements())
+    return doc
+
+
+def base_boundary_policy_document(account: str = "*") -> dict[str, Any]:
+    """The instance boundary with no edition statements: SSM core + the source read.
+
+    Every account that launched before an edition added statements holds this
+    document, which is why :func:`previous_boundary_documents` names it.
     """
     return {
         "Version": "2012-10-17",
@@ -144,6 +162,19 @@ def boundary_policy_document(account: str = "*") -> dict[str, Any]:
 def boundary_policy_json(account: str = "*") -> str:
     """The boundary document as compact JSON (what ``iam create-policy`` receives)."""
     return json.dumps(boundary_policy_document(account))
+
+
+def previous_boundary_documents(account: str = "*") -> list[dict[str, Any]]:
+    """Earlier contents of the instance boundary that an admin may upgrade in place.
+
+    Only the document this launcher itself would have created before the edition
+    added statements, and only when it differs from today's. ``kirocrew cloud
+    iam-boundary --upgrade`` re-versions a boundary whose content is exactly one of
+    these and refuses anything else, so a boundary someone edited by hand is never
+    overwritten.
+    """
+    base = base_boundary_policy_document(account)
+    return [base] if base != boundary_policy_document(account) else []
 
 
 #: The OPT-IN instance boundary for orgs that pin a KMS key for Session Manager
@@ -182,7 +213,20 @@ def kms_boundary_policy_document(account: str = "*") -> dict[str, Any]:
     template, which names the one key ARN passed at launch and pins the target to
     the stack's own instance.
     """
-    doc = boundary_policy_document(account)
+    return _with_session_kms(boundary_policy_document(account))
+
+
+def previous_kms_boundary_documents(account: str = "*") -> list[dict[str, Any]]:
+    """Earlier contents of the KMS-session boundary an admin may upgrade in place.
+
+    The same rule as :func:`previous_boundary_documents`, for the opt-in boundary.
+    """
+    base = _with_session_kms(base_boundary_policy_document(account))
+    return [base] if base != kms_boundary_policy_document(account) else []
+
+
+def _with_session_kms(doc: dict[str, Any]) -> dict[str, Any]:
+    """*doc* with Session Manager's KMS decrypt appended (see the KMS boundary)."""
     doc["Statement"].append(
         {
             "Sid": "SsmSessionKms",
@@ -318,6 +362,115 @@ def crew_exec_boundary_policy_json() -> str:
 STACK_PREFIX = "kirocrew-"
 
 
+#: Every resource a port forward of a Kiro Crew lane presents to ``ssm:StartSession``:
+#: the port-forward document and each lane's target (an EC2 instance, a crew's Fargate
+#: task, a hybrid-activated node such as a Lightsail host). The resource types
+#: ``StartSession`` authorizes are a document, an instance, a managed instance and a task
+#: (the Service Authorization Reference for Systems Manager), so a session ARN is never
+#: one of them and is not listed. Each lane's own policy builds its
+#: ``DenyStartSessionOutsideTheLane`` from this one tuple. IAM applies a Deny from every
+#: policy on a principal, so a lane whose target is missing from another lane's Deny has
+#: its forwards refused when both policies are attached.
+#: The one Session Manager document a lane's forward names, as a policy resource.
+PORT_FORWARD_DOCUMENT_ARN = "arn:aws:ssm:*::document/AWS-StartPortForwardingSession"
+START_SESSION_TARGETS: tuple[str, ...] = (
+    PORT_FORWARD_DOCUMENT_ARN,
+    "arn:aws:ec2:*:*:instance/*",
+    "arn:aws:ecs:*:*:task/kirocrew-crew-*/*",
+    "arn:aws:ssm:*:*:managed-instance/*",
+)
+
+#: IAM's cap on one customer-managed policy document, in characters with
+#: whitespace not counted (non-adjustable; over it, ``CreatePolicy`` and
+#: ``CreatePolicyVersion`` fail with LimitExceeded and IAM keeps none of it).
+MANAGED_POLICY_MAX_CHARS = 6144
+
+#: The addendum statement that lets a launch read the host policies first.
+HOST_POLICY_READ_SID = "IamReadHostPolicies"
+
+
+def _policy_chars(doc: dict[str, Any]) -> int:
+    """The size IAM counts for *doc*: its JSON without whitespace."""
+    return len(json.dumps(doc, separators=(",", ":")))
+
+
+def host_policy_document() -> dict[str, Any] | None:
+    """The launcher-policy addendum for an edition's host policies, or ``None``.
+
+    A SECOND customer-managed policy, applied beside :func:`policy_document`, that
+    lets the launcher attach (and on teardown detach) exactly the edition's
+    ``cloud_instance_policy`` ARNs, and read them so a launch can check that the
+    account holds each one first (``host_policy.require_managed_policies``).
+    ``None`` when the edition adds none, so a build without them needs one
+    policy, as before.
+
+    The read lists every ARN a second time, so a valid edition with long policy
+    paths can push the document past :data:`MANAGED_POLICY_MAX_CHARS`, and IAM
+    would then refuse the attach grant along with it. The read statement is
+    therefore included only when the whole document fits; otherwise the
+    document is the attach statement alone, and :func:`grants_host_policy_read`
+    says so. The read is never widened to fit: a wildcard resource would let
+    the launcher read every policy in the account.
+
+    Separate for two reasons. The main policy is within a few dozen characters of
+    IAM's 6,144-character cap, so it has no room for another statement. And the
+    grant must reach only roles the boundary caps, which the main attach
+    statement does not limit itself to: here the resource is the role path ALONE
+    (never ``LEGACY_ROLE_ARN``, whose root-path roles may predate the boundary)
+    and the role must carry the ``kirocrew:managed`` tag, which only a
+    boundary-gated ``CreateRole`` by the launcher applies. A policy attached to a
+    role without the boundary would run uncapped. The account is ``*`` so one
+    printed document works in any account, like the main policy.
+    """
+    from kiro_crew.cloud import host_policy
+
+    arns = host_policy.managed_policy_arns("*")
+    if not arns:
+        return None
+    doc: dict[str, Any] = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "IamAttachHostPoliciesForInstance",
+                "Effect": "Allow",
+                "Action": ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
+                "Resource": INSTANCE_ROLE_ARN,
+                # Tag-gated like IamPutRolePolicyAndTagRoleOnManaged: a role at
+                # this path that someone created out-of-band, without our
+                # boundary, does not carry the tag, so it cannot be given these
+                # policies. Ours is tagged at CreateRole, before CloudFormation
+                # attaches managed policies.
+                "Condition": {
+                    "ArnEquals": {"iam:PolicyARN": arns},
+                    "StringEquals": {f"aws:ResourceTag/{MANAGED_TAG_KEY}": "true"},
+                },
+            },
+            {
+                # The pre-deploy existence check: a read of these policies' metadata
+                # and nothing else.
+                "Sid": HOST_POLICY_READ_SID,
+                "Effect": "Allow",
+                "Action": "iam:GetPolicy",
+                "Resource": arns,
+            },
+        ],
+    }
+    if _policy_chars(doc) > MANAGED_POLICY_MAX_CHARS:
+        doc["Statement"] = [s for s in doc["Statement"] if s["Sid"] != HOST_POLICY_READ_SID]
+    return doc
+
+
+def grants_host_policy_read(doc: dict[str, Any] | None) -> bool:
+    """True when the addendum *doc* lets the launcher read the host policies.
+
+    False for ``None`` and for an addendum whose read did not fit IAM's cap: a
+    launch under it cannot ask IAM first whether the account holds them.
+    """
+    if doc is None:
+        return False
+    return any(stmt.get("Sid") == HOST_POLICY_READ_SID for stmt in doc["Statement"])
+
+
 def policy_document() -> dict[str, Any]:
     """Return the least-privilege customer-managed policy for the launcher."""
     statements: list[dict[str, Any]] = [
@@ -367,12 +520,11 @@ def policy_document() -> dict[str, Any]:
             # read-only, so the shared "*" resource grants nothing a split wouldn't.
             #
             # NB (Route53DnsPreflight): a private hosted zone bound to the target
-            # VPC can be authoritative for a host the bootstrap downloads from (e.g.
-            # Amazon Q's `q.<region>.amazonaws.com` endpoint zone shadows
-            # desktop-release.q.us-east-1.amazonaws.com), which makes the install
-            # fail on NXDOMAIN with no fallthrough to public DNS. The launch
-            # degrades gracefully without route53:ListHostedZonesByVPC — it just
-            # loses the early warning — so it is safe to omit on an older policy.
+            # VPC can be authoritative for a host the bootstrap downloads from,
+            # which makes the install fail on NXDOMAIN with no fallthrough to
+            # public DNS. The launch degrades gracefully without
+            # route53:ListHostedZonesByVPC — it just loses the early warning —
+            # so it is safe to omit on an older policy.
             # ListHostedZonesByVPC does not support resource-level permissions.
             #
             # ec2:Describe* is one wildcard, not a list: CloudFormation's EC2
@@ -718,6 +870,8 @@ def policy_document() -> dict[str, Any]:
             # the launcher policy could AttachRolePolicy AdministratorAccess onto
             # a kirocrew-ec2-* role and pass it to EC2 — a full escalation. The
             # allowlist is a hard cap: no other managed policy can be attached.
+            # An edition's host policies are granted by host_policy_document, a
+            # separate addendum, never here.
             "Sid": "IamAttachManagedPolicyForInstance",
             "Effect": "Allow",
             "Action": [
@@ -781,7 +935,6 @@ def policy_document() -> dict[str, Any]:
             "Resource": [
                 "arn:aws:ssm:*::document/AWS-StartPortForwardingSession",
                 "arn:aws:ssm:*::document/AWS-RunShellScript",
-                "arn:aws:ssm:*:*:session/*",
             ],
         },
         {
@@ -837,13 +990,18 @@ def policy_document() -> dict[str, Any]:
             # is not left to prose: test_no_allow_statement_inverts_its_resource_list
             # fails if any Allow here grows a NotResource.
             #
-            # The named resources are this lane's entire legitimate StartSession
-            # authorisation context: the port-forward document (the only document
-            # start_session ever names -- cloud/ssm.py's _PORT_FORWARD_DOC), the EC2
-            # and Fargate targets of the two session lanes, and the session resource
-            # itself. Because EVERY resource a real port-forward presents is named
-            # here, this Deny cannot match a legitimate call -- which holds whichever
-            # subset of them IAM evaluates, and is what makes the inversion safe.
+            # The named resources (START_SESSION_TARGETS) are the lanes' entire
+            # legitimate StartSession authorisation context: the port-forward document
+            # (the only document start_session ever names -- cloud/ssm.py's
+            # _PORT_FORWARD_DOC) and the target of each session lane: EC2, Fargate and
+            # a hybrid-activated node. The hybrid node is named here although this
+            # policy grants no session on one, because the Lightsail lane's own policy
+            # does, and IAM applies this Deny to a principal carrying both. Naming a
+            # target only exempts it: a session still needs an Allow, and every
+            # document but the port-forward one stays denied. Because EVERY resource a
+            # real port-forward presents is named here, this Deny cannot match a
+            # legitimate call -- which holds whichever subset of them IAM evaluates,
+            # and is what makes the inversion safe.
             #
             # AWS-RunShellScript is deliberately ABSENT. It is a SendCommand document,
             # this Deny's Action is StartSession alone, so SendCommand is untouched
@@ -876,12 +1034,7 @@ def policy_document() -> dict[str, Any]:
             "Action": [
                 "ssm:StartSession",
             ],
-            "NotResource": [
-                "arn:aws:ssm:*::document/AWS-StartPortForwardingSession",
-                "arn:aws:ec2:*:*:instance/*",
-                "arn:aws:ecs:*:*:task/kirocrew-crew-*/*",
-                "arn:aws:ssm:*:*:session/*",
-            ],
+            "NotResource": list(START_SESSION_TARGETS),
         },
         # The session/instance status reads and sts:GetCallerIdentity sit in
         # CloudFormationAndResourceDiscovery: same Effect, Resource "*", no
@@ -903,10 +1056,10 @@ def policy_document() -> dict[str, Any]:
         #   only because run_command() must poll a send-command's result. We do
         #   NOT grant ListCommandInvocations (never called by the launcher):
         #   narrowing the command-history read surface limits how easily a
-        #   leaked launcher credential could enumerate + recover the dashboard
-        #   token that mint_token transits through send-command output (that
-        #   token is already TTL-short and loopback-only; this shrinks the
-        #   discovery path further). The agent chokepoint additionally denies
+        #   leaked launcher credential could enumerate command output. The
+        #   dashboard token is never in it: cloud/ssm_handout.py hands it over a
+        #   port forward and fails closed on a host with no Python, so this only
+        #   narrows what else that output may say. The agent chokepoint additionally denies
         #   GetCommandInvocation from an agent session (see cloud.aws).
         {
             "Sid": "SsmAmi",
@@ -992,6 +1145,29 @@ def missing_credential_helper(stderr: str) -> str:
     return match.group(2) if match else ""
 
 
+def _windows_missing_helper(stderr: str, profile: str) -> str:
+    """The profile's bare ``credential_process`` program when Windows could not start it, or "".
+
+    The Windows CLI says ``[WinError 2] The system cannot find the file specified``
+    without the program's name, so the name is read back from the profile's own
+    setting, under the same bare-name rule as :data:`_MISSING_PROGRAM_RE`.
+    """
+    if "[WinError 2]" not in stderr:
+        return ""
+    try:
+        rc, out, _err = aws.run_aws(["configure", "get", "credential_process"], profile)
+    except aws.CloudActionDenied:
+        # Not on the agent-session allowlist: an agent keeps the generic note.
+        return ""
+    value = out.strip() if rc == 0 else ""
+    if value.startswith('"'):
+        # The CLI on Windows keeps a double-quoted program whole, spaces included.
+        name = value[1:].partition('"')[0]
+    else:
+        name = (value.split() or [""])[0]
+    return "" if "/" in name or "\\" in name else name
+
+
 def credential_helper_hint(name: str) -> str:
     """What to do when the profile's ``credential_process`` helper is not found."""
     return (
@@ -1002,12 +1178,100 @@ def credential_helper_hint(name: str) -> str:
     )
 
 
-def reachability_check(profile: str, region: str = "") -> dict[str, Any]:
+# The Region a Region-rejects-credentials verdict is checked against: every account has it.
+_ALWAYS_ENABLED_REGION = "us-east-1"
+
+
+def cli_missing(rc: int, stderr: str) -> bool:
+    """True when the ``aws`` program itself could not be started.
+
+    ``aws.run_aws`` answers 127 with its own text when the spawn fails; the sandbox
+    wrapper says "cannot exec aws (No such file or directory)" when it cannot.
+    """
+    low = (stderr or "").lower()
+    return (
+        rc == 127 or "aws cli not found" in low or ("cannot exec" in low and "no such file" in low)
+    )
+
+
+def missing_profile(stderr: str) -> str:
+    """The profile name the CLI says it could not find ("The config profile (x) could not be
+    found"), or "". The name runs to the last ``)`` before "could not be found", so a name
+    that holds ``)`` is read whole.
+
+    shortcut: reads the CLI's English text, so a localized CLI falls back to the generic note.
+    """
+    match = _MISSING_PROFILE_RE.search(stderr or "")
+    return match[1].strip() if match else ""
+
+
+_MISSING_PROFILE_RE = re.compile(r"The config profile \((.*)\) could not be found")
+
+
+def _region_rejects_credentials(stderr: str, profile: str, region: str) -> bool:
+    """True when the chosen Region rejects credentials that work in a default Region.
+
+    ``InvalidClientTokenId`` from STS in the chosen Region reads like bad credentials, so the
+    same read-only call is repeated in :data:`_ALWAYS_ENABLED_REGION`. A success there does
+    not prove the Region is disabled: an enabled opt-in Region also rejects a session token
+    that is valid only in Regions enabled by default, so the note names both.
+    """
+    if "InvalidClientTokenId" not in (stderr or "") or region in ("", _ALWAYS_ENABLED_REGION):
+        return False
+    rc, _out, _err = aws.run_aws(
+        ["sts", "get-caller-identity", "--output", "json"], profile, _ALWAYS_ENABLED_REGION
+    )
+    return rc == 0
+
+
+def plain_credential_failure(rc: int, stderr: str) -> tuple[str, str]:
+    """``(cause, note)`` for a failure whose cause needs no further AWS call, else ``("", "")``.
+
+    ``cause`` is ``"cli_missing"`` or ``"profile_not_found"``; ``note`` says what is wrong
+    and the fix in plain words, for ``cloud doctor`` and ``cloud list`` as well as the
+    dashboard.
+    """
+    if cli_missing(rc, stderr):
+        return "cli_missing", (
+            f"The AWS CLI is not installed on this computer. Install it ({aws.AWS_CLI_INSTALL_URL}), "
+            "then retry."
+        )
+    if name := missing_profile(stderr):
+        return "profile_not_found", _profile_not_found_note(name)
+    return "", ""
+
+
+def _profile_not_found_note(name: str) -> str:
+    """The fix for a missing profile, as commands the reader may paste into any terminal.
+
+    The name comes from the CLI's error text, so it can be an unvalidated ``AWS_PROFILE``.
+    A name of the characters :data:`AWS_PROFILE_NAME_RE` allows reads as one plain word in
+    POSIX shells, PowerShell and ``cmd.exe`` alike, so it goes into the commands as typed.
+    No one quoting is safe in all of those shells for any other name, so the commands leave
+    it out and the reader types it at the profile name prompt of ``aws configure sso``.
+    """
+    if AWS_PROFILE_NAME_RE.match(name):
+        return (
+            f"There is no AWS profile named {name} on this computer. Run "
+            f"`aws configure sso --profile {name}` (or `aws configure --profile {name}`), "
+            "then retry."
+        )
+    return (
+        f"There is no AWS profile named {name} on this computer. Run `aws configure sso` "
+        "and type that name at its profile name prompt, then retry."
+    )
+
+
+def reachability_check(
+    profile: str, region: str = "", *, service_reads: bool = True
+) -> dict[str, Any]:
     """Read-only reachability (NOT full verification).
 
-    Confirms the profile resolves (``sts get-caller-identity``) and that EC2 +
-    CloudFormation are reachable (harmless ``describe`` calls). Never mutates
-    anything; the first real deploy is the true permission test.
+    Confirms the profile resolves (``sts get-caller-identity``) and, unless
+    *service_reads* is false, that EC2 + CloudFormation are reachable (harmless
+    ``describe`` calls). A lane whose policy grants none of those reads passes
+    ``service_reads=False`` so its preflight makes no call its policy refuses. Never
+    mutates anything; the first real deploy is the true permission test.
     """
     result: dict[str, Any] = {
         "reachable": False,
@@ -1018,19 +1282,42 @@ def reachability_check(profile: str, region: str = "") -> dict[str, Any]:
         "ssm_reachable": False,
         "note": "",
         "detail": "",
+        "cause": "",
+        "profile_missing": "",
         "credential_helper_missing": "",
+        "env_credentials": False,
     }
     rc, out, err = aws.run_aws(["sts", "get-caller-identity", "--output", "json"], profile, region)
     if rc != 0:
         result["detail"] = (err or "could not resolve credentials").strip()[:300]
-        helper = missing_credential_helper(err)
+        helper = missing_credential_helper(err) or _windows_missing_helper(err, profile)
         result["credential_helper_missing"] = helper
-        result["note"] = aws.env_credentials_hint() or (
-            credential_helper_hint(helper)
-            if helper
-            else (
-                "Profile did not resolve — run `aws configure sso --profile <name>` "
-                "(or `aws configure --profile <name>`) and retry."
+        env_hint = aws.env_credentials_hint()
+        # An explicit --profile drops the CLI's environment-credential step.
+        result["env_credentials"] = not profile and bool(env_hint)
+        cause, note = plain_credential_failure(rc, err)
+        if not cause and _region_rejects_credentials(err, profile, region):
+            cause = "region_rejects_credentials"
+            note = (
+                f"Region {region} rejected these credentials (AWS reports an invalid security "
+                f"token), but they work in {_ALWAYS_ENABLED_REGION}. Either {region} is not "
+                "enabled for this AWS account, or the session token is valid only in Regions "
+                f"enabled by default. Pick another Region, enable {region} in the account "
+                "settings, or make STS global endpoint tokens valid in all Regions in the IAM "
+                "account settings."
+            )
+        result["cause"] = cause
+        result["profile_missing"] = missing_profile(err)
+        result["note"] = (
+            note
+            or env_hint
+            or (
+                credential_helper_hint(helper)
+                if helper
+                else (
+                    "Profile did not resolve — run `aws configure sso --profile <name>` "
+                    "(or `aws configure --profile <name>`) and retry."
+                )
             )
         )
         return result
@@ -1041,6 +1328,9 @@ def reachability_check(profile: str, region: str = "") -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
     result["reachable"] = True
+    if not service_reads:
+        result["denied_reads"] = []
+        return result
 
     ec2_rc, _o, _e = aws.run_aws(
         ["ec2", "describe-vpcs", "--max-results", "5", "--output", "json"], profile, region

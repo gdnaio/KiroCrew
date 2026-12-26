@@ -18,6 +18,7 @@ import json
 
 import pytest
 
+from kiro_crew.testing.synthetic_credentials import github_classic
 from kiro_crew.trigger_match import MIN_TRIGGER_OVERLAP, rank_triggered, trigger_score, words_of
 
 # ── the shared primitive ──
@@ -201,7 +202,9 @@ class TestRouteCrew:
         from kiro_crew import mcp_core
         from kiro_crew.memory_stores import UnknownMemoryStore
 
-        secret = "AKIAIOSFODNN7EXAMPLE"
+        # A GitHub token with a valid checksum; an AWS key ID and a bare 40-character
+        # run are kept visible, so neither can stand in.
+        secret = github_classic(seed=163)
         reason = f"private memory unavailable: /home/alice/private/memory.db {secret} " + "x" * 1200
         monkeypatch.setattr(
             mcp_core, "resolve_agent_bindings", Mock(side_effect=UnknownMemoryStore(reason))
@@ -252,6 +255,29 @@ class TestRouteCrew:
         out = json.loads(mcp_core._do_route_crew("draft a reply to this inbox thread"))
         assert [m["crew"] for m in out["matches"]] == ["email crew"]
         assert out["matches"][0]["memory_store"] == crew_config.agents["email crew"].memory_store
+
+    def test_a_korean_particle_does_not_hide_a_crews_latin_trigger(self, crew_config, monkeypatch):
+        from kiro_crew import mcp_core
+
+        crew_config.agents["coding crew"].triggers = "redis, kubernetes"
+        monkeypatch.setattr(mcp_core.KiroCrewConfig, "load", lambda: crew_config)
+
+        # "restart Redis": the object particle is written onto the name.
+        out = json.loads(mcp_core._do_route_crew("Redis를 재시작해줘"))
+        assert [m["crew"] for m in out["matches"]] == ["coding crew"]
+
+    def test_a_hindi_trigger_word_is_not_matched_by_its_consonants(self, crew_config, monkeypatch):
+        from kiro_crew import mcp_core
+
+        crew_config.agents["coding crew"].triggers = "टेस्ट, test"
+        monkeypatch.setattr(mcp_core.KiroCrewConfig, "load", lambda: crew_config)
+
+        # "book a taxi to the station" shares the consonants of टेस्ट ("test")...
+        taxi = json.loads(mcp_core._do_route_crew("स्टेशन के लिए टैक्सी बुक करो"))
+        assert taxi["matches"] == []
+        # ...and "please run all the tests" holds the word itself.
+        tests = json.loads(mcp_core._do_route_crew("कृपया सारे टेस्ट चलाओ"))
+        assert [m["crew"] for m in tests["matches"]] == ["coding crew"]
 
     def test_no_match_reports_the_default_and_no_crew(self, crew_config):
         from kiro_crew import mcp_core
@@ -327,13 +353,23 @@ class TestDelegationCarriesTheCrewsStore:
         memory_store_dir_for("legacy").mkdir(parents=True)
 
         class Raises:
-            def ensure_store(self, _name):
+            def __init__(self):
+                self.names = []
+
+            def ensure_store(self, name):
+                self.names.append(name)
                 raise RuntimeError("boom")
 
         await prepare_store_vectors(object(), "legacy")  # no ensure_store at all
-        await prepare_store_vectors(MagicMock(), "legacy")  # not awaitable
-        await prepare_store_vectors(Raises(), "legacy")  # raises
-        await prepare_store_vectors(MagicMock(), "")  # no store named
+        not_awaitable = MagicMock()
+        await prepare_store_vectors(not_awaitable, "legacy")
+        not_awaitable.ensure_store.assert_called_once_with("legacy")
+        raises = Raises()
+        await prepare_store_vectors(raises, "legacy")
+        assert raises.names == ["legacy"]
+        unnamed = MagicMock()
+        await prepare_store_vectors(unnamed, "")
+        assert unnamed.ensure_store.call_count == 0
 
     @pytest.mark.asyncio
     async def test_a_named_store_is_actually_stood_up(self, crew_config, monkeypatch):
@@ -372,11 +408,15 @@ class TestTheMembersRosterCarriesIdentity:
         sentinel. That is a redaction of the VALUE, not a withdrawal of the
         field, so the roster still carries a crew's identity.
         """
+        import importlib
         import inspect
 
         from kiro_crew.dashboard.handlers import members as members_handler
 
         src = inspect.getsource(members_handler)
+        src += "".join(
+            inspect.getsource(importlib.import_module(o)) for o in members_handler._OWNERS
+        )
         assert '"description": _roster_mask(agent_cfg.description)' in src
         assert '"triggers": _roster_mask(agent_cfg.triggers)' in src
 
@@ -536,7 +576,7 @@ class TestTheSpawnEndpointActuallyDelegates:
             "mcp_tools/control_parts/directive.py",
             "mcp_tools/control_parts/monitor.py",
         ):
-            text = (root / rel).read_text()
+            text = (root / rel).read_text(encoding="utf-8")
             assert 'spawn_run(agent="<name>"' not in text, rel
             assert "spawn_run(agent=<crew>" not in text, rel
         # Packaged prompts, skills and docs are guidance too: one that routes with

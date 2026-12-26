@@ -1,25 +1,29 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useSmartNotificationKept } from '../../utils/smartNotification'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion, useReducedMotion, type TargetAndTransition } from 'framer-motion'
 import { i18nT } from '../../i18n/t'
-import { useAppDispatch, useAppSelector } from '../../store'
-import { ackNotification } from '../../store/notificationsSlice'
+import { store, useAppDispatch, useAppSelector } from '../../store'
+import { ackNotification, noteShown } from '../../store/notificationsSlice'
 import { setActiveId } from '../../store/instancesSlice'
 import { useLocalCrewHidden } from '../overlayRoot'
 import { useIsMobile } from '../../hooks/useIsMobile'
 import { useGuardedLeave } from '../NavigationLeaveGuard'
+import { useOpenNoteLink } from './openNoteLink'
 import Clickable from '../Clickable'
 import Glass from '../Glass'
 import ErrorNotice from '../ErrorNotice'
 import { MC_LIVE_NOTIFICATION_EVENT, type McLiveNotificationDetail } from '../../hooks/notificationEvent'
 import { isWindowAway } from '../../hooks/windowAway'
+import { getViewedThreadSlot } from '../../lib/viewedThread'
 import {
   BANNER_AUTO_HIDE_MS, BANNER_DECK_DEPTH, BANNER_EXPANDED_MAX, MC_BANNER_SETTING_CHANGED_EVENT,
   loadBannerEnabled, shouldBannerNote,
 } from '../../hooks/notificationBanner'
 import type { Notification } from '../../types'
-import { notePriority, safeInternalUrl } from './notifMeta'
+import { noteActionLabel, notePriority, noteText, safeInternalUrl } from './notifMeta'
 import NotificationCard, { CARD_RADIUS, type NotificationCardAction } from './NotificationCard'
+import SwipeToDismiss from './SwipeToDismiss'
 import { CrewmateRosterError, noteMember } from './CrewmateNoteFace'
 
 /** Where a leaving card travels: the vector from its own top-right corner to
@@ -76,20 +80,25 @@ type ExitDeltas = Record<string, ExitDelta | undefined>
  * The host (the bell button) lends its `bellRef` for the exit vector and its
  * open-on-note mechanics; the banner owns no selection state of its own.
  */
-export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }: {
+export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote, after }: {
   bellRef: RefObject<HTMLButtonElement | null>
   /** The bell popover is on screen (open or animating shut). */
   popoverOpen: boolean
   /** Open the bell popover with this note selected (the host acks it). */
   onOpenNote: (ts: string) => void
+  /** Host content stacked in flow under the cards, sharing this corner instead of overlapping it. */
+  after?: ReactNode
 }) {
   const dispatch = useAppDispatch()
   const navigate = useNavigate()
+  // A note's link navigates as written; a local chat link selects its session first.
+  const openNoteLink = useOpenNoteLink()
   const leave = useGuardedLeave()
   const location = useLocation()
   const isMobile = useIsMobile()
   const reduced = !!useReducedMotion()
   const activeSlot = useAppSelector(s => s.chat.activeSlot)
+  const notificationItems = useAppSelector(s => s.notifications.items)
 
   const [pending, setPending] = useState<Notification[]>([])
   const [expanded, setExpanded] = useState(false)
@@ -157,6 +166,13 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
     setPending(next)
     if (next.length <= 1) setExpanded(false)
   }, [measureExit])
+
+  useEffect(() => {
+    const held = new Set(notificationItems.filter(n => n.key).map(n => n.ts))
+    removeNotes(
+      pendingRef.current.filter(n => n.key && !held.has(n.ts)).map(n => n.ts),
+    )
+  }, [notificationItems, removeNotes])
 
   const fireAutoHide = useCallback(() => {
     timer.current = null
@@ -252,6 +268,10 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
         // The complement of the OS toast's gate (useNativeNotification): the
         // two surfaces split the same line, so a live note lands on exactly one.
         windowFocused: !isWindowAway(),
+        // Read at arrival, like focus: the Members page registers its thread
+        // only while it is visible and focused.
+        viewedThread: getViewedThreadSlot(),
+        relayCovered: store.getState().instances?.relayActive != null,
       })
       if (!ok) return
       const next = [note, ...pendingRef.current.filter(n => n.ts !== note.ts)]
@@ -290,22 +310,41 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
     }
   }, [popoverOpen, onInbox, enabled, clearTimer, removeNotes])
 
-  // ---- Escape dismisses the topmost card --------------------------------------
+  // Smart notification turned on while cards wait: a card the dashboard no longer
+  // lists announces nothing, so it leaves (`shouldBannerNote` reads the same rule).
+  const smartOn = useSmartNotificationKept()
   useEffect(() => {
+    if (!smartOn) return
+    const gone = pendingRef.current.filter(n => !noteShown(n, true)).map(n => n.ts)
+    if (gone.length) removeNotes(gone)
+  }, [smartOn, removeNotes])
+
+  // ---- Escape dismisses the whole stack ---------------------------------------
+  // One press clears every card, so a stack never stands between the user and
+  // the page controls under it: dismissing only the top card would let the
+  // next one take its place. The notes stay unread in the bell, as a closed card's does.
+  // A layout effect, so Escape is armed in the commit that shows the card: a
+  // passive effect can run a task later and miss a press made in between.
+  useLayoutEffect(() => {
     if (pending.length === 0) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
-      removeNotes([pending[0].ts])
+      removeNotes(pending.map(n => n.ts))
     }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    // Window bubble: it runs after every target and document handler, so a
+    // press any of them (or an Escape-stack layer) claimed arrives spent.
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [pending, removeNotes])
 
   // ---- actions ----------------------------------------------------------------
   // The banner shows over every Crew, but its actions land in the local one (a
   // navigation, the leave-guard prompt), so over a remote Crew each brings the
   // local Crew forward first.
-  const crewHidden = useLocalCrewHidden()
+  // A relay tab covers <main> without hiding the local overlay root, so it is read on its own.
+  const localHidden = useLocalCrewHidden()
+  const relayCovered = useAppSelector(s => s.instances?.relayActive != null)
+  const crewHidden = localHidden || relayCovered
   const showLocalCrew = useCallback(() => {
     if (crewHidden) dispatch(setActiveId(null))
   }, [crewHidden, dispatch])
@@ -329,9 +368,9 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
       }
       setAckFailed(prev => { const { [n.ts]: _drop, ...rest } = prev; void _drop; return rest })
       removeNotes([n.ts])
-      navigate(url)
+      openNoteLink(url)
     }, url)
-  }, [dispatch, removeNotes, leave, navigate, showLocalCrew])
+  }, [dispatch, removeNotes, leave, openNoteLink, showLocalCrew])
 
   // "+N more in your inbox" goes where the popover's own "Open inbox" goes --
   // the /notifications page -- so the word names one place. Guarded like every
@@ -399,7 +438,7 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
             const deck = !expanded && !isMobile && idx > 0
             const urlActions = (Array.isArray(n.actions) ? n.actions : [])
               .filter(a => typeof a?.id === 'string' && typeof a?.label === 'string' && typeof a?.url === 'string')
-              .map(a => ({ ...a, safeUrl: safeInternalUrl(a.url) }))
+              .map(a => ({ ...a, label: noteActionLabel(n, a), safeUrl: safeInternalUrl(a.url) }))
               .filter(a => a.safeUrl)
               .slice(0, 2)
             const isApproval = n.kind === 'approval' && !n.acked
@@ -444,6 +483,10 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
                 // took its close click (the click expanded the deck instead).
                 style={{ zIndex: 10 - idx, ...(deck ? { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 } : { position: 'relative' }) }}
                 data-testid="notification-banner-card"
+                // A relay Crew pane hides under a critical card (lib/relayCrewPanes.ts).
+                // Any other card is a passing note: hiding the whole Crew for it
+                // blanked the page each time one came up, and the bell keeps it.
+                data-relay-pane-overlay={prio === 'critical' ? '' : undefined}
                 data-priority={prio}
                 data-deck={deck ? 'true' : undefined}
                 className="rounded-2xl"
@@ -464,35 +507,41 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
                     onClick={() => setExpanded(true)}
                   />
                 ) : (
-                  <NotificationCard
-                    n={n}
-                    onOpen={() => openNote(n)}
-                    openLabel={i18nT('components.notifications.notificationBanner.open_notification', { title: n.title })}
-                    onDismiss={() => removeNotes([n.ts])}
-                    dismissLabel={i18nT('components.notifications.notificationBanner.dismiss_notification')}
-                    dismissTestId="notification-banner-dismiss"
-                    dismissVisible={isMobile}
-                    actions={actions}
-                    actionsAlign="end"
-                    footer={ackFailed[n.ts] || n.ts === rosterReportTs ? (
-                      <>
-                        {ackFailed[n.ts] && (
-                          /* No hand-off: this card floats over whatever page the
-                             user is on, which may hold an unsaved draft (a chat
-                             composer, a settings form) that the hand-off's
-                             navigation to the chat would destroy. The action
-                             button on the card is the retry. */
-                          <ErrorNotice
-                            variant="inline"
-                            testId="notification-banner-ack-failed"
-                            message={i18nT('components.notifications.notificationBanner.mark_read_failed')}
-                            onDismiss={() => setAckFailed(prev => { const { [n.ts]: _drop, ...rest } = prev; void _drop; return rest })}
-                          />
-                        )}
-                        {n.ts === rosterReportTs && <CrewmateRosterError />}
-                      </>
-                    ) : null}
-                  />
+                  // On a phone the card also goes with a horizontal swipe,
+                  // through the SAME removal the X performs, so a swiped note
+                  // waits in the bell exactly as a closed one does. The X stays
+                  // visible there for keyboard and screen-reader users.
+                  <SwipeToDismiss enabled={isMobile} reduced={reduced} onDismiss={() => removeNotes([n.ts])}>
+                    <NotificationCard
+                      n={n}
+                      onOpen={() => openNote(n)}
+                      openLabel={i18nT('components.notifications.notificationBanner.open_notification', { title: noteText(n).title })}
+                      onDismiss={() => removeNotes([n.ts])}
+                      dismissLabel={i18nT('components.notifications.notificationBanner.dismiss_notification')}
+                      dismissTestId="notification-banner-dismiss"
+                      dismissVisible={isMobile}
+                      actions={actions}
+                      actionsAlign="end"
+                      footer={ackFailed[n.ts] || n.ts === rosterReportTs ? (
+                        <>
+                          {ackFailed[n.ts] && (
+                            /* No hand-off: this card floats over whatever page the
+                               user is on, which may hold an unsaved draft (a chat
+                               composer, a settings form) that the hand-off's
+                               navigation to the chat would destroy. The action
+                               button on the card is the retry. */
+                            <ErrorNotice
+                              variant="inline"
+                              testId="notification-banner-ack-failed"
+                              message={i18nT('components.notifications.notificationBanner.mark_read_failed')}
+                              onDismiss={() => setAckFailed(prev => { const { [n.ts]: _drop, ...rest } = prev; void _drop; return rest })}
+                            />
+                          )}
+                          {n.ts === rosterReportTs && <CrewmateRosterError />}
+                        </>
+                      ) : null}
+                    />
+                  </SwipeToDismiss>
                 )}
               </motion.div>
             )
@@ -521,6 +570,7 @@ export default function NotificationBanner({ bellRef, popoverOpen, onOpenNote }:
           >{i18nT('components.notifications.notificationBanner.more_count', { count: deckHidden })}</Clickable>
         )}
       </div>
+      {after}
     </div>
   )
 }

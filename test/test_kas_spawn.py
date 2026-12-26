@@ -6,8 +6,8 @@ extracted KAS bundle and running ``node acp-server.js`` itself. See
 :mod:`kiro_crew.acp.kas_transport` for why, for the frame-parity measurement
 that preceded the switch, and for the two auth owners: ``--auth-method cli``
 (kiro-cli's store, the default) or -- when Crew's own vault holds an identity --
-no flag, with Crew answering the engine's ``_kiro/auth/getAccessToken`` request
-from :mod:`kiro_crew.auth`.
+``--auth-method client`` (no flag below the release floor), with Crew answering
+the engine's ``_kiro/auth/getAccessToken`` request from :mod:`kiro_crew.auth`.
 
 The invocation proof lives in ``TestKasInvocation``: it spawns a real
 ``AcpRuntime`` configured for the KAS backend against a stub agent that speaks
@@ -30,16 +30,19 @@ needs no asset overrides and no token plumbing, because kiro-cli owns both::
 from __future__ import annotations
 
 import json
+import logging
 import sys
-from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from named_cases_helpers import named_cases
 
 from kiro_crew.acp import session_handle as sh
 from kiro_crew.acp.kas_host_auth import HostAuthCallbackError
 from kiro_crew.acp.kas_transport import (
     KAS_AUTH_CALLBACK_ERROR_CODE,
+    KAS_RELAY_AUTH_CLIENT,
     KAS_RELAY_AUTH_OWNER,
     KAS_RELAY_ENGINE,
     KAS_RELAY_SUBCMD,
@@ -56,6 +59,7 @@ from kiro_crew.acp.types import (
 )
 from kiro_crew.agent_sdk.tool_search import ToolSearchSettings
 from kiro_crew.config.paths import kiro_agents_dir
+from kiro_crew.kiro_cli import KAS_AUTH_CLIENT_MIN_KIRO_CLI, kas_auth_client_flag_supported
 
 
 @pytest.fixture(autouse=True)
@@ -67,8 +71,12 @@ def _fast_no_report_ceiling(monkeypatch):
     session pays the full production ceiling. drain_init() resolves the module
     constant at call time precisely so this patch takes effect. Nothing in this
     module asserts on the ceiling itself.
+
+    A zero ceiling, the value production passes for an MCP-free runtime: any
+    positive one still holds the drain for its full ``duration``, because the
+    drain waits until ``max(duration, ceiling)`` for a first report.
     """
-    monkeypatch.setattr(sh, "_MCP_DRAIN_NO_REPORT_CEILING", 0.05)
+    monkeypatch.setattr(sh, "_MCP_DRAIN_NO_REPORT_CEILING", 0.0)
 
 
 class TestArgv:
@@ -95,18 +103,43 @@ class TestArgv:
         assert "--auth-method" in argv
         assert argv[argv.index("--auth-method") + 1] == KAS_RELAY_AUTH_OWNER
 
-    def test_host_auth_omits_the_auth_flag(self):
-        """Crew as auth owner is the ABSENCE of the flag, not a third value.
+    def test_host_auth_with_client_flag_names_client(self):
+        """A Crew-owned spawn on a release at or above the floor says ``client``.
 
-        kiro-cli's client-owned default leaves ``_kiro/auth/getAccessToken`` on
-        the wire; inventing a spelling here would be rejected by every release.
-        Everything else in the argv is unchanged.
+        On those releases an omitted flag means ``cli``, so only the explicit
+        value sends ``_kiro/auth/getAccessToken`` to Crew. Everything else in the
+        argv matches the cli-owned shape.
         """
+        cli = build_kas_argv("/usr/bin/kiro-cli")
+        host = build_kas_argv("/usr/bin/kiro-cli", host_auth=True, client_flag=True)
+        assert host[host.index("--auth-method") + 1] == KAS_RELAY_AUTH_CLIENT
+        assert host.count("--auth-method") == 1
+        assert KAS_RELAY_AUTH_OWNER not in host
+        assert host == [KAS_RELAY_AUTH_CLIENT if a == KAS_RELAY_AUTH_OWNER else a for a in cli]
+
+    def test_host_auth_without_client_flag_omits_the_auth_flag(self):
+        """A release known to be below the floor gets no flag."""
         cli = build_kas_argv("/usr/bin/kiro-cli")
         host = build_kas_argv("/usr/bin/kiro-cli", host_auth=True)
         assert "--auth-method" not in host
-        assert KAS_RELAY_AUTH_OWNER not in host
         assert host == [a for a in cli if a not in ("--auth-method", KAS_RELAY_AUTH_OWNER)]
+
+    def test_client_flag_never_changes_the_cli_owned_branch(self):
+        """No vault identity keeps ``--auth-method cli`` whatever the release."""
+        assert build_kas_argv("/usr/bin/kiro-cli", client_flag=True) == build_kas_argv(
+            "/usr/bin/kiro-cli"
+        )
+
+    @pytest.mark.parametrize(
+        ("version", "expected"),
+        [(None, True), ((2, 35, 1), False), ((2, 35, 2), True), ((3, 0, 0), True)],
+        ids=["unknown", "below-floor", "at-floor", "standalone"],
+    )
+    def test_client_flag_gate(self, version, expected):
+        """The floor is inclusive, and an unknown version passes: a release that
+        lacks the value stops at argument parse rather than running cli-owned."""
+        assert KAS_AUTH_CLIENT_MIN_KIRO_CLI == (2, 35, 2)
+        assert kas_auth_client_flag_supported(version) is expected
 
     def test_no_agent_flag_is_passed(self):
         """Crew binds its agent over the wire, not by naming a kiro-cli mode.
@@ -131,8 +164,9 @@ class TestAuthOwnership:
     """Who answers the engine's credential callback, and on what authority.
 
     Two owners: kiro-cli (``--auth-method cli``, the default -- the frame never
-    arrives) or Crew (no flag, because the Crew vault held an identity at spawn
-    -- the frame arrives and is answered from :mod:`kiro_crew.auth`). A third
+    arrives) or Crew (``--auth-method client``, or no flag below the release
+    floor, because the Crew vault held an identity at spawn -- the frame arrives
+    and is answered from :mod:`kiro_crew.auth`). A third
     shape is forbidden: a shell-out to kiro-cli's hidden token verb.
     """
 
@@ -224,7 +258,7 @@ class TestAuthOwnership:
         async def record_response(request_id, result):
             sent.append((request_id, result))
 
-        async def fake_answer():
+        async def fake_answer(*, bundle=False):
             return rendered
 
         with (
@@ -248,7 +282,7 @@ class TestAuthOwnership:
         async def record_error(request_id, code, message):
             sent.append((request_id, code, message))
 
-        async def refuse():
+        async def refuse(*, bundle=False):
             raise HostAuthCallbackError("not signed in to Kiro Crew")
 
         with (
@@ -258,26 +292,67 @@ class TestAuthOwnership:
             await runtime._answer_get_access_token(8)
         assert sent == [(8, KAS_AUTH_CALLBACK_ERROR_CODE, "not signed in to Kiro Crew")]
 
+    @pytest.mark.asyncio
+    async def test_a_repeated_auth_failure_warns_once_until_one_is_served(self, tmp_path, caplog):
+        """A signed-out engine re-asks about twice a second. Every ask still gets
+        its error, but the WARNING is written once per reason; a served callback
+        ends the run, so the next failure warns again."""
+        runtime = AcpRuntime(
+            work_dir=tmp_path / "host-err-repeat",
+            sandbox_mode="off",
+            acp_backend=ACP_BACKEND_KAS,
+        )
+        errors: list[object] = []
+        signed_in = False
+
+        async def record_error(request_id, code, message):
+            errors.append(request_id)
+
+        async def answer(*, bundle=False):
+            if not signed_in:
+                raise HostAuthCallbackError("not signed in to Kiro Crew")
+            return {"accessToken": "t", "expiresAt": "2099-01-01T00:00:00+00:00"}
+
+        def warnings() -> int:
+            return sum(
+                1
+                for r in caplog.records
+                if r.levelno == logging.WARNING and "KAS auth callback failed" in r.getMessage()
+            )
+
+        caplog.set_level(logging.DEBUG, logger="kiro_crew.acp.runtime")
+        with (
+            patch("kiro_crew.acp.harness.kas.answer_get_access_token", side_effect=answer),
+            patch.object(runtime, "send_error", side_effect=record_error),
+            patch.object(runtime, "send_response", side_effect=AsyncMock()),
+        ):
+            for request_id in range(5):
+                await runtime._answer_get_access_token(request_id)
+            assert errors == [0, 1, 2, 3, 4]
+            assert warnings() == 1
+            signed_in = True
+            await runtime._answer_get_access_token(5)
+            signed_in = False
+            await runtime._answer_get_access_token(6)
+        assert warnings() == 2
+
 
 class TestSandboxClassification:
-    """KAS must not be declared to the sandbox as kiro-cli.
+    """KAS is never declared to the sandbox as kiro-cli; the Kiro CLI harness is.
 
     ``wrap_argv`` skips Crew's own seatbelt when told the child is kiro-cli with
-    its internal sandbox on, because on macOS the two cannot nest. The relay DOES
-    spawn a kiro-cli binary now, which makes the claim look tempting -- and it is
-    wrong. kiro-cli spawns the KAS server with no ``--sandbox`` argument, and KAS
-    resolves an absent sandbox config to its no-op backend, so nothing starts an
-    OS sandbox inside. There is therefore nothing to nest (no EPERM risk) and
-    nothing to delegate to: this membership test fails OPEN, so claiming it would
-    skip Crew's seatbelt in favour of a layer that never exists and leave KAS
-    unconfined on macOS. False is the load-bearing answer, not the cautious one.
+    its internal sandbox on, because on macOS the two cannot nest. KAS runs
+    Crew's own engine on Node, with no kiro-cli in the chain and no sandbox of
+    its own, so claiming the delegation would leave KAS unconfined;
+    ``test_harness_parity.py::test_kas_bundle_route_keeps_crew_sandbox`` pins it
+    through the same launch.
     """
 
     class _Abort(Exception):
         """Stops ``spawn`` at the sandbox call so no child is ever executed."""
 
-    @pytest.mark.asyncio
-    async def test_kas_is_not_classified_as_kiro_cli(self, kas_stub, tmp_path):
+    async def _wrap_kwargs(self, tmp_path, work_dir=None) -> dict[str, object]:
+        """Spawn KAS and return what the sandbox wrap was asked."""
         captured: dict[str, object] = {}
 
         def fake_wrap(argv, **kwargs):
@@ -285,13 +360,21 @@ class TestSandboxClassification:
             raise self._Abort
 
         runtime = AcpRuntime(
-            work_dir=tmp_path / "sbx",
+            work_dir=work_dir or tmp_path / "sbx",
             sandbox_mode="off",
             acp_backend=ACP_BACKEND_KAS,
         )
         with patch("kiro_crew.acp.runtime.wrap_argv", side_effect=fake_wrap):
             with pytest.raises(self._Abort):
                 await runtime.spawn()
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_kas_keeps_crew_sandbox_even_where_kiro_cli_sandbox_is_on(
+        self, kas_stub, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("kiro_crew.sandbox.kiro_internal_sandbox_enabled", lambda: True)
+        captured = await self._wrap_kwargs(tmp_path)
         assert captured["is_kiro_cli"] is False
 
     @pytest.mark.asyncio
@@ -309,7 +392,8 @@ class TestSandboxClassification:
         monkeypatch.setattr("kiro_crew.acp.client._resolve_kiro_bin_for_spawn", fake_bin)
         monkeypatch.setattr("kiro_crew.agent.ensure_agent_materialized", lambda _agent: None)
         monkeypatch.setattr(
-            "kiro_crew.acp.skill_projection.prepare_native_skill_projection", lambda _work_dir: None
+            "kiro_crew.acp.skill_projection.prepare_native_skill_projection",
+            lambda _work_dir, **_kw: None,
         )
         runtime = AcpRuntime(work_dir=tmp_path / "sbx2", sandbox_mode="off")
         with patch("kiro_crew.acp.runtime.wrap_argv", side_effect=fake_wrap):
@@ -318,9 +402,52 @@ class TestSandboxClassification:
         assert captured["is_kiro_cli"] is True
 
 
+class TestLaunchView:
+    """Only a kiro-cli spawn prepares the launch view that adds the default agent's
+    steering and ``AGENTS.md`` entries when the workspace inherits kiro-cli's default
+    resources, so reading inheritance as on adds a KAS session nothing."""
+
+    class _Abort(Exception):
+        """Stops ``spawn`` at the sandbox call so no child is ever executed."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("backend", "prepares"), [(ACP_BACKEND_KAS, 0), (ACP_BACKEND_KIRO, 1)])
+    async def test_only_a_kiro_cli_spawn_prepares_the_view(
+        self, kas_stub, tmp_path, monkeypatch, backend, prepares
+    ):
+        prepared: list[object] = []
+
+        async def fake_bin(*, environ=None, home=None):
+            return "/usr/bin/kiro-cli"
+
+        def fake_wrap(argv, **kwargs):
+            raise self._Abort
+
+        monkeypatch.setattr("kiro_crew.acp.client._resolve_kiro_bin_for_spawn", fake_bin)
+        monkeypatch.setattr("kiro_crew.agent.ensure_agent_materialized", lambda _agent: None)
+        monkeypatch.setattr(
+            "kiro_crew.acp.skill_projection.prepare_native_skill_projection",
+            lambda work_dir, **_kw: prepared.append(work_dir),
+        )
+        runtime = AcpRuntime(work_dir=tmp_path / "w", sandbox_mode="off", acp_backend=backend)
+        with patch("kiro_crew.acp.runtime.wrap_argv", side_effect=fake_wrap):
+            with pytest.raises(self._Abort):
+                await runtime.spawn()
+        assert len(prepared) == prepares
+
+
 class TestCapabilities:
-    def test_kas_adds_the_kiro_settings_channel(self):
-        assert KAS_CLIENT_CAPABILITIES["_meta"]["kiro"]["settings"] == {}
+    @pytest.mark.parametrize(
+        (),
+        [
+            *named_cases("test_kas_adds_the_kiro_settings_channel"),
+            *named_cases("test_the_settings_channel_is_still_open"),
+        ],
+    )
+    def test_the_kiro_settings_channel_is_announced(self):
+        assert KAS_CLIENT_CAPABILITIES["_meta"]["kiro"]["settings"] == {
+            "codeIntelligence": {"enabled": True}
+        }
 
     def test_kas_keeps_the_standard_top_level_declarations(self):
         for key, value in ACP_CLIENT_CAPABILITIES.items():
@@ -349,10 +476,17 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
-# Mirrors the engine's auth owners: with ``--auth-method`` on the argv the
-# credential is kiro-cli's and no callback is raised; without it the engine asks
-# its host BEFORE answering initialize, and this stub records what came back.
-HOST_OWNED = "--auth-method" not in sys.argv[1:]
+# Mirrors the engine's auth owners: with ``--auth-method cli`` on the argv the
+# credential is kiro-cli's and no callback is raised; with ``client`` or no flag
+# the engine asks its host BEFORE answering initialize, and this stub records
+# what came back.
+_ARGS = sys.argv[1:]
+_FLAGGED = "--auth-method" in _ARGS
+_AUTH = _ARGS[_ARGS.index("--auth-method") + 1:][:1] if _FLAGGED else []
+if (_FLAGGED and _AUTH not in (["cli"], ["client"])) or _ARGS.count("--auth-method") > 1:
+    # kiro-cli refuses any other value at argument parse.
+    sys.exit(2)
+HOST_OWNED = _AUTH != ["cli"]
 CAPTURE = os.environ.get("KIROCREW_TEST_KAS_AUTH_CAPTURE")
 INIT_CAPTURE = os.environ.get("KIROCREW_TEST_KAS_INIT_CAPTURE")
 # Records what the relay would authenticate with from its own environment.
@@ -414,6 +548,14 @@ for line in sys.stdin:
 """
 
 
+#: What the fixture answers the engine's credential callback with.
+_STUB_CREDENTIAL = {
+    "accessToken": "t",
+    "expiresAt": "2099-01-01T00:00:00+00:00",
+    "provider": "Google",
+}
+
+
 #: The one agent spec ``session/new`` projects onto KAS. Minimal on purpose: this
 #: file tests the SPAWN contract; the projection itself is covered elsewhere.
 _STUB_AGENT_SPEC = {
@@ -427,15 +569,17 @@ _STUB_AGENT_SPEC = {
 
 @pytest.fixture
 def kas_stub(tmp_path, monkeypatch):
-    """Stand in for the kiro-cli binary the KAS relay argv is built around.
+    """Stand in for the Node runtime of Kiro Crew's own engine.
 
-    The launcher forwards its arguments -- ``acp --agent-engine v3`` plus, in
-    cli-owned mode, ``--auth-method cli`` -- to the stub agent on this
-    interpreter, which reads exactly one thing from them: whether
-    ``--auth-method`` is present. Present, it behaves like the relay with kiro-cli
-    owning auth (no credential callback); absent, it asks its host for a
-    credential before answering ``initialize``, as the engine does. Argv fidelity
-    beyond that is asserted separately in ``TestArgv``.
+    Every KAS spawn runs Crew's own engine (``acp/kas_route.py``), so the
+    installed engine is stubbed to name this launcher as its Node binary. The
+    launcher forwards the engine argv to the stub agent on this interpreter. That
+    argv carries no ``--auth-method cli``, so the stub asks its host for a
+    credential before answering ``initialize``, as the engine does; the fixture
+    answers that callback with a fixed rendering unless a test patches it.
+
+    The Kiro CLI harness still resolves kiro-cli, so the resolver is pointed at
+    the same launcher for the tests that spawn it.
 
     Also redirects the kiro agent home and puts a spec in it, because the
     projection reads one and nothing in a test can make production write it:
@@ -461,6 +605,27 @@ def kas_stub(tmp_path, monkeypatch):
         return str(launcher)
 
     monkeypatch.setattr("kiro_crew.acp.client._resolve_kiro_bin_for_spawn", fake_bin)
+    from kiro_crew.acp import kas_bundle as acp_kas_bundle
+    from kiro_crew.acp.harness import kas as kas_harness
+    from kiro_crew.acp.kas_pin import KAS_PIN_VERSION
+
+    engine = tmp_path / "kas-stub-engine"
+    engine.mkdir()
+    bundle = SimpleNamespace(
+        version=KAS_PIN_VERSION,
+        node_version="22",
+        node_bin=launcher,
+        acp_server=engine / "acp-server.js",
+        root=engine,
+    )
+    monkeypatch.setattr(acp_kas_bundle, "installed_bundle", lambda: bundle)
+    monkeypatch.setattr(acp_kas_bundle, "engine_roots", lambda: [engine])
+    monkeypatch.setattr(kas_harness, "ensure_engine_bundle_cache", lambda argv, **_kw: None)
+
+    async def answer(*, bundle=False):
+        return dict(_STUB_CREDENTIAL)
+
+    monkeypatch.setattr(kas_harness, "answer_get_access_token", answer)
     monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro-home"))
     agents_dir = kiro_agents_dir()
     agents_dir.mkdir(parents=True, exist_ok=True)
@@ -546,7 +711,8 @@ class TestKasInvocation:
 
         With the operator's toggle on and the spawn agent's ``tools`` naming
         ``tool_search``, the handshake carries ``enabled: true`` plus the
-        thresholds -- and no overlay file is written for this host.
+        thresholds -- and no overlay file is written for this host. Native
+        memory is disabled beside it as the process default.
         """
         settings = await self._handshake_settings(
             tmp_path,
@@ -554,7 +720,12 @@ class TestKasInvocation:
             tools=["fs_read", "tool_search"],
             tool_search=ToolSearchSettings(True, 5, 50_000),
         )
-        assert settings == {"toolSearch": {"enabled": True, "minPct": 5, "minTokens": 50_000}}
+        assert settings == {
+            "codeIntelligence": {"enabled": True},
+            "memory": {"mode": "disabled", "reflection": False},
+            "toolSearch": {"enabled": True, "minPct": 5, "minTokens": 50_000},
+            "universalBackgroundTool": {"enabled": True, "autoMoveToBackground": True},
+        }
         assert not (tmp_path / "ws-ts" / ".kiro" / "settings" / "cli.json").exists()
 
     @pytest.mark.asyncio
@@ -599,14 +770,18 @@ class TestKasInvocation:
         assert settings["toolSearch"]["enabled"] is False
 
     @pytest.mark.asyncio
-    async def test_no_tool_search_value_leaves_the_channel_empty(
+    async def test_no_tool_search_value_sends_only_the_constants_settings(
         self, kas_stub, tmp_path, monkeypatch
     ):
-        """No toggle threaded in: the handshake is the harness constant, byte for byte."""
+        """No toggle threaded in: the harness constant's settings, and native memory disabled."""
         settings = await self._handshake_settings(
             tmp_path, monkeypatch, tools=["fs_read", "tool_search"], tool_search=None
         )
-        assert settings == {}
+        assert settings == {
+            "codeIntelligence": {"enabled": True},
+            "memory": {"mode": "disabled", "reflection": False},
+            "universalBackgroundTool": {"enabled": True, "autoMoveToBackground": True},
+        }
 
     @pytest.mark.asyncio
     async def test_crew_owned_spawn_answers_the_credential_callback_before_initialize(
@@ -614,176 +789,76 @@ class TestKasInvocation:
     ):
         """End-to-end through the real reader loop.
 
-        With the vault reporting an identity, the runtime spawns the Crew-owned
-        argv; the stub then asks for a credential BEFORE it answers
-        ``initialize`` -- the engine's real ordering, and the reason the handler
-        lives on the reader loop rather than a session handle. The handshake
-        completing at all proves the callback was answered; the capture file
-        proves it was answered with the vault's rendering, on the request's id.
+        Crew's own engine always asks its host for a credential, BEFORE it
+        answers ``initialize`` -- the engine's real ordering, and the reason the
+        handler lives on the reader loop rather than a session handle. The
+        handshake completing at all proves the callback was answered; the capture
+        file proves it was answered with the vault's rendering, on the request's id.
         """
         capture = tmp_path / "auth-reply.json"
         monkeypatch.setenv("KIROCREW_TEST_KAS_AUTH_CAPTURE", str(capture))
-        rendered = {
-            "accessToken": "t",
-            "expiresAt": "2099-01-01T00:00:00+00:00",
-            "provider": "Google",
-        }
-
-        async def has_identity():
-            return True
-
-        async def fake_answer():
-            return rendered
-
         runtime = AcpRuntime(
             work_dir=tmp_path / "ws5",
             sandbox_mode="off",
             acp_backend=ACP_BACKEND_KAS,
         )
-        with (
-            patch(
-                "kiro_crew.acp.harness.kas.vault_holds_identity_off_loop", side_effect=has_identity
-            ),
-            patch("kiro_crew.acp.harness.kas.answer_get_access_token", side_effect=fake_answer),
-        ):
-            try:
-                await runtime.spawn()
-                assert runtime.is_alive()
-                assert runtime._kas_host_auth is True
-            finally:
-                await runtime.kill()
+        try:
+            await runtime.spawn()
+            assert runtime.is_alive()
+            assert runtime._kas_host_auth is True
+        finally:
+            await runtime.kill()
         reply = json.loads(capture.read_text())
-        assert reply == {"jsonrpc": "2.0", "id": 0, "result": rendered}
+        assert reply == {"jsonrpc": "2.0", "id": 0, "result": _STUB_CREDENTIAL}
 
     @pytest.mark.asyncio
-    async def test_cli_owned_spawn_never_asks_crew(self, kas_stub, tmp_path, monkeypatch):
-        """The control: with no Crew identity the stub sees ``--auth-method`` and
-        raises no callback, and the vault answerer is never reached."""
-        capture = tmp_path / "auth-reply.json"
-        monkeypatch.setenv("KIROCREW_TEST_KAS_AUTH_CAPTURE", str(capture))
-
-        async def no_identity():
-            return False
-
-        async def must_not_run():
-            raise AssertionError("vault answerer reached on a cli-owned spawn")
-
-        runtime = AcpRuntime(
-            work_dir=tmp_path / "ws6",
-            sandbox_mode="off",
-            acp_backend=ACP_BACKEND_KAS,
-        )
-        with (
-            patch(
-                "kiro_crew.acp.harness.kas.vault_holds_identity_off_loop", side_effect=no_identity
-            ),
-            patch("kiro_crew.acp.harness.kas.answer_get_access_token", side_effect=must_not_run),
-        ):
-            try:
-                await runtime.spawn()
-                assert runtime.is_alive()
-            finally:
-                await runtime.kill()
-        assert not capture.exists()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("vault_identity", "expected_key"),
-        [(False, "ksk-operator-key"), (True, None)],
-        ids=["cli-owned-keeps-key", "crew-owned-strips-key"],
-    )
-    async def test_api_key_reaches_only_a_cli_owned_relay(
-        self, kas_stub, tmp_path, monkeypatch, vault_identity, expected_key
+    async def test_a_crew_owned_engine_never_sees_the_api_key(
+        self, kas_stub, tmp_path, monkeypatch
     ):
         """End-to-end through the real spawn path: the child's own environment.
 
-        kiro-cli keeps no stored record of an API-key sign-in -- ``KIRO_API_KEY``
-        is the whole login -- so a cli-owned relay stripped of it dies at the
-        launcher's "You are not logged in" on an API-key-only host. A Crew-owned
-        relay must still lose it: the engine prefers an environment key over the
-        vault callback, which would outlive a dashboard sign-out.
+        The engine prefers an environment key over the vault callback, which
+        would outlive a dashboard sign-out, so a Crew-owned engine loses
+        ``KIRO_API_KEY``. Crew owns the engine's credential while the owner has
+        key sign-in off; on, its default, the key signs the engine in.
         """
         capture = tmp_path / "key.json"
         monkeypatch.setenv("KIROCREW_TEST_KAS_KEY_CAPTURE", str(capture))
         monkeypatch.setenv("KIRO_API_KEY", "ksk-operator-key")
-
-        async def vault():
-            return vault_identity
-
-        async def fake_answer():
-            return {"accessToken": "t", "expiresAt": "2099-01-01T00:00:00+00:00"}
-
+        monkeypatch.setattr("kiro_crew.auth.bridge.api_key_sign_in_setting", lambda: False)
         runtime = AcpRuntime(
             work_dir=tmp_path / "ws-key",
             sandbox_mode="off",
             acp_backend=ACP_BACKEND_KAS,
         )
-        with (
-            patch("kiro_crew.acp.harness.kas.vault_holds_identity_off_loop", side_effect=vault),
-            patch("kiro_crew.acp.harness.kas.answer_get_access_token", side_effect=fake_answer),
-        ):
-            try:
-                await runtime.spawn()
-                assert runtime.is_alive()
-                assert runtime._kas_host_auth is vault_identity
-            finally:
-                await runtime.kill()
-        assert json.loads(capture.read_text()) == {"KIRO_API_KEY": expected_key}
+        try:
+            await runtime.spawn()
+            assert runtime.is_alive()
+            assert runtime._kas_host_auth is True
+        finally:
+            await runtime.kill()
+        assert json.loads(capture.read_text()) == {"KIRO_API_KEY": None}
 
     @pytest.mark.asyncio
-    async def test_spawn_argv_is_the_relay_invocation(self, kas_stub, tmp_path):
-        """End-to-end: with no Crew identity the argv is the cli-owned relay one.
-
-        The vault probe is pinned False rather than trusted to the conftest's
-        empty data home, so a developer's own sign-in cannot flip this verdict.
-        """
-
-        async def no_identity():
-            return False
-
+    async def test_spawn_argv_is_the_engine_invocation(self, kas_stub, tmp_path):
+        """End-to-end: the argv runs Crew's own engine, never kiro-cli's relay."""
         runtime = AcpRuntime(
             work_dir=tmp_path / "ws3",
             sandbox_mode="off",
             acp_backend=ACP_BACKEND_KAS,
         )
-        with patch(
-            "kiro_crew.acp.harness.kas.vault_holds_identity_off_loop", side_effect=no_identity
-        ):
-            argv = (await runtime._resolve_spawn_plan()).argv
-        assert argv == build_kas_argv(str(kas_stub))
-        assert Path(argv[0]).name == "kiro-cli-stub"
-        assert runtime._kas_host_auth is False
-
-    @pytest.mark.asyncio
-    async def test_spawn_argv_hands_auth_to_crew_when_the_vault_has_an_identity(
-        self, kas_stub, tmp_path
-    ):
-        """A stored Crew identity flips the SAME spawn to the Crew-owned shape:
-        no ``--auth-method``, and the runtime remembers it will be asked."""
-
-        async def has_identity():
-            return True
-
-        runtime = AcpRuntime(
-            work_dir=tmp_path / "ws4",
-            sandbox_mode="off",
-            acp_backend=ACP_BACKEND_KAS,
-        )
-        with patch(
-            "kiro_crew.acp.harness.kas.vault_holds_identity_off_loop", side_effect=has_identity
-        ):
-            argv = (await runtime._resolve_spawn_plan()).argv
-        assert argv == build_kas_argv(str(kas_stub), host_auth=True)
-        assert "--auth-method" not in argv
+        argv = (await runtime._resolve_spawn_plan()).argv
+        assert argv[0] == str(kas_stub)
+        assert argv[2] == str(tmp_path / "kas-stub-engine" / "acp-server.js")
+        assert "--agent-engine" not in argv and "acp" not in argv
         assert runtime._kas_host_auth is True
 
     @pytest.mark.asyncio
-    async def test_missing_kiro_cli_fails_with_an_actionable_error(self, tmp_path, monkeypatch):
-        """No kiro-cli means no relay, and the message must say which binary."""
-        from kiro_crew.acp.session_handle import AcpRuntimeError
+    async def test_no_kiro_cli_does_not_stop_a_kas_spawn(self, kas_stub, tmp_path, monkeypatch):
+        """A KAS spawn never resolves kiro-cli, so a host without it still starts."""
 
         async def no_bin(*, environ=None, home=None) -> None:
-            return None
+            raise AssertionError("a KAS spawn resolved kiro-cli")
 
         monkeypatch.setattr("kiro_crew.acp.client._resolve_kiro_bin_for_spawn", no_bin)
         runtime = AcpRuntime(
@@ -791,5 +866,5 @@ class TestKasInvocation:
             sandbox_mode="off",
             acp_backend=ACP_BACKEND_KAS,
         )
-        with pytest.raises(AcpRuntimeError, match="kiro-cli"):
-            await runtime._resolve_spawn_plan()
+        plan = await runtime._resolve_spawn_plan()
+        assert plan.engine_bundle is True

@@ -181,94 +181,43 @@ class TestBashShellReadiness:
         assert terminal._is_bash_shell("C:\\tools\\bash.exe") is True
         assert terminal._is_bash_shell("/bin/zsh") is False
 
-    def test_ready_hook_is_a_single_shot_self_removing_prompt_command(
-        self,
-        monkeypatch,
-    ):
+    def test_the_prompt_line_is_short_and_holds_no_token(self, monkeypatch):
         monkeypatch.delenv("PROMPT_COMMAND", raising=False)
         env = terminal._bash_ready_env("abc123")
 
-        # The marker rides PROMPT_COMMAND because Bash reads an --init-file only
-        # for a NON-login shell, and a non-login shell is exactly what the login guard sees: `shopt -q login_shell` false, so login-guarded profile
-        # stanzas never run.
-        assert env[terminal._READY_TOKEN_VAR] == "abc123"
-        hook = env["PROMPT_COMMAND"]
-        assert env[terminal._READY_HOOK_VAR] == hook, "the mirror must be byte-identical"
-        # Fires only while the token is set, so no later prompt and no child
-        # shell repeats the sequence.
-        assert f'-n "${{{terminal._READY_TOKEN_VAR}-}}"' in hook
-        assert f"builtin unset {terminal._READY_TOKEN_VAR}" in hook
-        assert "]697;KiroCrewReady;%s" in hook
-        # Withdraws itself only while PROMPT_COMMAND is still exactly the scalar
-        # that was exported: a profile that APPENDED its own command keeps that
-        # half, and one that appended as an ARRAY leaves the exported text as
-        # element zero, which the scalar test alone would match.
-        assert f'"${{PROMPT_COMMAND-}}" == "${{{terminal._READY_HOOK_VAR}-}}"' in hook
-        assert '-z "${PROMPT_COMMAND[1]+x}"' in hook
-        assert "builtin unset PROMPT_COMMAND; fi" in hook
-        # The mirror and the inherited-value carrier are unset either way, so a
-        # session whose profile took PROMPT_COMMAND over does not keep them.
-        assert (
-            f"builtin unset {terminal._READY_HOOK_VAR} " f"{terminal._READY_PREV_VAR}; fi" in hook
-        )
+        # It rides PROMPT_COMMAND because Bash reads an --init-file only for a
+        # NON-login shell, whose login-guarded profile stanzas never run.
+        assert env["PROMPT_COMMAND"] == terminal._PROMPT_LINE
+        assert "abc123" not in terminal._PROMPT_LINE
+        setup = env[terminal._PROMPT_CODE_VAR]
+        assert "]697;KiroCrewReady;abc123" in setup
+        # The line is compared inside single quotes there.
+        assert "'" not in terminal._PROMPT_LINE
         # No Bash 5.1-only syntax: /bin/bash on macOS is 3.2 and must parse this.
-        assert "@a}" not in hook and "@A}" not in hook
-        # The token is never pasted into the snippet; it is read from the
-        # environment, so the hook text carries no secret to echo.
-        assert "abc123" not in hook
+        assert "@a}" not in setup and "@A}" not in setup
 
-    def test_ready_hook_preserves_an_inherited_prompt_command(self, monkeypatch):
+    @pytest.mark.parametrize("inherited", ["history -a", "printf [x]\\ "])
+    def test_an_inherited_prompt_command_follows_ours_verbatim(self, monkeypatch, inherited):
         """An operator who EXPORTED PROMPT_COMMAND keeps it. Replacing it is data
-        loss, not a lost nicety: `PROMPT_COMMAND='history -a'` is what makes
-        concurrent shells APPEND to HISTFILE, and without it an exiting shell
-        overwrites that file with its own in-memory list."""
-        monkeypatch.setenv("PROMPT_COMMAND", "history -a")
+        loss: `history -a` is what makes concurrent shells APPEND to HISTFILE. Its
+        trailing whitespace can be escaped, so it is not stripped either."""
+        monkeypatch.setenv("PROMPT_COMMAND", inherited)
         env = terminal._bash_ready_env("abc123")
+        assert env["PROMPT_COMMAND"] == f"{terminal._PROMPT_LINE}\n{inherited}"
 
-        exported = env["PROMPT_COMMAND"]
-        # The inherited command is carried verbatim and runs AFTER the marker,
-        # which must be the first thing the prompt writes.
-        assert exported.endswith("; history -a")
-        assert exported.index("KiroCrewReady") < exported.index("history -a")
-        # The mirror is the WHOLE exported value, so the ownership test still
-        # recognizes an untouched variable now that it has a tail.
-        assert env[terminal._READY_HOOK_VAR] == exported
-        # Withdrawal RESTORES the inherited command instead of unsetting it.
-        assert env[terminal._READY_PREV_VAR] == "history -a"
-        assert f'PROMPT_COMMAND="${{{terminal._READY_PREV_VAR}}}"' in exported
-        assert (
-            f"builtin unset {terminal._READY_HOOK_VAR} " f"{terminal._READY_PREV_VAR}" in exported
-        )
+    @pytest.mark.parametrize("sep", [" && ", " || ", "; ", ";", "\n", " ;\n"])
+    def test_our_own_line_is_never_inherited_twice(self, monkeypatch, sep):
+        """A gateway started from a dock tab gets it: two marks a prompt would end a
+        block of lines half way. What follows it stays as it was."""
+        once = f"{terminal._PROMPT_LINE}{sep}history -a"
+        monkeypatch.setenv("PROMPT_COMMAND", once)
+        assert terminal._bash_ready_env("a")["PROMPT_COMMAND"] == once
+        monkeypatch.setenv("PROMPT_COMMAND", terminal._PROMPT_LINE)
+        assert terminal._bash_ready_env("a")["PROMPT_COMMAND"] == terminal._PROMPT_LINE
 
-    def test_ready_hook_unsets_when_nothing_was_inherited(self, monkeypatch):
-        monkeypatch.delenv("PROMPT_COMMAND", raising=False)
-        env = terminal._bash_ready_env("abc123")
-
-        assert terminal._READY_PREV_VAR not in env
-        assert "builtin unset PROMPT_COMMAND" in env["PROMPT_COMMAND"]
-        # Nothing to append, so the exported value is the hook alone.
-        assert env["PROMPT_COMMAND"].endswith("fi")
-
-    def test_ready_hook_ignores_a_blank_inherited_prompt_command(self, monkeypatch):
+    def test_a_blank_inherited_prompt_command_is_ignored(self, monkeypatch):
         monkeypatch.setenv("PROMPT_COMMAND", "   ")
-        env = terminal._bash_ready_env("abc123")
-
-        assert terminal._READY_PREV_VAR not in env
-        assert "builtin unset PROMPT_COMMAND" in env["PROMPT_COMMAND"]
-
-    def test_ready_hook_carries_the_inherited_value_unstripped(self, monkeypatch):
-        """Blankness is tested on a stripped copy; the value CARRIED is raw.
-
-        Trailing whitespace can be escaped, and stripping it turns the escape
-        into a line continuation -- which changes what the command does:
-        `printf [x]\\ ` prints `[x] `, while the stripped `printf [x]\\` prints
-        `[x]\\`.
-        """
-        monkeypatch.setenv("PROMPT_COMMAND", "printf [x]\\ ")
-        env = terminal._bash_ready_env("abc123")
-
-        assert env[terminal._READY_PREV_VAR] == "printf [x]\\ "
-        assert env["PROMPT_COMMAND"].endswith("; printf [x]\\ ")
+        assert terminal._bash_ready_env("a")["PROMPT_COMMAND"] == terminal._PROMPT_LINE
 
     def test_marker_match_is_split_safe_and_one_shot(self):
         sess = _make_session()
@@ -388,6 +337,10 @@ class TestPollTerminalTitles:
         ):
             await terminal.poll_terminal_titles(self._app(sess))
         ws.send_str.assert_not_awaited()
+        # The session WAS probed (the dirty flag is spent), so the silence is the
+        # dedup, not a skipped probe.
+        assert sess.frames_dirty is False
+        assert sess.last_title == "vim"
 
     @pytest.mark.asyncio
     async def test_skips_when_no_title(self):
@@ -402,6 +355,8 @@ class TestPollTerminalTitles:
         ):
             await terminal.poll_terminal_titles(self._app(sess))
         ws.send_str.assert_not_awaited()
+        assert sess.frames_dirty is False
+        assert (sess.last_title, sess.last_cwd) == (None, None)
 
     @pytest.mark.asyncio
     async def test_skips_disconnected_session(self):
@@ -413,6 +368,8 @@ class TestPollTerminalTitles:
         ):
             await terminal.poll_terminal_titles(self._app(sess))
         mock_title.assert_not_called()
+        # The pending output stays armed for the socket that reattaches.
+        assert sess.frames_dirty is True
 
     @pytest.mark.asyncio
     async def test_does_not_probe_a_session_with_no_new_output(self):
@@ -434,6 +391,7 @@ class TestPollTerminalTitles:
         title.assert_not_called()
         cwd.assert_not_called()
         ws.send_str.assert_not_awaited()
+        assert (sess.frames_dirty, sess.last_title, sess.last_cwd) == (False, None, None)
 
     @pytest.mark.asyncio
     async def test_disarms_itself_after_probing(self):
@@ -645,6 +603,8 @@ class TestPollTerminalTitles:
         ):
             await terminal.poll_terminal_titles(self._app(sess))
         ws.send_str.assert_not_awaited()
+        assert sess.frames_dirty is False
+        assert sess.last_cwd == "/home/u/proj"
 
     @pytest.mark.asyncio
     async def test_pushes_both_title_and_cwd_frames(self):
@@ -684,6 +644,8 @@ class TestPollTerminalTitles:
         ):
             await terminal.poll_terminal_titles(self._app(sess))  # must not raise
         ws.send_str.assert_not_awaited()
+        # Nothing was delivered, so neither dedup marker may claim it was.
+        assert (sess.ws, sess.last_title, sess.last_cwd) == (None, None, None)
 
 
 class TestTerminalRefusalCodes:
@@ -712,7 +674,7 @@ class TestTerminalRefusalCodes:
         ):
             mock_sel.return_value.log_api_access = MagicMock()
             resp = await terminal.api_terminal_create(req)
-        assert resp.status == 429
+        assert resp.status == 409
         assert self._body(resp)["code"] == "terminal_max_sessions"
 
     @pytest.mark.asyncio

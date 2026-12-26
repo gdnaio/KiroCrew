@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, NamedTuple
 
 from aiohttp import web
 
@@ -23,6 +23,7 @@ from kiro_crew.dashboard.handlers.artifacts_parts.record_serialization import (
 )
 from kiro_crew.dashboard.handlers.artifacts_parts.route_plumbing import (
     _REMOTE_PROVIDER_TIMEOUT_S,
+    _anchor_int_error,
     _audit,
     _err,
     _json_response,
@@ -95,7 +96,14 @@ async def api_remote_artifacts_browse(request: web.Request) -> web.Response:
     edition the registry is empty, so every browse returns 404 — the surface is
     inert until a companion registers a provider. A registered provider that
     raises ``PublishUnavailableError`` answers 503.
+
+    Owner-only for dashboard callers, like the remote writes below: the rows
+    are read with the host's provider sign-in, so a non-owner dashboard session
+    gets 403 ``owner_only`` before the registry or the provider is asked.
     """
+    owner_denied = await _non_owner_refusal(request, "artifacts.remote_artifacts_browse")
+    if owner_denied is not None:
+        return owner_denied
     state = request.app.get("state")
     if state is None or _is_restricted_session(state, request):
         _audit(
@@ -215,7 +223,7 @@ async def api_remote_artifacts_clone(request: web.Request) -> web.Response:
     external_id = str(body.get("external_id") or "").strip()
     if not external_id:
         return _err("external_id is required")
-    gov_denial = _publish_governance_denied(request, provider_name)
+    gov_denial = await _run_off_loop(lambda: _publish_governance_denied(request, provider_name))
     if gov_denial is not None:
         _audit(
             tool="artifact_clone",
@@ -253,7 +261,8 @@ async def api_remote_artifacts_clone(request: web.Request) -> web.Response:
     )
     return _json_response(
         _redact_remote_response(
-            _serialize(art, include_content=True), already_redacted=_SERIALIZE_REDACTED_KEYS
+            await asyncio.to_thread(_serialize, art, include_content=True),
+            already_redacted=_SERIALIZE_REDACTED_KEYS,
         ),
         status=201,
     )
@@ -312,7 +321,8 @@ async def api_remote_artifacts_fork(request: web.Request) -> web.Response:
     )
     return _json_response(
         _redact_remote_response(
-            _serialize(art, include_content=True), already_redacted=_SERIALIZE_REDACTED_KEYS
+            await asyncio.to_thread(_serialize, art, include_content=True),
+            already_redacted=_SERIALIZE_REDACTED_KEYS,
         ),
         status=201,
     )
@@ -349,8 +359,11 @@ async def api_remote_artifact_get(request: web.Request) -> web.Response:
     redacted before it leaves the process. A provider name with nothing
     registered under it (every name in the public default) answers 404; a
     registered provider that fails answers 502. Read-only, so no
-    publish-governance gate.
+    publish-governance gate. Owner-only for dashboard callers, as on browse.
     """
+    owner_denied = await _non_owner_refusal(request, "artifacts.remote_artifact_get")
+    if owner_denied is not None:
+        return owner_denied
     provider_name = request.match_info["provider"]
     external_id = request.match_info["external_id"]
 
@@ -435,20 +448,29 @@ _REMOTE_COMMENT_TTL_SECS = 300
 # count: without a bound, every distinct provider:external_id ever opened would
 # live for the process lifetime (a slow leak on long-running gateways).
 _REMOTE_COMMENT_CACHE_MAX = 256
-# key "provider:external_id" -> (fetched_at_monotonic, serialized_comments)
-_remote_comment_cache: "OrderedDict[str, tuple[float, list[dict[str, Any]]]]" = OrderedDict()
+
+
+class _CachedComments(NamedTuple):
+    fetched_at: float  # time.monotonic()
+    comments: list[dict[str, Any]]  # serialized
+
+
+# key "provider:external_id" -> its comments as last fetched
+_remote_comment_cache: "OrderedDict[str, _CachedComments]" = OrderedDict()
 
 
 def _remote_cache_sweep(now: float) -> None:
     """Evict entries older than the TTL so cache size tracks active artifacts."""
     stale = [
-        k for k, (ts, _) in _remote_comment_cache.items() if now - ts >= _REMOTE_COMMENT_TTL_SECS
+        k
+        for k, entry in _remote_comment_cache.items()
+        if now - entry.fetched_at >= _REMOTE_COMMENT_TTL_SECS
     ]
     for k in stale:
         _remote_comment_cache.pop(k, None)
 
 
-def _remote_cache_put(key: str, value: "tuple[float, list[dict[str, Any]]]") -> None:
+def _remote_cache_put(key: str, value: _CachedComments) -> None:
     """Insert/refresh an entry LRU-style and evict the oldest past the cap."""
     _remote_comment_cache.pop(key, None)  # move-to-end on refresh
     _remote_comment_cache[key] = value
@@ -503,8 +525,12 @@ async def api_remote_artifact_comments(request: web.Request) -> web.Response:
 
     Fetch comments for a provider-hosted artifact (no local store). TTL-cached
     in memory. Provider failures surface as ``remote_sync_error`` rather than a
-    500, so the remote detail view still renders content.
+    500, so the remote detail view still renders content. Owner-only for
+    dashboard callers, as on browse: the gate runs before the cache is read.
     """
+    owner_denied = await _non_owner_refusal(request, "artifacts.remote_artifact_comments")
+    if owner_denied is not None:
+        return owner_denied
     provider_name = request.match_info["provider"]
     external_id = request.match_info["external_id"]
     cache_key = f"{provider_name}:{external_id}"
@@ -521,8 +547,10 @@ async def api_remote_artifact_comments(request: web.Request) -> web.Response:
     now = time.monotonic()
     _remote_cache_sweep(now)
     cached = _remote_comment_cache.get(cache_key)
-    if cached and (now - cached[0]) < _REMOTE_COMMENT_TTL_SECS:
-        return _json_response({"comments": cached[1], "remote_sync_error": None, "cached": True})
+    if cached and (now - cached.fetched_at) < _REMOTE_COMMENT_TTL_SECS:
+        return _json_response(
+            {"comments": cached.comments, "remote_sync_error": None, "cached": True}
+        )
 
     comments: list[dict[str, Any]] = []
     remote_sync_error: str | None = None
@@ -541,7 +569,7 @@ async def api_remote_artifact_comments(request: web.Request) -> web.Response:
             comments = [
                 _serialize_remote_comment(rc, provider_name) for rc in remote if not rc.deleted
             ]
-            _remote_cache_put(cache_key, (time.monotonic(), comments))
+            _remote_cache_put(cache_key, _CachedComments(time.monotonic(), comments))
     except asyncio.TimeoutError:
         # Bounded provider read (CWE-400). This view degrades rather than 500s
         # (docstring contract), so a hung provider becomes a non-empty
@@ -589,13 +617,17 @@ async def api_remote_artifact_post_comment(request: web.Request) -> web.Response
     if len(text) > 10000:
         return _err("text exceeds 10000 chars")
     text = _redact_text(text)
+    if isinstance(body.get("anchor"), dict):
+        anchor_int_error = _anchor_int_error(body["anchor"])
+        if anchor_int_error is not None:
+            return _err(anchor_int_error)
 
     # Writing a comment to a provider-hosted artifact is outbound egress (bytes
     # leave the box), so it goes through the same fail-closed capabilities.publish
     # gate as artifact publish and the local shared-comment path — otherwise a
     # policy denying publish for this provider would be bypassed. No local mirror
     # to fall back to here, so a denial is an audited 403.
-    gov_denial = _publish_governance_denied(request, provider_name)
+    gov_denial = await _run_off_loop(lambda: _publish_governance_denied(request, provider_name))
     if gov_denial is not None:
         _audit(
             tool="remote_artifact_post_comment",
@@ -688,7 +720,7 @@ async def api_remote_artifact_reply_comment(request: web.Request) -> web.Respons
     text = _redact_text(text)
 
     # Replying is outbound egress to the provider — same fail-closed publish gate.
-    gov_denial = _publish_governance_denied(request, provider_name)
+    gov_denial = await _run_off_loop(lambda: _publish_governance_denied(request, provider_name))
     if gov_denial is not None:
         _audit(
             tool="remote_artifact_reply_comment",
@@ -763,7 +795,7 @@ async def api_remote_artifact_mark_review(request: web.Request) -> web.Response:
     comment_id = request.match_info["comment_id"]
 
     # Advancing a thread's status mutates provider-side state — same publish gate.
-    gov_denial = _publish_governance_denied(request, provider_name)
+    gov_denial = await _run_off_loop(lambda: _publish_governance_denied(request, provider_name))
     if gov_denial is not None:
         _audit(
             tool="remote_artifact_mark_review",
@@ -837,7 +869,7 @@ async def api_remote_artifact_delete_comment(request: web.Request) -> web.Respon
     comment_id = request.match_info["comment_id"]
 
     # Deleting a provider comment mutates provider-side state — same publish gate.
-    gov_denial = _publish_governance_denied(request, provider_name)
+    gov_denial = await _run_off_loop(lambda: _publish_governance_denied(request, provider_name))
     if gov_denial is not None:
         _audit(
             tool="remote_artifact_delete_comment",

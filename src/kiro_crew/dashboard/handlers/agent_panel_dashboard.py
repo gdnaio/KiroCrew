@@ -28,8 +28,16 @@ from kiro_crew.artifact_store.model import ArtifactValidationError
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.crew_log import emit as crew_log_emit
 from kiro_crew.crew_log import projection
+from kiro_crew.dashboard.handlers import dashboard_view_file, governance_reads
 from kiro_crew.dashboard.handlers.agent_panel_publish import _resolve_publishing_crew
 from kiro_crew.dashboard.handlers.agent_panel_read import _panel_slot
+from kiro_crew.dashboard.handlers.dashboard_page_checks import (
+    MANUAL_FIELDS_NOTE,
+    page_rendering,
+    shape_warnings,
+    skipped_note,
+    theme_warnings,
+)
 from kiro_crew.dashboard.handlers.members import _member_names_for_slug
 from kiro_crew.dashboard.handlers.session_ledger import _session_unit
 from kiro_crew.dashboard.state import DashboardState, _normalize_slot_key
@@ -96,10 +104,12 @@ def read_instance(slug: str, member: str) -> dashboard_agentic.Instance | None:
     except Exception:
         logger.warning("the dashboard instance for %s could not be read", slug, exc_info=True)
         return None
-    if getattr(record, "package_slug", ""):
+    if getattr(record, "package_slug", "") or dashboard_agentic.package_on_screen(slug):
         # THE CREWMATE'S OWN PACKAGE IS IN FORCE, so its fields are the ones listed:
         # the same Model the write is checked against (`read_package_model`). Asked
-        # only when the record pins a package, so a template page costs no library scan.
+        # when the record pins a package, or when an OLDER record's bound package a
+        # person cut is on screen (the rule the write and the page keep for it); a
+        # record that released packages costs no library scan.
         try:
             package = dashboard_package.read_package_model(slug)
         except dashboard_package.PackageReadError:
@@ -182,7 +192,9 @@ async def _resolve_dashboard_caller(
     """Vet the caller and resolve it to ``(slug, crew_name, slot)``.
 
     Through the SAME gate the publish route uses, so the dashboard surface inherits
-    every refusal that one earns: the internal-secret requirement, the app-caller
+    every refusal that one earns: the internal-secret requirement, the attested
+    session key (a declared ``X-Session-Key`` needs the Unix-socket peer check or a
+    verifying ``X-Session-Token``), the app-caller
     denial, the restricted-session block, the operator switch, and the rule that
     the crew comes from the session's own binding and never from the body.
 
@@ -249,27 +261,33 @@ async def api_dashboard_fields(request: web.Request) -> web.Response:
     strict-internal prefix with the publish routes because it reports a crewmate's
     own refused writes, which is state about that crewmate and nobody else's to
     read.
+
+    The reads after the gate run in ONE worker hop. Each ``asyncio.to_thread`` call
+    queues on the gateway's shared default executor, so a busy gateway charges every
+    hop its queue wait before the work starts. The reads are sequential anyway --
+    each later one needs the instance the first returns -- so one hop pays that
+    wait once instead of once per read.
     """
     resolved, refusal = await _resolve_dashboard_caller(request, "dashboard_fields")
     if refusal is not None:
         return refusal
     assert resolved is not None
     slug, crew_name, slot = resolved
-    instance = await asyncio.to_thread(read_instance, slug, crew_name)
-    mistakes = await asyncio.to_thread(_mistake_book, slot) if slot else {}
-    # The version history rides along on THIS read rather than having a tool of its
-    # own. An agent that is about to answer "go back" already has to make this call to
-    # know its fields, the rows are capped at ten, and a second round trip for ten rows
-    # is a cycle spent on a payload that fits in this one.
-    rows, retained = await asyncio.to_thread(_instance_history, slug, slot)
-    values, written_at = await asyncio.to_thread(
-        _current_values, slug, crew_name, instance, "" if crew_name else slot
-    )
-    # Off the loop: the upkeep rows read the shipped catalog (every built-in
-    # directory), the same scan `_templates_for_agent` already runs on a thread.
-    payload = await asyncio.to_thread(
-        functools.partial(
-            dashboard_agentic.fields_for_agent,
+    state = request.app.get("state")
+
+    def _read() -> dict[str, Any]:
+        instance = read_instance(slug, crew_name)
+        mistakes = _mistake_book(slot) if slot else {}
+        # The version history rides along on THIS read rather than having a tool of
+        # its own. An agent about to answer "go back" already has to make this call to
+        # know its fields, the rows are capped at ten, and a second round trip for ten
+        # rows is a cycle spent on a payload that fits in this one.
+        rows, retained = _instance_history(slug, slot)
+        values, written_at = _current_values(
+            slug, crew_name, instance, "" if crew_name else slot, state=state
+        )
+        # The upkeep rows read the shipped catalog (every built-in directory).
+        payload = dashboard_agentic.fields_for_agent(
             instance,
             mistakes,
             history=rows,
@@ -278,8 +296,19 @@ async def api_dashboard_fields(request: web.Request) -> web.Response:
             written_at=written_at,
             slug=slug,
         )
-    )
-    return web.json_response(payload)
+        # Fields a template declares past its ceiling: counted, and a bounded sample
+        # named, so the agent knows it cannot write them
+        # (``manifest.TemplateManifest.left_out`` and ``left_out_count``).
+        manifest = getattr(instance, "manifest", None)
+        left_out_count = getattr(manifest, "left_out_count", 0)
+        if left_out_count:
+            payload["left_out"] = list(getattr(manifest, "left_out", ()))
+            payload["left_out_count"] = left_out_count
+        return payload
+
+    # How a page draws the types a text cell shows raw, on the read an agent makes
+    # before it writes or rebuilds a page.
+    return web.json_response({**await asyncio.to_thread(_read), "rendering": page_rendering()})
 
 
 async def api_dashboard_types(request: web.Request) -> web.Response:
@@ -308,7 +337,7 @@ async def api_dashboard_types(request: web.Request) -> web.Response:
     state: DashboardState = request.app["state"]
     unit = _session_unit(state, request.headers.get("X-Session-Key", ""))
     reached = await asyncio.to_thread(_folded_through, slot, unit)
-    return web.json_response(dashboard_types.describe(reached))
+    return web.json_response({**dashboard_types.describe(reached), "rendering": page_rendering()})
 
 
 def _folded_through(slot: str, unit: str) -> dict[str, int | None]:
@@ -327,9 +356,6 @@ def _folded_through(slot: str, unit: str) -> dict[str, int | None]:
 
     Every omission is deliberate and each is ``None`` rather than ``0``:
 
-    * ``radar`` is :data:`~kiro_crew.crew_log.projection.OWNER_SERVED_SLOT_PROJECTION`
-      -- its owner orders the slot's units itself and a generic read would serve part
-      of the record as the whole, so this route does not make one;
     * a caller with no slot, or whose slot has no live unit, has nothing to read the
       session folds against;
     * a fold whose read RAISES is logged and reported unread, because a catalog of
@@ -348,8 +374,6 @@ def _folded_through(slot: str, unit: str) -> dict[str, int | None]:
             logger.warning("dashboard types: session folds for %s are unreadable", unit)
     if slot:
         for name in projection.SLOT_PROJECTION_NAMES:
-            if name == projection.OWNER_SERVED_SLOT_PROJECTION:
-                continue
             try:
                 reached[name] = projection.read_slot_projection(slot, name).seq
             except Exception:
@@ -362,11 +386,13 @@ def _current_values(
     crew_name: str,
     instance: dashboard_agentic.Instance | None,
     session_slot: str = "",
+    state: Any = None,
 ) -> tuple[dict[str, Any] | None, dict[str, str]]:
     """The page's current field values, read the way the page reads them.
 
     *session_slot* is set for a root session's own page, whose folds are read from that
     slot rather than from a crewmate's DM slot.
+    *state* is the gateway's, so the session folds are the live session's, as on the page.
 
     ``(None, {})`` when there is no instance or the read fails, so the listing still
     answers with the fields and their shapes rather than failing the whole read.
@@ -376,10 +402,9 @@ def _current_values(
     try:
         from kiro_crew.dashboard.handlers.member_dashboard import read_fields
 
-        if session_slot:
-            read = read_fields(slug, crew_name, instance.manifest, slot=session_slot)
-        else:
-            read = read_fields(slug, crew_name, instance.manifest)
+        read = read_fields(
+            slug, crew_name, instance.manifest, slot=session_slot or None, state=state
+        )
     except Exception:
         logger.warning("dashboard values for %s are unreadable", slug, exc_info=True)
         return None, {}
@@ -525,7 +550,7 @@ async def api_dashboard_write(request: web.Request) -> web.Response:
         return web.json_response(
             {
                 "error": (
-                    "the value could not be written to this crewmate's crew log; try "
+                    "the value could not be written to this Bot's crew log; try "
                     "again on your next cycle"
                 ),
                 "code": "append_failed",
@@ -671,7 +696,7 @@ async def _page_check(
 #: resolves a crewmate's binding only, so such a page would be stored and never drawn.
 _SESSION_PACKAGE_REFUSAL: Final[str] = (
     "a root session's Dashboard is a template page: pick one with dashboard_templates "
-    "and dashboard_apply with its template_id. A composed package is a crewmate's own page"
+    "and dashboard_apply with its template_id. A composed package is a Bot's own page"
 )
 
 
@@ -680,6 +705,54 @@ def _dashboard_artifact_store() -> Any:
     from kiro_crew.artifacts import get_default_store
 
     return get_default_store()
+
+
+async def _resolve_view(
+    request: web.Request, args: dict[str, Any]
+) -> tuple[Any, web.Response | None]:
+    """The save's ``view``: sent inline, or read from ``view_file``. Exactly one.
+
+    The file's roots come from the caller's live provider, looked up by the session
+    key ``_resolve_dashboard_caller`` already attested; the body names no root.
+    """
+    has_view, has_file = "view" in args, "view_file" in args
+    if has_view == has_file:
+        error = (
+            "send the page as `view` or as `view_file`, not both"
+            if has_view
+            else "a save needs the page: `view` inline, or `view_file` with its path"
+        )
+        return None, web.json_response({"error": error, "code": "validation_error"}, status=400)
+    if has_view:
+        return args["view"], None
+    state: DashboardState = request.app["state"]
+    session_key = request.headers.get("X-Session-Key", "")
+    get_provider = getattr(getattr(state, "sessions", None), "get_provider", None)
+    provider = get_provider(session_key) if callable(get_provider) else None
+    # The caller as the tool gate names it, so an agent- or app-bound profile narrows
+    # the read ceiling the way it does for the browser's own reads.
+    slot = (getattr(state, "_slots", None) or {}).get(_normalize_slot_key(session_key))
+    read_allowed = functools.partial(
+        governance_reads.read_permitted,
+        session_key,
+        str(getattr(slot, "agent", "") or ""),
+        str(getattr(slot, "_app", "") or ""),
+        audit_tool="dashboard_save",
+    )
+    # The provider is read here, on the loop; the roots check the disk, so they are
+    # computed with the read in one worker thread.
+    html, refusal = await asyncio.to_thread(
+        dashboard_view_file.read_session_view_file,
+        args["view_file"],
+        str(getattr(provider, "cwd", "") or ""),
+        str(getattr(provider, "work_scratch_dir", None) or ""),
+        read_allowed,
+    )
+    if refusal is not None:
+        return None, web.json_response(
+            {"error": refusal, "code": "view_file_unreadable"}, status=400
+        )
+    return {"html": html}, None
 
 
 async def api_dashboard_save(request: web.Request) -> web.Response:
@@ -691,7 +764,8 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
     (`rfc-crewmate-dynamic-dashboard.md`, "a page goes live on apply").
 
     The body carries the three declarations -- ``model``, ``view`` and ``theme`` --
-    and the gateway supplies the other two keys of the package: ``kind``, which is
+    and optional ``widgets`` and ``refresh`` lists (sent, each replaces the stored one;
+    left out, the stored one is kept), and the gateway supplies the other two keys of the package: ``kind``, which is
     fixed, and ``bound_to``, which is the authorization decision. A caller that sends
     either is refused by the argument schema. Because ``bound_to`` is derived from the
     vetted caller, this route only ever writes the caller's OWN package.
@@ -729,15 +803,28 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
             status=400,
         )
 
-    binding = _page_binding(slug)
-    package = {
-        "kind": _dashboard.DASHBOARD_KIND,
-        "bound_to": binding,
-        "model": args.get("model"),
-        "view": args.get("view"),
-        "theme": args.get("theme"),
-    }
-    where = _credential_shaped_names(package)
+    # Sent widgets REPLACE the stored ones (an empty list removes them); a save
+    # that leaves the key out keeps what is stored, as before widgets existed.
+    widgets_sent = "widgets" in args
+    if widgets_sent:
+        from kiro_crew import widgets_preview
+
+        # Behind the `widgets` feature preview: refused before anything is read or
+        # written, so ahead of the `view_file` read below. A save without `widgets`
+        # is not gated and keeps stored widgets.
+        if not await asyncio.to_thread(widgets_preview.widgets_enabled):
+            return web.json_response(
+                {
+                    "error": widgets_preview.PREVIEW_OFF_MESSAGE,
+                    "code": widgets_preview.PREVIEW_OFF_CODE,
+                },
+                status=403,
+            )
+    # The page's refresh scripts follow the same rule: sent, they replace the stored
+    # ones; left out, the stored ones are kept.
+    refresh_sent = "refresh" in args
+    # Asked of the model and theme only, so it too runs before any read.
+    where = _credential_shaped_names({"model": args.get("model"), "theme": args.get("theme")})
     if where:
         # REFUSED HERE, before anything is written, and by the page's own rule. The
         # read refuses a package whose declared names a redactor would rewrite, and
@@ -752,7 +839,7 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
                     f"{where} looks like a credential, and the page refuses a whole "
                     "read rather than rewriting such a name, because every name a "
                     "package declares is a JOIN KEY -- a field name joins the read's "
-                    "fields, the frame's blocks and the page's cells, and a theme "
+                    "fields and the page's cells, and a theme "
                     "token is the CSS variable the page's own style references. "
                     "Rename it to something a reader recognises -- a name is shown "
                     "to the person, so 'open_prs' and '--accent', not a token"
@@ -761,6 +848,23 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
             },
             status=400,
         )
+
+    view, view_refusal = await _resolve_view(request, args)
+    if view_refusal is not None:
+        return view_refusal
+
+    binding = _page_binding(slug)
+    package = {
+        "kind": _dashboard.DASHBOARD_KIND,
+        "bound_to": binding,
+        "model": args.get("model"),
+        "view": view,
+        "theme": args.get("theme"),
+    }
+    if widgets_sent:
+        package["widgets"] = args["widgets"]
+    if refresh_sent:
+        package["refresh"] = args["refresh"]
 
     def _save() -> tuple[Any, dict[str, int], dict[str, Any]]:
         from kiro_crew.dashboard_templates import instance as instance_store
@@ -771,17 +875,63 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
         # two first saves would otherwise both find no package and create two with
         # the same binding, which every later save and apply refuses as ambiguous.
         with instance_store.package_save_lock(slug):
-            art = _write_bound_package(store, content)
+            art, content = _write_bound_package(store, content)
         parsed = _dashboard.parse_package(content)
-        counts = {
-            "fields": len((parsed.get("model") or {}).get("types") or {}),
-            "blocks": len((parsed.get("view") or {}).get("blocks") or []),
-        }
+        counts = {"fields": len((parsed.get("model") or {}).get("types") or {})}
         # The parsed canonical bytes go back too, for the page check below.
         return art, counts, parsed
 
-    def _write_bound_package(store: Any, content: str) -> Any:
-        """Update the package bound to the caller, or create it. Under the save lock."""
+    def _keep_stored_widgets(content: str, stored: dict[str, Any]) -> str:
+        """*content* with the stored ``widgets`` and ``refresh`` carried forward.
+
+        Each is carried only when this save left its key out.
+
+        A save that leaves ``widgets`` out sends only ``model`` / ``view`` / ``theme``,
+        so rebuilding the package from them alone would silently erase widgets written another way. They are
+        re-validated against the NEW model: a save that drops a field a widget binds
+        is refused, saying so, rather than storing widgets that point at nothing.
+        """
+        widgets = stored.get("widgets") if not widgets_sent else None
+        refresh = stored.get("refresh") if not refresh_sent else None
+        if not widgets and not refresh:
+            return content
+        merged = {
+            **package,
+            **({"widgets": widgets} if widgets else {}),
+            **({"refresh": refresh} if refresh else {}),
+        }
+        if refresh:
+            from kiro_crew.artifact_store.dashboard_refresh import validate_refresh
+
+            # Checked on their own first, so a refusal names the part that failed: a
+            # stored script today's policy refuses is not a widget problem.
+            try:
+                validate_refresh(refresh)
+            except ArtifactValidationError as exc:
+                raise ArtifactValidationError(
+                    f"your stored refresh scripts no longer pass ({exc}). Send `refresh` "
+                    "with the entry changed, or [] to remove them; nothing was written"
+                ) from None
+        if widgets:
+            from kiro_crew.artifact_store.dashboard_widgets import validate_widgets
+
+            # The widgets alone, against the NEW model, so only their own refusal is
+            # said as a widget problem; anything else (the package cap) passes as is.
+            try:
+                validate_widgets(widgets, (_dashboard.parse_package(content)["model"])["types"])
+            except ArtifactValidationError as exc:
+                raise ArtifactValidationError(
+                    f"this save would break the widgets your stored package holds ({exc}). "
+                    "Keep the fields they bind in model.types, or change the widgets with "
+                    "artifact_update first; nothing was written"
+                ) from None
+        return _dashboard.canonical_package_content(json.dumps(merged, ensure_ascii=False))
+
+    def _write_bound_package(store: Any, content: str) -> tuple[Any, str]:
+        """Update the package bound to the caller, or create it. Under the save lock.
+
+        Returns the record and the canonical content actually written.
+        """
         existing = _dashboard.resolve_bound_slug(binding, store=store)
         if existing:
             # The store fences every dashboard write on the snapshot it read, so the
@@ -791,28 +941,45 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
             # binding lookup may have been rebound before this read, and the store's
             # fence checks only the token. So this snapshot must itself still carry
             # the caller's binding, and the update is fenced on its token.
+            # Decoded, NOT validated: a stored part a policy change refuses since (a
+            # refresh type the redactor now masks) must not hide the binding, or the
+            # save that repairs it is refused as "not bound". The replacement, with
+            # any omitted part carried forward, goes through the write gate below.
             try:
-                held = _dashboard.parse_package(current.content or "").get("bound_to")
+                decoded = _dashboard.decode_package(current.content or "")
             except ArtifactValidationError:
-                held = None
-            if held != binding:
+                decoded = {}
+            stored = decoded if isinstance(decoded, dict) else {}
+            if (
+                getattr(current, "kind", None) != _dashboard.DASHBOARD_KIND
+                or stored.get("bound_to") != binding
+            ):
                 raise ArtifactValidationError(
                     f"the dashboard package {existing!r} is not bound to you any more; "
                     "nothing was written -- save again"
                 )
-            return store.update(
+            if not (widgets_sent and refresh_sent):
+                content = _keep_stored_widgets(content, stored)
+            # Fenced on that read's token AND its kind, under the store's lock: the
+            # decoded check above skips layout validation, so a record converted to
+            # another kind with the same binding text must not be written.
+            art = store.update(
                 existing,
                 content=content,
                 actor="agent",
                 snapshot=True,
                 snapshot_token=current.content_token,
+                expected_token=current.content_token,
+                expected_kind=_dashboard.DASHBOARD_KIND,
             )
-        return store.create(
+            return art, content
+        art = store.create(
             name=f"{crew_name} dashboard",
             content=content,
             kind=_dashboard.DASHBOARD_KIND,
-            description="This crewmate's own Dashboard page.",
+            description="This Bot's own Dashboard page.",
         )
+        return art, content
 
     try:
         art, counts, saved_package = await asyncio.to_thread(_save)
@@ -830,6 +997,16 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
 
     # After saving, so a page that throws is still saved and one more save fixes it.
     verification = await _page_check(slug, crew_name, slot, saved_package)
+    if isinstance(verification, dict) and verification.get("status") == "skipped":
+        # A skipped run checked nothing: said in so many words, so the crewmate does not
+        # read "verification" as a pass on a host with no browser.
+        verification["note"] = skipped_note(str(verification.get("reason") or ""))
+    sources = field_sources(saved_package)
+    manual = [row["field"] for row in sources if row["source"] == "manual"]
+    # Off the loop: both checks read the page text the crewmate wrote, up to the view cap.
+    shapes, themes = await asyncio.to_thread(
+        lambda: (shape_warnings(saved_package), theme_warnings(saved_package))
+    )
 
     # NO BROADCAST: the page in force has not changed. `dashboard_apply` puts it live.
     return web.json_response(
@@ -838,9 +1015,39 @@ async def api_dashboard_save(request: web.Request) -> web.Response:
             "saved": {"package": art.slug, "package_version": int(art.version), **counts},
             # What the page raised over a synthetic copy of the record; None for a block layout.
             "verification": verification,
+            # Every field with its type and where its value comes from, and the
+            # hand-written ones named, so the crewmate sees which cells stay current only
+            # while it keeps writing them.
+            "fields": sources,
+            "manual_fields": manual,
+            **({"manual_note": MANUAL_FIELDS_NOTE} if manual else {}),
+            # Checked here, by the gateway, because the page run above is skipped on a
+            # host with no browser: a list bound to a text cell, a theme for one scheme.
+            **({"shape_warnings": shapes} if shapes else {}),
+            **({"theme_warnings": themes} if themes else {}),
             "next": "dashboard_apply puts this page live on your Dashboard as a new version",
         }
     )
+
+
+def field_sources(package: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Each field the model declares: its type and source (``fold:<fold>.<path>`` or ``manual``).
+
+    ``manual`` is a field the crewmate fills itself (``{"agentic": true}``); everything
+    else names the crew-log fold the gateway pushes it from.
+    """
+    types = ((package.get("model") or {}).get("types")) or {}
+    out: list[dict[str, str]] = []
+    for name, spec in types.items():
+        source = spec.get("source") if isinstance(spec, Mapping) else None
+        if isinstance(source, Mapping) and source.get("fold") and not source.get("agentic"):
+            path = str(source.get("path") or "")
+            where = f"fold:{source['fold']}" + (f".{path}" if path else "")
+        else:
+            where = "manual"
+        kind = spec.get("type") if isinstance(spec, Mapping) else None
+        out.append({"field": str(name), "source": where, "type": str(kind or "")})
+    return out
 
 
 def _apply_own_package(slug: str, crew_name: str, slot: str) -> Any:
@@ -967,18 +1174,13 @@ def _instance_refusal(exc: Exception) -> web.Response:
     """
     from kiro_crew.dashboard_templates import instance as instance_store
 
-    if isinstance(exc, instance_store.InstanceLocked):
-        # Its own code: the agent's next step is to ask the person, not to retry or
-        # change its arguments, and a client can only tell that apart by the code.
-        return web.json_response({"error": str(exc), "code": "dashboard_locked"}, status=423)
     if isinstance(exc, instance_store.InstanceRefused):
         return web.json_response({"error": str(exc), "code": "refused"}, status=400)
     logger.warning("a dashboard instance call failed", exc_info=True)
     return web.json_response(
         {
             "error": (
-                "this crewmate's dashboard store could not be written; try again on "
-                "your next cycle"
+                "this Bot's dashboard store could not be written; try again on " "your next cycle"
             ),
             "code": "store_failed",
         },
@@ -1013,6 +1215,28 @@ def _template_matches(listing: Mapping[str, Any], query: str) -> bool:
     return all(word in haystack for word in query.casefold().split())
 
 
+def _template_on_screen(slug: str) -> str:
+    """The template the crewmate's tab draws, or ``""`` when no template is on screen.
+
+    The read route's rule (``member_dashboard.package_for_reader``): a pinned package (or
+    an older record's person-cut bound package) is the crewmate's own page, so no template
+    is on; an unadopted record draws the page ``default_instance`` picks.
+    """
+    from kiro_crew.dashboard_templates import instance as instance_store
+
+    record = instance_store.read(slug)
+    pinned_of = getattr(instance_store, "pinned_package", None)
+    if getattr(record, "package_slug", "") and pinned_of is not None:
+        if pinned_of(record) is not None:
+            return ""
+    elif dashboard_agentic.package_on_screen(slug):
+        return ""
+    if getattr(record, "state", None) == getattr(instance_store, "STATE_EMPTY", "empty"):
+        fallback = instance_store.default_instance(slug)
+        return str(fallback.template_id) if fallback is not None else ""
+    return str(getattr(record, "template_id", "") or "")
+
+
 def _templates_for_agent(slug: str, query: str) -> dict[str, Any]:
     """The catalog as a chooser reads it, with this crewmate's current template marked.
 
@@ -1025,10 +1249,9 @@ def _templates_for_agent(slug: str, query: str) -> dict[str, Any]:
     it is how a template somebody saved stays invisible with nothing anywhere to read.
     """
     from kiro_crew.dashboard_templates import catalog
-    from kiro_crew.dashboard_templates import instance as instance_store
 
     try:
-        current = instance_store.read(slug).template_id
+        current = _template_on_screen(slug)
     except Exception:
         logger.warning("could not read %s's current template", slug, exc_info=True)
         current = ""
@@ -1144,6 +1367,26 @@ def _dashboard_block(slug: str) -> str:
     return dashboard_agentic.turn_block(slug)
 
 
+async def _sync_refresh(
+    state: Any, slug: str, crew_name: str, *, held: bool = False
+) -> dict[str, Any]:
+    """Make the page's refresh jobs match the version now in force; never raises.
+
+    The page is already live when this runs, so a failure is said in the reply
+    (``{"error": ...}``) rather than undoing the apply. *held*: the caller holds
+    ``page_refresh.transition(slug)`` around its commit and this sync.
+    """
+    from kiro_crew.dashboard import page_refresh
+
+    try:
+        return await page_refresh.sync(
+            getattr(state, "crons", None), slug, crew_name, crew_name, held=held
+        )
+    except Exception as exc:
+        logger.warning("dashboard: %s's refresh jobs could not be synced", slug, exc_info=True)
+        return {"error": f"the page is live, but its refresh scripts were not scheduled: {exc}"}
+
+
 async def api_dashboard_apply(request: web.Request) -> web.Response:
     """POST /api/agent-panel/dashboard/apply -- put a page live, as a new version.
 
@@ -1183,17 +1426,24 @@ async def api_dashboard_apply(request: web.Request) -> web.Response:
             return instance_store.adopt(slug, template_id.strip(), session_id=session_id)
         return _apply_own_package(slug, crew_name, slot)
 
-    try:
-        record = await asyncio.to_thread(_apply)
-    except ArtifactValidationError as exc:
-        # The saved package fails the store's own gate, or its binding
-        # cannot be resolved to one package. The sentence names what to fix.
-        return web.json_response({"error": str(exc), "code": "invalid_package"}, status=400)
-    except Exception as exc:
-        return _instance_refusal(exc)
-    # Tell an open dashboard its page changed, the same one-key frame the agentic
-    # write broadcasts. The tab refetches the page; this carries the slug only.
-    state: DashboardState = request.app["state"]
+    from kiro_crew.dashboard import page_refresh
+
+    # Commit and sync under one lock, so this reply counts this version's scripts.
+    async with page_refresh.transition(slug):
+        try:
+            record = await asyncio.to_thread(_apply)
+        except ArtifactValidationError as exc:
+            # The saved package fails the store's own gate, or its binding
+            # cannot be resolved to one package. The sentence names what to fix.
+            return web.json_response({"error": str(exc), "code": "invalid_package"}, status=400)
+        except Exception as exc:
+            return _instance_refusal(exc)
+        # Tell an open dashboard its page changed, the same one-key frame the agentic
+        # write broadcasts. The tab refetches the page; this carries the slug only.
+        state: DashboardState = request.app["state"]
+        # After the sync: an open tab refetches on the frame, and finds the new page's
+        # script files already written.
+        refresh = await _sync_refresh(state, slug, crew_name, held=True)
     _broadcast_changed(state, "dashboard_instance_changed", slug, crew_name, slot)
     return web.json_response(
         {
@@ -1201,6 +1451,7 @@ async def api_dashboard_apply(request: web.Request) -> web.Response:
             "instance_version": record.instance_version,
             "template_id": record.template_id,
             "package": getattr(record, "package_slug", "") or None,
+            "refresh": refresh,
             # The member section is built at session start and after a compaction,
             # not every turn, so the new page's block and upkeep pointer ride this
             # reply until then.
@@ -1237,17 +1488,25 @@ async def api_dashboard_rollback(request: web.Request) -> web.Response:
     def _rollback() -> Any:
         return instance_store.rollback(slug, to_version, session_id=_history_session(slot))
 
-    try:
-        record = await asyncio.to_thread(_rollback)
-    except Exception as exc:
-        return _instance_refusal(exc)
-    state: DashboardState = request.app["state"]
+    from kiro_crew.dashboard import page_refresh
+
+    # Commit and sync under one lock, so this reply counts this version's scripts.
+    async with page_refresh.transition(slug):
+        try:
+            record = await asyncio.to_thread(_rollback)
+        except Exception as exc:
+            return _instance_refusal(exc)
+        state: DashboardState = request.app["state"]
+        # After the sync: an open tab refetches on the frame, and finds the new page's
+        # script files already written.
+        refresh = await _sync_refresh(state, slug, crew_name, held=True)
     _broadcast_changed(state, "dashboard_instance_changed", slug, crew_name, slot)
     return web.json_response(
         {
             "ok": True,
             "instance_version": record.instance_version,
             "restored_from": to_version,
+            "refresh": refresh,
             "template_id": record.template_id,
             "dashboard": await asyncio.to_thread(_dashboard_block, slug),
         }

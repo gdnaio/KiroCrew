@@ -11,6 +11,9 @@ Pairing state machine (read by the Settings badge + QR flow):
     unpaired -> pairing (QR codes rotating) -> paired/connected
     connected -> logged_out (phone revoked the link; needs a fresh pairing)
     connected -> banned (WhatsApp temporary ban; reason surfaced verbatim)
+    pairing -> unpaired + connect_failed (never paired: the first dial failed,
+               or WhatsApp sent no pairing code)
+    paired -> error (the connection failed and will not be retried)
 
 The session database (whatsmeow's sqlite store) always lives at
 ``<data home>/whatsapp/session.db`` (:func:`default_db_path`); the
@@ -24,7 +27,9 @@ import asyncio
 import logging
 import mimetypes
 import os
+import sqlite3
 import wave
+from contextlib import closing
 from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +38,7 @@ from typing import Any, Awaitable, Callable
 from kiro_crew import extras
 from kiro_crew.messaging.raster import SNIFF_BYTES, sniff_raster_mime
 from kiro_crew.platform_compat import make_owner_only_dir, restrict_to_owner
+from kiro_crew.sqlite_uri import read_only_uri
 from kiro_crew.whatsapp.jids import OwnIdentity, jid_to_str
 
 logger = logging.getLogger(__name__)
@@ -49,8 +55,30 @@ STATE_CONNECTED = "connected"
 STATE_LOGGED_OUT = "logged_out"
 STATE_BANNED = "banned"
 STATE_ERROR = "error"
+#: Where an intentional ``close()`` (a gateway stop, the channel turned off or
+#: reloaded) leaves the client: not connected, and not a failure either.
+STATE_STOPPED = "stopped"
+#: The lifecycle states that mean the link is broken. Every other non-connected
+#: state (``unpaired``, ``pairing``) is a step the operator still has to take,
+#: so its detail is an instruction rather than a failure. The one exception is a
+#: never-paired device whose connection failed: it stays ``unpaired`` (it has no
+#: link to break) and :attr:`WhatsAppClient.connect_failed` says it failed.
+FAILED_STATES = frozenset({STATE_LOGGED_OUT, STATE_BANNED, STATE_ERROR})
+
+#: How long a never-paired device waits for WhatsApp's first pairing code. The
+#: first code normally comes within seconds of the dial. Before pairing, neonize
+#: delivers no numbered event (it waits for a device ID first), so a refusal
+#: there, such as an outdated client, shows only as a code that never comes.
+_FIRST_CODE_WAIT_S = 60.0
+_WAITING_FOR_FIRST_QR = "waiting for first QR"
 
 _INTER_CHUNK_DELAY_S = 0.4
+
+#: How long ``disconnect()`` waits for its cancelled turns to send their last reply.
+#: Kept under the 2 s the channel registry gives a whole ``close()``
+#: (``registry.shutdown_tasks``), so a turn that ignores its cancel cannot hold the
+#: SDK client open past that bound.
+_DISCONNECT_DRAIN_GRACE_S = 1.0
 
 #: How long WhatsApp accepts an edit to a sent message. whatsmeow pins
 #: ``EditWindow = 20 * time.Minute``; neither it nor neonize ENFORCES it, so a
@@ -84,18 +112,14 @@ def default_db_path(home: str | os.PathLike[str]) -> Path:
 def _image_thumbnail(data: bytes) -> bytes:
     """A small JPEG preview of *data*, or ``b""`` when one cannot be made.
 
-    BLOCKING: a full raster decode plus a rescale and a JPEG encode, on inputs up
-    to this channel's per-file ceiling. Callers hand it to a worker thread, since
-    doing it inline stalls every other channel, every live turn and the liveness
-    heartbeat on the one gateway event loop.
+    BLOCKING (a full raster decode, rescale and JPEG encode): callers run it on a
+    worker thread so the one gateway event loop is not stalled.
 
     Best-effort: a missing preview costs a grey placeholder until the recipient
     taps the picture, while raising would cost the whole reply.
 
-    Pillow is imported here rather than at module scope, matching the discipline
-    the rest of this module keeps for neonize: ``whatsapp`` is reachable from the
-    gateway's import graph, so a top-level import lands on every operator's boot
-    path whether or not this channel is enabled.
+    Pillow is imported lazily, like neonize, so the gateway boot path does not
+    load it when this channel is disabled.
     """
     try:
         from PIL import Image
@@ -116,15 +140,11 @@ def _image_thumbnail(data: bytes) -> bytes:
 def _wav_seconds(data: bytes) -> int:
     """Whole seconds of PCM WAV in *data*, or 0 when it is not readable WAV.
 
-    WhatsApp draws a voice note's duration from ``AudioMessage.seconds`` and
-    labels it ``0:00`` without one. neonize derives that figure by shelling out to
-    ``ffmpeg``, which this channel cannot require, so the one container the
-    bundled speech synthesis emits is read from its own header instead: Piper
-    writes PCM WAV, and frames divided by the frame rate is the whole answer.
-    Any other container (a Polly MP3) answers 0, which costs the label alone.
-
-    A header parse over an in-memory buffer, so it holds no descriptor and does
-    no I/O.
+    WhatsApp labels a voice note ``0:00`` without ``AudioMessage.seconds``.
+    neonize derives it by shelling out to ``ffmpeg``, which this channel cannot
+    require, so the PCM WAV the system speech engine writes is read from its own
+    header instead. Any other container (a Polly MP3) answers 0, which costs the
+    label alone.
     """
     try:
         with wave.open(BytesIO(data), "rb") as handle:
@@ -132,6 +152,21 @@ def _wav_seconds(data: bytes) -> int:
             return int(handle.getnframes() / rate) if rate else 0
     except Exception:  # noqa: BLE001 (a missing duration is cosmetic)
         return 0
+
+
+def _ogg_seconds(data: bytes) -> int:
+    """Whole seconds of Ogg/Opus in *data*, or 0 when it is not readable Ogg.
+
+    The answer for the voice note Amazon Polly writes, which :func:`_wav_seconds`
+    cannot read. An Opus page's granule position counts 48 kHz samples
+    (RFC 7845), so the last page's, divided by 48000, is the duration.
+    """
+    last = data.rfind(b"OggS")
+    if not data.startswith(b"OggS") or len(data) < last + 14 or data[last + 4] != 0:
+        return 0
+    seconds = int.from_bytes(data[last + 6 : last + 14], "little") // 48000
+    # An unfinished page carries granule -1; ``seconds`` is a uint32 on the wire.
+    return seconds if seconds <= 0xFFFFFFFF else 0
 
 
 def _image_mimetype(data: bytes, declared: str = "") -> str:
@@ -172,7 +207,9 @@ def _load_neonize() -> "tuple[Any, dict[str, Any]]":
     """
     from neonize.aioze.client import NewAClient
     from neonize.aioze.events import (
+        ClientOutdatedEv,
         ConnectedEv,
+        ConnectFailureEv,
         DisconnectedEv,
         LoggedOutEv,
         MessageEv,
@@ -181,6 +218,8 @@ def _load_neonize() -> "tuple[Any, dict[str, Any]]":
     )
 
     return NewAClient, {
+        "ClientOutdatedEv": ClientOutdatedEv,
+        "ConnectFailureEv": ConnectFailureEv,
         "ConnectedEv": ConnectedEv,
         "DisconnectedEv": DisconnectedEv,
         "LoggedOutEv": LoggedOutEv,
@@ -188,6 +227,38 @@ def _load_neonize() -> "tuple[Any, dict[str, Any]]":
         "PairStatusEv": PairStatusEv,
         "TemporaryBanEv": TemporaryBanEv,
     }
+
+
+def store_has_paired_device(path: str | os.PathLike[str]) -> bool | None:
+    """Whether the session store at *path* holds a paired device.
+
+    Building the SDK client creates the store with its schema and no device, so
+    a store on disk does not mean a device was ever paired; the device row
+    whatsmeow writes on a successful pairing (and deletes on an unlink) does.
+    ``False`` for a missing or empty file or a store with no device row,
+    ``None`` when the store cannot be read (not a database, no device table,
+    locked, refused). The channel, ``kirocrew doctor`` and ``kirocrew setup``
+    all ask this, so they cannot disagree about one store. In the gateway it
+    runs only while no SDK client is live (before one is built, after one has
+    stopped): closing this connection drops every POSIX lock the process holds
+    on the file, the Go core's included.
+    """
+    db = Path(path)
+    try:
+        if db.stat().st_size == 0:
+            return False
+        # Read-only, and never a read-write open: the bundled Go core holds this
+        # store open in the same process through its own sqlite, so a writable
+        # open here could take its live journal for an abandoned one and roll it
+        # back.
+        uri = read_only_uri(db.resolve())
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            row = conn.execute("SELECT 1 FROM whatsmeow_device LIMIT 1").fetchone()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, sqlite3.Error):
+        return None
+    return row is not None
 
 
 class WhatsAppClient:
@@ -203,6 +274,9 @@ class WhatsAppClient:
         self.db_path = str(db_path)
         self.state: str = STATE_UNPAIRED
         self.state_detail: str = ""
+        #: True while the current state is a failure that ``state`` alone does
+        #: not say: a never-paired device stays ``unpaired`` when it fails.
+        self.connect_failed: bool = False
         self.me = OwnIdentity()
         self.push_name: str = ""
         self.on_message: Callable[[Any], Awaitable[None]] | None = None
@@ -210,6 +284,7 @@ class WhatsAppClient:
         self.on_qr: Callable[[list[str]], None] | None = None
         self._client: Any = None
         self._idle_task: asyncio.Task | None = None
+        self._first_code_timer: asyncio.TimerHandle | None = None
         self._handler_tasks: set[asyncio.Task[Any]] = set()
         self.connected_at: float | None = None
         #: latest rotating QR codes + monotonic stamp (Settings pairing UI).
@@ -232,9 +307,10 @@ class WhatsAppClient:
 
     # -- state ---------------------------------------------------------
 
-    def _set_state(self, state: str, detail: str = "") -> None:
+    def _set_state(self, state: str, detail: str = "", *, failed: bool = False) -> None:
         self.state = state
         self.state_detail = detail
+        self.connect_failed = failed
         logger.info("whatsapp: state -> %s%s", state, f" ({detail})" if detail else "")
         if self.on_state_change is not None:
             try:
@@ -247,12 +323,19 @@ class WhatsAppClient:
         return self.state == STATE_CONNECTED
 
     def session_exists(self) -> bool:
-        """A session DB on disk means a pairing was completed at some point.
-        (Whether it is still valid only shows up as LoggedOut on connect.)"""
+        """Whether a pairing was completed and not unlinked since.
+
+        (Whether that link is still valid only shows up as LoggedOut on
+        connect.) A store sqlite cannot read keeps the older answer, a
+        non-empty file.
+        """
         try:
-            return Path(self.db_path).exists() and Path(self.db_path).stat().st_size > 0
+            db = Path(self.db_path)
+            if not db.exists() or db.stat().st_size == 0:
+                return False
         except OSError:
             return False
+        return store_has_paired_device(db) is not False
 
     # -- lifecycle ------------------------------------------------------
 
@@ -267,28 +350,22 @@ class WhatsAppClient:
             raise RuntimeError(MISSING_EXTRA_HINT)
 
         # The session store IS the linked-device credential: anything that can
-        # read it can act as the operator on WhatsApp. `os.chmod(0o700)` is a
-        # silent no-op on Windows, so this goes through the shim that also sets
-        # inheritable owner-only ACLs, and it fails loud rather than warn-and-continue.
-        # FAIL LOUD, not warn-and-continue. This directory holds the linked-device
-        # session, which IS the credential: anything that can read it can act as
-        # the operator on WhatsApp, read every chat and send as them. Continuing
-        # after the restriction failed would pair the device and leave that
-        # credential readable by any other local principal, which is exactly the
-        # case a warning nobody reads does not cover.
-        # Off the loop: these are blocking filesystem calls (the Windows DACL is
-        # applied in-process), and the one event loop also carries every other
-        # channel and the liveness heartbeat. Still awaited rather than
-        # fire-and-forget, because pairing must not begin until the credential's
-        # directory is actually locked down.
+        # read it can act as the operator on WhatsApp, read every chat and send
+        # as them. `os.chmod(0o700)` is a silent no-op on Windows, so this goes
+        # through the shim that also sets inheritable owner-only ACLs.
+        # FAIL LOUD, not warn-and-continue: pairing after the restriction failed
+        # would leave the credential readable by any other local principal.
+        # Off the loop (blocking filesystem calls; the Windows DACL is applied
+        # in-process) but awaited, so pairing starts only once the directory is
+        # locked down.
         await asyncio.to_thread(self._restrict_session_store)
 
-        # Loading neonize means a ~19 MB ctypes.CDLL plus dozens of protobuf
-        # descriptor modules, all synchronous. On the gateway's single event loop
-        # that stalls every other channel, every live turn and the liveness
-        # heartbeat for the duration, so it is done on a worker thread. Still
-        # LAZY (never at module import) so a missing extra cannot break boot.
+        # Loading neonize (a ~19 MB ctypes.CDLL plus protobuf modules) is
+        # synchronous and would stall the gateway's single event loop, so it runs
+        # on a worker thread, still lazily so a missing extra cannot break boot.
         NewAClient, events = await asyncio.to_thread(_load_neonize)
+        ClientOutdatedEv = events["ClientOutdatedEv"]
+        ConnectFailureEv = events["ConnectFailureEv"]
         ConnectedEv = events["ConnectedEv"]
         DisconnectedEv = events["DisconnectedEv"]
         LoggedOutEv = events["LoggedOutEv"]
@@ -299,20 +376,17 @@ class WhatsAppClient:
         # Snapshot BEFORE NewAClient: constructing the client creates the sqlite
         # store (schema and all), so a `session_exists()` asked afterwards is
         # ALWAYS true and the first-boot pairing state would never be announced.
-        had_session = self.session_exists()
+        # Off the loop like the steps above: it is an exists() plus a stat().
+        had_session = await asyncio.to_thread(self.session_exists)
 
         # The first positional arg doubles as the sqlite session-store path
         # (ClientFactory passes its database_name through the same slot).
         client = NewAClient(self.db_path)
         self._client = client
 
-        # QR does NOT travel on the numbered event stream, so it cannot be
-        # registered with `client.event(...)`: `Event.execute` only dispatches
-        # INT_TO_EVENT codes into `list_func`, and QR is never one of them. The Go
-        # core delivers each rotating code by calling `NewAClient.__onQr`, which
-        # invokes `client.event._qr` directly, and `Event.__init__` pre-seeds that
-        # slot with a default that renders the code to a terminal — which a
-        # gateway started from a desktop launcher has no reader for. `client.qr()`
+        # QR does NOT travel on the numbered event stream (`Event.execute` only
+        # dispatches INT_TO_EVENT codes), so `client.event(...)` cannot catch it;
+        # the default handler renders it to a terminal nobody reads. `client.qr()`
         # is the supported registration, and it hands over ONE code as bytes per
         # emission rather than a batch carrying `.Codes`.
         async def _on_qr(_client: Any, data_qr: Any) -> None:
@@ -364,6 +438,21 @@ class WhatsAppClient:
         async def _on_ban(_client: Any, event: Any) -> None:
             self._set_state(STATE_BANNED, f"temporary ban: {event}")
 
+        # WhatsApp's refusals during the handshake; whatsmeow does not reconnect
+        # after either one. They reach only a paired device: neonize delivers no
+        # numbered event before a device ID exists, so a never-paired device
+        # sees these refusals as a pairing code that never comes (see
+        # `_no_first_code`).
+        @client.event(ClientOutdatedEv)
+        async def _on_outdated(_client: Any, _event: Any) -> None:
+            self._set_state(STATE_ERROR, "WhatsApp refused this client version as outdated (405)")
+
+        @client.event(ConnectFailureEv)
+        async def _on_connect_failure(_client: Any, event: Any) -> None:
+            message = str(getattr(event, "Message", "") or "")
+            detail = f"connect failure: {message}" if message else "connect failure"
+            self._set_state(STATE_ERROR, detail)
+
         @client.event(MessageEv)
         async def _on_message(_client: Any, event: Any) -> None:
             task = asyncio.current_task()
@@ -381,13 +470,58 @@ class WhatsAppClient:
                     self._handler_tasks.discard(task)
 
         if not had_session:
-            self._set_state(STATE_PAIRING, "waiting for first QR")
+            self._set_state(STATE_PAIRING, _WAITING_FOR_FIRST_QR)
         await client.connect()
-        self._idle_task = asyncio.get_running_loop().create_task(
-            client.idle(), name="whatsapp-idle"
-        )
+        loop = asyncio.get_running_loop()
+        if not had_session:
+            self._first_code_timer = loop.call_later(
+                _FIRST_CODE_WAIT_S, self._no_first_code, client
+            )
+        self._idle_task = loop.create_task(self._idle(client, had_session), name="whatsapp-idle")
 
-    async def disconnect(self) -> None:
+    def _no_first_code(self, client: Any) -> None:
+        """Say so when a never-paired device got no pairing code in time.
+
+        Only for the SDK client it was armed for, and only while no code came
+        (a code moves the detail on). A code that comes later still reaches
+        ``_on_qr``, which moves the state back to pairing.
+        """
+        self._first_code_timer = None
+        if (
+            self._client is client
+            and self.state == STATE_PAIRING
+            and self.state_detail == _WAITING_FOR_FIRST_QR
+        ):
+            self._set_state(
+                STATE_UNPAIRED,
+                f"WhatsApp sent no pairing code within {_FIRST_CODE_WAIT_S:.0f} s; "
+                "restart the gateway to try again",
+                failed=True,
+            )
+
+    async def _idle(self, client: Any, had_session: bool) -> None:
+        """Run the SDK client, and report the error its connect task ends with.
+
+        ``client.connect()`` returns a task that fails when the first dial does
+        (no network, a refused proxy), and ``idle()`` awaits that task, so this
+        is where that error can reach the badge. ``error`` means a paired
+        device's link is down, so a device that never paired stays ``unpaired``
+        with the failure flag set. A cancel from :meth:`disconnect` is not a
+        failure and propagates.
+        """
+        try:
+            await client.idle()
+        except Exception as exc:  # noqa: BLE001 — any error ends this connection
+            reason = str(exc) or type(exc).__name__
+            if had_session:
+                self._set_state(STATE_ERROR, reason)
+            else:
+                self._set_state(STATE_UNPAIRED, reason, failed=True)
+
+    async def disconnect(self, *, stopped: bool = False) -> None:
+        if self._first_code_timer is not None:
+            self._first_code_timer.cancel()
+            self._first_code_timer = None
         if self._idle_task is not None:
             self._idle_task.cancel()
             try:
@@ -395,16 +529,44 @@ class WhatsAppClient:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
             self._idle_task = None
-        if self._client is not None:
-            try:
-                await self._client.stop()
-            except Exception:  # noqa: BLE001 — best-effort teardown
-                logger.debug("whatsapp: stop() during disconnect failed", exc_info=True)
-            self._client = None
-        if self.state == STATE_CONNECTED:
-            self._set_state(
-                STATE_UNPAIRED if not self.session_exists() else STATE_ERROR, "disconnected"
-            )
+        try:
+            # Before the SDK client stops: a turn cut here must still be able to
+            # send what it has and its error line, or the person gets silence.
+            # Snapshot first: a retiring turn removes itself from the set.
+            handlers = [t for t in self._handler_tasks if t is not asyncio.current_task()]
+            for task in handlers:
+                task.cancel()
+            if handlers:
+                await asyncio.wait(handlers, timeout=_DISCONNECT_DRAIN_GRACE_S)
+        finally:
+            # Cleared before the await, so the registry's timeout cancelling a
+            # slow stop() cannot leave the stopped client behind as the live one.
+            client, self._client = self._client, None
+            if stopped:
+                # Also before the await, for the same timeout: the badge must not
+                # keep reading "connected" for a client that is being stopped.
+                self._set_state(STATE_STOPPED)
+            if client is not None:
+                try:
+                    await client.stop()
+                except Exception:  # noqa: BLE001 — best-effort teardown
+                    logger.debug("whatsapp: stop() during disconnect failed", exc_info=True)
+        if not stopped and self.state == STATE_CONNECTED:
+            has_session = await asyncio.to_thread(self.session_exists)
+            self._set_state(STATE_UNPAIRED if not has_session else STATE_ERROR, "disconnected")
+
+    async def close(self) -> None:
+        """The channel handle's teardown: gateway stop and channel reload.
+
+        ``registry.shutdown_tasks`` closes a channel through ``close()`` and skips
+        a handle without one, so this is what stops the SDK client of a reloaded
+        or stopped channel and lets its running turns send their last reply.
+
+        It ends in ``STATE_STOPPED``: an intentional close is not a failed link,
+        so Settings shows the channel as not connected rather than as "did not
+        connect".
+        """
+        await self.disconnect(stopped=True)
 
     async def logout(self) -> None:
         """Unlink this device (invalidates the session DB server-side).
@@ -471,8 +633,15 @@ class WhatsAppClient:
         jid_str: str,
         text: str,
         on_sent: "Callable[[str], None] | None" = None,
+        *,
+        rendered: bool = False,
     ) -> list[str]:
         """Send ``text`` to a chat, chunked; returns the message IDs sent.
+
+        ``rendered`` marks ``text`` as ONE chunk :func:`render_chunks` already
+        produced (screened, converted and sized), sent as it is. Converting it
+        again is not a no-op: Markdown ``*x*`` is italic and WhatsApp's is bold, so
+        a second pass reads the first pass's bold as italic.
 
         ``on_sent`` is invoked with each message id the moment that chunk's send
         returns, before any further await. The echo tracker is what it is for:
@@ -496,7 +665,8 @@ class WhatsAppClient:
 
         jid = self._parse_jid(jid_str)
         ids: list[str] = []
-        for i, chunk in enumerate(await render_chunks_off_loop(text)):
+        chunks = [text] if rendered else await render_chunks_off_loop(text)
+        for i, chunk in enumerate(chunks):
             if i:
                 await asyncio.sleep(_INTER_CHUNK_DELAY_S)
             response = await self._client.send_message(jid, Message(conversation=chunk))
@@ -604,20 +774,19 @@ class WhatsAppClient:
     ) -> str:
         """Send audio BYTES as a voice note (push-to-talk) and return its id.
 
-        The channel transcribes an inbound voice note, so being unable to send
-        one is an asymmetry the operator feels: they talk to the agent and it
-        cannot answer in kind. ``PTT=True`` is what makes the recipient's client
-        draw a play button and a waveform instead of a file attachment.
+        ``PTT=True`` is what makes the recipient's client draw a play button and
+        a waveform instead of a file attachment.
 
         *mimetype* is required, not sniffed: audio has no signature table this
         repo carries, and the caller minted these bytes so it knows the container.
         **WhatsApp's own voice notes are ``audio/ogg; codecs=opus``**, and a
         client may decline to play a push-to-talk message in another container;
-        the bundled speech synthesis emits MP3 or WAV, so a caller that needs
-        certainty has to transcode before calling.
+        the built-in speech engine emits WAV, and Polly emits MP3 unless asked
+        for Ogg/Opus (``voice_reply.synthesize_speech(..., ogg_opus=True)``).
 
         *seconds* is the duration the recipient sees. Passing it is preferred; 0
-        falls back to :func:`_wav_seconds`, which answers only for PCM WAV.
+        falls back to :func:`_wav_seconds` and :func:`_ogg_seconds`, which answer
+        for PCM WAV and Ogg/Opus only.
 
         Assembled here rather than through neonize's ``send_audio`` for a
         different reason than :meth:`send_image_bytes`: that helper has no caption
@@ -639,7 +808,7 @@ class WhatsAppClient:
                 fileSHA256=upload.FileSHA256,
                 mediaKey=upload.MediaKey,
                 mimetype=mimetype,
-                seconds=seconds or _wav_seconds(data),
+                seconds=seconds or _wav_seconds(data) or _ogg_seconds(data),
                 PTT=True,
             )
         )
@@ -711,26 +880,37 @@ class WhatsAppClient:
             on_sent(message_id)
         return message_id
 
-    async def edit_text(self, jid_str: str, message_id: str, text: str) -> bool:
+    async def edit_text(
+        self,
+        jid_str: str,
+        message_id: str,
+        text: str,
+        on_sent: "Callable[[str], None] | None" = None,
+    ) -> bool:
         """Replace the body of a message this channel already sent.
 
-        WhatsApp allows an edit for :data:`EDIT_WINDOW_S` after the original send
-        and the server refuses a later one, so a long turn eventually has to stop
-        editing and open a new bubble instead. That decision belongs to the
-        caller, which knows when the bubble was sent; this only reports failure.
+        The server refuses an edit after :data:`EDIT_WINDOW_S`; the caller, which
+        knows when the bubble was sent, decides when to open a new one.
 
-        Returns False instead of raising: a refused edit is a cosmetic loss (the
-        reader keeps the previous text and the final send still lands), and it
-        must never fail the turn that was merely trying to show progress.
+        An edit is itself a send with its OWN id, and it echoes back with
+        ``from_me`` set carrying the new text, so that id goes to *on_sent* like
+        every other send's: an untracked one reads as the operator typing.
+
+        Returns False instead of raising: a refused edit is cosmetic (the reader
+        keeps the previous text and the final send still lands) and must never
+        fail the turn.
         """
         if self._client is None:
             return False
         from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message
 
         try:
-            await self._client.edit_message(
+            response = await self._client.edit_message(
                 self._parse_jid(jid_str), message_id, Message(conversation=text)
             )
+            edit_id = str(getattr(response, "ID", "") or "")
+            if edit_id and on_sent is not None:
+                on_sent(edit_id)
             return True
         except Exception:  # noqa: BLE001: progress rendering is best-effort
             logger.debug("whatsapp: edit of %s failed", message_id, exc_info=True)

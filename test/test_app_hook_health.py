@@ -1,10 +1,7 @@
 """The reason a hook failed must outlive the AppContext.
 
-``register_app_routes`` records WHY it could not wire an app up
-(``ctx.health.mark_degraded``), but the context it writes to was dropped on the
-gateway startup path — only ``on_app_enable`` ever read it back. An app that was
-installed, trusted and enabled therefore looked exactly like an app that was
-never installed: the dispatcher answers 404 either way.
+``register_app_routes`` records WHY via ``ctx.health.mark_degraded``. Startup must read
+it back, since the dispatcher answers 404 for a broken app and a missing one alike.
 """
 
 from __future__ import annotations
@@ -65,14 +62,79 @@ def _arm_startup(
     monkeypatch.setattr("kiro_crew.apps.execution.third_party_execution_allowed", lambda: True)
 
 
+class TestStartupAsksTheHostsPolicy:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("excluded_by", ["apps scope", "admission", "", "broken evaluator"])
+    async def test_an_excluded_app_is_not_loaded_and_keeps_its_jobs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded_by: str
+    ) -> None:
+        """A broken evaluator loads nothing either: the reconciler asks again."""
+        from kiro_crew.apps.backend_runtime import restart
+        from kiro_crew.platform import governance_profiles
+
+        app_dir = tmp_path / "apps" / "some-app"
+        _write_app(app_dir, "backend.routes", "def register(ctx):\n    return []\n")
+        info = _app_info("some-app", "backend.routes:register")
+        _arm_startup(monkeypatch, tmp_path, app_dir, info)
+        monkeypatch.setattr(restart, "_read_installed", lambda _name: None)
+        monkeypatch.setattr(restart, "get_app_manifest", lambda _name: None)
+        monkeypatch.setattr(
+            restart,
+            "app_admission_denied",
+            lambda *_a, **_k: "app is banned" if excluded_by == "admission" else None,
+        )
+
+        def permits(*_args, **_kwargs):
+            if excluded_by == "broken evaluator":
+                raise RuntimeError("evaluator")
+            return SimpleNamespace(permitted=excluded_by != "apps scope", reason="not listed")
+
+        monkeypatch.setattr(governance_profiles, "governance_permits", permits)
+        rows: list[dict] = []
+        audit = SimpleNamespace(
+            log_api_access=lambda **row: rows.append(row),
+            log_governance_decision=lambda **_row: None,
+        )
+        monkeypatch.setattr(hooks_mod, "sel", lambda: audit)
+        registered: list[str] = []
+
+        async def crons(name, _service, *_args):
+            registered.append(name)
+            return []
+
+        async def disarm(*_args):
+            raise AssertionError("an excluded app keeps its jobs")
+
+        monkeypatch.setattr(hooks_mod, "register_app_crons_with_service", crons)
+        monkeypatch.setattr(hooks_mod, "disarm_app_crons_for_execution", disarm)
+        try:
+            await hooks_mod.on_gateway_startup(cron_service=object())
+            loaded = [] if excluded_by else ["some-app"]
+            assert registered == loaded
+            audited = [row for row in rows if row["operation"] == "app_hooks_boot"]
+            assert [row["outcome"] for row in audited] == ([] if loaded else ["denied"])
+            assert loaded or (audited[0]["resources"] == "app=some-app" and audited[0]["error"])
+            assert (hooks_mod.loaded_hook_signature("some-app") is not None) is bool(loaded)
+        finally:
+            hooks_mod._loaded_hook_signatures.clear()
+            hooks_mod._loaded_hook_manifests.clear()
+
+
 class TestStartupPublishesHookHealth:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("raise RuntimeError('kaboom')\n", id="raises"),
+            pytest.param("import sys\nsys.exit('kaboom')\n", id="exits"),
+        ],
+    )
     async def test_failed_route_hook_reason_survives_startup(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
     ) -> None:
-        """A route hook that cannot be imported leaves a readable reason behind."""
+        """A route hook that cannot be imported, or exits, leaves a readable reason behind."""
         app_dir = tmp_path / "apps" / "broken-app"
-        _write_app(app_dir, "backend.routes", "raise RuntimeError('kaboom')\n")
+        _write_app(app_dir, "backend.routes", body)
         _arm_startup(
             monkeypatch,
             tmp_path,
@@ -80,7 +142,10 @@ class TestStartupPublishesHookHealth:
             _app_info("broken-app", "backend.routes:register"),
         )
 
-        await hooks_mod.on_gateway_startup()
+        try:
+            await hooks_mod.on_gateway_startup()
+        except SystemExit as exc:
+            pytest.fail(f"one app's route module ended gateway startup: {exc!r}")
 
         health = hooks_mod.get_all_hook_health().get("broken-app")
         assert health is not None, (
@@ -337,6 +402,46 @@ class TestStartupPublishesHookHealth:
         hooks_mod._loaded_hook_manifests.clear()
 
     @pytest.mark.asyncio
+    async def test_app_reported_degraded_startup_is_recorded_not_torn_down(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An on_startup that returns normally but calls
+        ctx.health.mark_degraded itself is wired fine. It must be recorded as
+        loaded (so the reconciler does not re-enable it every tick) and must not
+        be torn down, while its degraded snapshot is still published."""
+        hooks_mod._loaded_hook_signatures.clear()
+        hooks_mod._loaded_hook_manifests.clear()
+        events: list[str] = []
+
+        class _SelfDegradingDispatcher(SimpleNamespace):
+            async def _invoke(self, name, hook_path, ctx, *, phase):
+                ctx.health.mark_degraded("needs setup")
+                return True
+
+            async def cache_shutdown_for(self, app_info):
+                events.append("cache")
+
+            async def dispatch_disable(self, app_info):
+                events.append("shutdown")
+                return True
+
+        app_dir = tmp_path / "apps" / "self-degraded"
+        _write_app(app_dir, "backend.routes", "def register(ctx):\n    return []\n")
+        info = _app_info("self-degraded", "backend.routes:register")
+        info["manifest"]["backend"]["hooks"]["on_startup"] = "backend.routes:register"
+        _arm_startup(monkeypatch, tmp_path, app_dir, info)
+        monkeypatch.setattr(hooks_mod, "_lifecycle_dispatcher", _SelfDegradingDispatcher())
+
+        await hooks_mod.on_app_enable("self-degraded", info)
+
+        assert hooks_mod.loaded_hook_signature("self-degraded") is not None
+        assert events == ["cache"], "a self-reported degraded app must not be torn down"
+        health = hooks_mod.get_all_hook_health().get("self-degraded")
+        assert health is not None and "needs setup" in health["issues"]
+        hooks_mod._loaded_hook_signatures.clear()
+        hooks_mod._loaded_hook_manifests.clear()
+
+    @pytest.mark.asyncio
     async def test_working_route_hook_records_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -447,11 +552,8 @@ class TestListAppsSurfacesHookHealth:
 class TestShutdownSweepRunsDespiteDiscoveryFailure:
     """The gateway-shutdown backend sweep survives a failing app-dir walk.
 
-    ``on_gateway_shutdown`` enumerates installed apps (``list_apps`` walks the
-    apps dir) to dispatch on_shutdown hooks. That walk lives INSIDE the try
-    whose ``finally`` stops the spawned backends: a filesystem failure during
-    shutdown must not skip stopping the backends this gateway spawned — the
-    exact orphan class the sweep exists to prevent.
+    The ``list_apps`` walk sits inside the try whose ``finally`` stops spawned backends,
+    so a filesystem failure there must not orphan them.
     """
 
     @pytest.mark.asyncio

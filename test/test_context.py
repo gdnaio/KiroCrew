@@ -11,12 +11,14 @@ session start reads, with the ``build_message`` call-site ratchet, live in
 
 from __future__ import annotations
 
+import json
 from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from kiro_crew import pinned_fs
 from kiro_crew.config.loader import config_path
 from kiro_crew.context import ContextBuilder, _neutralize_structural_markers
 from kiro_crew.hooks import ContextRule, HookManager, HooksConfig
@@ -24,6 +26,15 @@ from kiro_crew.learn import LessonStore
 from kiro_crew.memory import MemoryStore
 from kiro_crew.memory_stores import memory_store_name_defect
 from kiro_crew.skills import SkillsLoader
+
+
+def _no_reply_style() -> None:
+    """Set ``dashboard.verbosity`` to ``default``: a plain follow-up then carries no
+    reply-style reminder, so the turn is the user's text alone."""
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"dashboard": {"verbosity": "default"}}), encoding="utf-8")
+
 
 # Each context-builder file keeps this xdist group; ``test_context_memory_lessons``'s ratchet
 # walks the package through the shared ``source_corpus`` (one memoised file list per
@@ -38,9 +49,7 @@ def _close_skills_loaders(close_skills_loaders):
     """Every test here builds a ``ContextBuilder``: close its ``SkillsLoader`` (``test/conftest.py``)."""
 
 
-# ---------------------------------------------------------------------------
 # Strategies
-# ---------------------------------------------------------------------------
 
 # Valid workspace/memory_store names: non-empty alphanumeric + hyphens/underscores
 _name_st = st.text(
@@ -57,9 +66,7 @@ _store_name_st = st.from_regex(r"\A[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?\Z", full
 )
 
 
-# ---------------------------------------------------------------------------
 # Property-based tests
-# ---------------------------------------------------------------------------
 
 
 class TestMemoryStoreOverrideProperty:
@@ -276,8 +283,13 @@ class TestContextBuilder:
             skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
             lessons=LessonStore(base_dir=tmp_path),
         )
+        # A person sent this turn: the follow-up card is admitted only then.
         dash, _ = builder.build_message(
-            "done", is_new_session=False, interactive=True, session_key="dashboard:chat-1"
+            "done",
+            is_new_session=False,
+            interactive=True,
+            session_key="dashboard:chat-1",
+            directive_user_origin=True,
         )
         assert "ask_question" in dash, "dashboard session must get the question nudge"
         # The nudge must say ask_question blocks and returns the answers as its result.
@@ -285,12 +297,15 @@ class TestContextBuilder:
         assert "tool result" in dash
         assert "END YOUR TURN" not in dash
         assert "NON-BLOCKING" not in dash
-        assert "[OPTIONS:]" in dash
+        # Ending with buttons is no cheaper than a card: the nudge does not steer to it.
+        assert "[OPTIONS:] is cheaper" not in dash
         # A card is an interruption, so the nudge must also carry the restraint
         # contract: silence is the default and only a human-only decision that
         # actually blocks the work earns the interruption.
         assert "DEFAULT TO SILENCE" in dash
         assert "human-only decision" in dash
+        # The only trigger either card tool has: the contract names neither.
+        assert "one of the ask cases (a)-(e)" in dash
         assert "suggest_followup" in dash, "dashboard session must get the follow-up nudge"
 
         for sk in (None, "cron:job-1", "subagent:abc", "slack:C123"):
@@ -299,6 +314,29 @@ class TestContextBuilder:
             )
             assert "ask_question" not in other, f"{sk!r} must NOT get the question nudge"
             assert "suggest_followup" not in other, f"{sk!r} must NOT get the follow-up nudge"
+
+    @pytest.mark.parametrize(
+        "session_key", ["dashboard:chat-1", "slack:1790000000.000100", "cron:job-1", "subagent:s"]
+    )
+    def test_contract_names_no_dashboard_card_tool(self, tmp_path, session_key):
+        """The default contract leaves both card tools to the nudge above, which is
+        sent only where their card renders, so no other session is told to call one."""
+        builder = ContextBuilder(
+            memory=MemoryStore(workspace=tmp_path / "ws"),
+            skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
+            lessons=LessonStore(base_dir=tmp_path),
+        )
+        contract = builder._resolve_agent_prompt(
+            None,
+            project=None,
+            mode="",
+            session_key=session_key,
+            private_owner=False,
+            session_start=True,
+        )
+        assert "## KiroCrew Capabilities" in contract  # brand-ok: the heading in prompt.md
+        assert "ask_question" not in contract
+        assert "suggest_followup" not in contract
 
     @pytest.mark.parametrize("provider_type", ["acp", "claude_code"])
     @pytest.mark.parametrize(
@@ -495,6 +533,7 @@ class TestContextBuilder:
             session_key="dashboard:chat-1",
             project="/workspace/example",
             thread_meta=thread_meta,
+            directive_user_origin=True,
         )
 
         marker = "[REPLY FORMAT RULES]"
@@ -977,10 +1016,11 @@ class TestContextBuilder:
         """A resumed session (ACP session/load restored native history) must
         NOT re-inject the full session context — the restored transcript
         already contains the original session-start injection. Only the
-        minimal header (date/identity) plus a resume marker is injected."""
+        minimal header (date/identity) plus a resume marker is injected. The
+        owner's preferences are rules, like the lessons, so they are re-sent."""
         ws = tmp_path / "ws"
         store = MemoryStore(workspace=ws)
-        store.write("# Memory\n\nUser likes lobsters.")
+        store.write("# Memory\n\nUser likes lobsters.\n\n# Active Projects\n\n- Otter rollout\n")
         builder = ContextBuilder(
             memory=store,
             skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
@@ -988,7 +1028,8 @@ class TestContextBuilder:
         msg, _ = builder.build_message("hello", is_new_session=True, resumed=True)
         assert "[SESSION RESUMED" in msg, "resume marker missing"
         assert "[AGENT SYSTEM PROMPT]" not in msg, "persona must not be re-injected"
-        assert "lobsters" not in msg, "memory must not be re-injected"
+        assert "Otter rollout" not in msg, "memory activity must not be re-injected"
+        assert "lobsters" in msg, "the owner's preferences are re-sent"
         assert "[CURRENT DATE]" in msg, "minimal date header missing"
         assert "[CRITICAL RULES" in msg, "UI-contract rules must be re-anchored on resume"
         assert "hello" in msg
@@ -996,6 +1037,62 @@ class TestContextBuilder:
         msg_full, _ = builder.build_message("hello", is_new_session=True, resumed=False)
         assert "lobsters" in msg_full
         assert "[SESSION RESUMED" not in msg_full
+
+    def _resume_builder(self, tmp_path):
+        from kiro_crew.learn import Lesson
+
+        lessons = LessonStore(base_dir=tmp_path)
+        lessons.save(
+            Lesson(
+                ts="2026-01-01T00:00:00Z",
+                rule="always end replies with the word ZEBRAFINCH",
+                category="knowledge",
+            )
+        )
+        return ContextBuilder(
+            memory=MemoryStore(workspace=tmp_path / "ws"),
+            skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
+            lessons=lessons,
+        )
+
+    def test_resumed_session_re_sends_lessons(self, tmp_path):
+        """A compacted restored transcript may have lost the standing lessons,
+        so a slim resume re-sends them, as it re-sends the critical rules."""
+        msg, _ = self._resume_builder(tmp_path).build_message(
+            "hello", is_new_session=True, resumed=True, session_key="dashboard:s1"
+        )
+        assert "[SESSION RESUMED" in msg
+        assert "ZEBRAFINCH" in msg, "standing lessons must be re-sent on resume"
+        assert "lessons, skills) was injected" not in msg
+
+    @pytest.mark.skipif(
+        not pinned_fs.supports_pinned_tree_walk(),
+        reason="steering_dirs are refused where a directory cannot be opened relative to a descriptor",
+    )
+    def test_resumed_session_re_sends_folder_steering(self, tmp_path):
+        """A slim resume re-sends the folder steering, except to a scope that
+        withheld the project group."""
+        steer = tmp_path / "folder-steer"
+        steer.mkdir()
+        (steer / "rules.md").write_text("Folder rule: say OSPREYMARK first.\n")
+        builder = self._resume_builder(tmp_path)
+        msg, _ = builder.build_message(
+            "hello",
+            is_new_session=True,
+            resumed=True,
+            session_key="dashboard:s1",
+            steering_dirs=(str(steer),),
+        )
+        assert "OSPREYMARK" in msg, "folder steering must be re-sent on resume"
+        scoped, _ = builder.build_message(
+            "hello",
+            is_new_session=True,
+            resumed=True,
+            session_key="dashboard:s2",
+            steering_dirs=(str(steer),),
+            context_groups=frozenset({"lessons"}),
+        )
+        assert "OSPREYMARK" not in scoped
 
     def test_build_message_injects_folder_breadcrumb(self, tmp_path):
         builder = ContextBuilder(
@@ -1077,10 +1174,11 @@ class TestContextBuilder:
             memory=store,
             skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
         )
+        _no_reply_style()
         msg, hook = builder.build_message("hello", is_new_session=False)
         # No memory context on subsequent messages
         assert "lobsters" not in msg
-        assert msg.startswith("hello")
+        assert msg.endswith("[CURRENT USER REQUEST -- respond to this]\nhello")
 
     def test_hook_inject_context(self, tmp_path):
         hooks_cfg = HooksConfig(
@@ -1104,8 +1202,25 @@ class TestContextBuilder:
             skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
             hooks=HookManager(hooks_cfg),
         )
+        _no_reply_style()
         msg, hook = builder.build_message("deploy app", is_new_session=False)
-        assert msg.startswith("[DEPLOY]")
+        assert "[CURRENT USER REQUEST -- respond to this]\n[DEPLOY]" in msg
+
+    def test_message_hooks_off_adds_nothing(self, tmp_path):
+        from kiro_crew.hooks import HOOK_PASSTHROUGH, TransformHook
+
+        transform = TransformHook(pattern="deploy", prefix="[DEPLOY]", suffix="Be quick.")
+        rule = ContextRule(triggers=["app"], context="Use pipeline tool.")
+        for config in (HooksConfig(transforms=[transform]), HooksConfig(context_rules=[rule])):
+            builder = ContextBuilder(
+                memory=MemoryStore(workspace=tmp_path / "ws"),
+                skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
+                hooks=HookManager(config),
+            )
+            plain, hook = builder.build_message("deploy app", False, message_hooks=False)
+            assert hook.action == HOOK_PASSTHROUGH
+            assert plain != builder.build_message("deploy app", False)[0]
+            assert not [added for added in ("[DEPLOY]", "quick", "pipeline") if added in plain]
 
     def test_dashboard_cross_session_removed(self, tmp_path):
         """Cross-tab context injection is removed -- sibling sessions never leak."""
@@ -1312,6 +1427,73 @@ class TestDocsSection:
         ctx = builder.build_session_context(agent="code-reviewer")
         assert "[DOCUMENTATION]" not in ctx
 
+    def test_docs_still_injected_for_the_mate_conductor(self, tmp_path, monkeypatch):
+        """The mate conductor is a Crew-owned spec a crewmate's chat runs on, not
+        a user's custom agent -- ``is_kirocrew_default_agent`` keeps it off the
+        ``is_custom`` path the test above pins, so it gets the docs pointer and
+        workspace identity block exactly like the plain ``kirocrew`` agent does."""
+        from kiro_crew import context as ctx_mod
+
+        docs_dir = tmp_path / "docs"
+        docs_dir.mkdir()
+        (docs_dir / "getting-started.md").write_text("# Getting Started\n")
+        monkeypatch.setattr(ctx_mod, "_BUNDLED_DOCS_DIR", docs_dir)
+
+        builder = ContextBuilder(
+            memory=MemoryStore(workspace=tmp_path / "ws"),
+            skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
+        )
+        ctx = builder.build_session_context(agent="kirocrew-mate-conductor", workspace="default")
+        assert "[DOCUMENTATION]" in ctx
+        assert "[WORKSPACE IDENTITY]" in ctx
+
+
+class TestCustomAgentSkillLog:
+    """The 'injecting memory/lessons/rules, ...' log reports the real skill decision.
+
+    ``_skills_injection_plan`` is the single source of truth for whether an
+    agent receives skills: a custom agent that maps skills via ``skill://``
+    (or, on kiro-cli, inherits the default skill trees) gets a skill directory,
+    while a custom agent the plan gives no globs gets none. The session-start
+    log must read that decision, not assume every custom agent skips skills.
+    """
+
+    def _builder(self, tmp_path):
+        return ContextBuilder(
+            memory=MemoryStore(workspace=tmp_path / "ws"),
+            skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),
+        )
+
+    def test_custom_agent_with_skills_logs_injecting_not_skipping(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A custom agent the plan gives skill globs logs that skills are injected."""
+        from kiro_crew import context as ctx_mod
+
+        monkeypatch.setattr(
+            ctx_mod, "_skills_injection_plan", lambda *a, **k: (True, ["some-skill/**"])
+        )
+        builder = self._builder(tmp_path)
+        with caplog.at_level("INFO", logger="kiro_crew.context"):
+            builder.build_session_context(agent="code-reviewer")
+
+        line = next(r.getMessage() for r in caplog.records if "code-reviewer" in r.getMessage())
+        assert "injecting skills" in line
+        assert "skipping skills" not in line
+
+    def test_unmapped_custom_agent_logs_skipping(self, tmp_path, monkeypatch, caplog):
+        """A custom agent with no skill globs still logs that skills are skipped."""
+        from kiro_crew import context as ctx_mod
+
+        monkeypatch.setattr(ctx_mod, "_skills_injection_plan", lambda *a, **k: (False, []))
+        builder = self._builder(tmp_path)
+        with caplog.at_level("INFO", logger="kiro_crew.context"):
+            builder.build_session_context(agent="code-reviewer")
+
+        line = next(r.getMessage() for r in caplog.records if "code-reviewer" in r.getMessage())
+        assert "skipping skills" in line
+        assert "injecting skills" not in line
+
 
 class TestCompressedHistory:
     def test_build_session_context_uses_compressed_history(self, tmp_path):
@@ -1432,6 +1614,13 @@ class TestLoadAgentPrompt:
         loaded = ContextBuilder._load_agent_prompt("test", owner_template=owner_template)
         assert loaded == "RESOLVED_CONTRACT"
 
+    def test_a_file_uri_spelled_prompt_reads_the_file_it_names(self, tmp_path, monkeypatch):
+        """``file:///C:/...``, what ``Path.as_uri()`` writes on Windows, is an absolute prompt."""
+        own = tmp_path / "own-prompt.md"
+        own.write_text("OWN_URI_PERSONA", encoding="utf-8")
+        self._write_spec(tmp_path, monkeypatch, "file:///" + own.as_posix().lstrip("/"))
+        assert ContextBuilder._load_agent_prompt("test") == "OWN_URI_PERSONA"
+
     def test_owner_template_custom_prompt_omitted(self, tmp_path, monkeypatch):
         """An owner template's own (non-managed) prompt reaches the model through
         member essentials, so the session-start load omits it."""
@@ -1488,6 +1677,9 @@ class TestRuntimeDisplayName:
             ("cron:daily", "KiroCrew cron job"),
             ("cron_076ab486", "KiroCrew cron job"),
             ("subagent:abc-123", "KiroCrew subagent"),
+            ("wf:run-1:0", "workflow"),
+            ("wf-author:run-1:a1", "workflow"),
+            ("wf_run-1_0", "Slack"),
             ("taskrunner:proj:task1", "KiroCrew task runner"),
             ("_bg", "KiroCrew background"),
             ("_hb", "KiroCrew heartbeat"),
@@ -1557,9 +1749,10 @@ class TestRuntimeDisplayName:
     def test_channel_turn_reasserts_diff_mandate_mid_session(self, tmp_path):
         """A dashboard-started session resumed from a channel carries the
         relaxed diff rule from session start, but a channel renders no tool
-        cards — the per-turn refresh re-asserts the hard mandate for THIS
-        turn. Asymmetric by design: a dashboard turn never injects anything
-        (worst case there is a cosmetic duplicate diff, never a missing one)."""
+        cards — the follow-up refresh re-asserts the hard mandate until
+        another interface is named. Asymmetric by design: a dashboard turn
+        never injects anything (worst case there is a cosmetic duplicate
+        diff, never a missing one)."""
         builder = ContextBuilder(
             memory=MemoryStore(workspace=tmp_path / "ws"),
             skills=SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False),

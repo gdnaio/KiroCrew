@@ -21,12 +21,8 @@ from kiro_crew.vector_memory import VectorMemoryStore
 class _PaceClock:
     """The store's ``time`` binding, with ``sleep`` answered by *on_sleep*.
 
-    The sweep reads its clock through the ``vector_memory`` facade, so the stub
-    rebinds only that name. Patching an attribute of the stdlib ``time`` module
-    would reach every thread in the worker: a periodic thread left by an earlier
-    test that enters ``time.sleep(60.0)`` would return at once, spin, and fill the
-    recorder. Only a sleep on the thread that installed the stub is answered;
-    any other caller of this binding gets the real clock.
+    Patching stdlib ``time`` would also reach other tests' periodic threads, which would
+    spin. Only sleeps on the installing thread are answered; others get the real clock.
     """
 
     def __init__(self, on_sleep):
@@ -146,6 +142,27 @@ def test_delay_is_derived_from_the_row_s_own_elapsed_time(store, monkeypatch):
     assert seen[0] >= 0.0
 
 
+def test_a_row_shorter_than_a_coarse_clock_tick_still_reads_its_time(store, monkeypatch):
+    """``monotonic()`` steps 15.625 ms on Windows through 3.12, so a few-ms embed read 0
+    and got no delay; the elapsed is read from ``perf_counter()``."""
+    readings = iter([10.0, 10.004])
+
+    class _CoarseClock(_PaceClock):
+        def monotonic(self) -> float:
+            return 5000.0
+
+        def perf_counter(self) -> float:
+            return next(readings)
+
+    slept: list[float] = []
+    monkeypatch.setattr(vm, "time", _CoarseClock(slept.append))
+    monkeypatch.setattr(vm, "bulk_pace_delay", lambda elapsed: elapsed)
+    store.embed_fn = lambda text: [0.5, 0.5, 0.5, 0.5]
+
+    store._embed_bulk_row("a short row", pace=True)
+    assert slept == [pytest.approx(0.004)]
+
+
 def test_semantic_and_lesson_sweeps_are_paced_too(store, sleeps, monkeypatch):
     """All three sweeps share the paced helper, not just the episodic one."""
     monkeypatch.setattr(vm, "bulk_pace_delay", lambda elapsed: 0.01)
@@ -193,10 +210,8 @@ def test_the_pause_sits_between_rows_not_inside_a_write(store, monkeypatch):
     assert int(remaining[0]["n"]) == 0
 
 
-# ---------------------------------------------------------------------------
 # The pause widens the stale-vector window, so every paced sweep must re-check
 # the embedding space generation before it commits.
-# ---------------------------------------------------------------------------
 
 
 def test_an_episodic_vector_from_a_previous_space_is_dropped(store, monkeypatch):

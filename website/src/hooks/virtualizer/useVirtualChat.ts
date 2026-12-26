@@ -110,10 +110,10 @@ import type {
 } from './types'
 import { useScrollerElement, useScrollListener, useResizeObserver } from './observers'
 import { useFollowState, usePinning, useFollowPlacementPins } from './followPolicy'
-import { useWindowState, useWindowOperations, useCoverageWatchdog, useWindowEdgeTriggers } from './windowRange'
+import { useWindowState, useWindowOperations, useCoverageWatchdog, useWindowEdgeTriggers, useTailAppendMount } from './windowRange'
 import { useShiftCapture, useShiftCompensation } from './shiftCompensation'
 import { useReadingPositionEntry, useVisibilityReplacement, useReadingPositionRestore } from './readingPosition'
-import { useHeightOwner, useRowMeasurement, useMeasurementScopeReseed } from './measurement'
+import { useHeightOwner, useRowMeasurement, useMeasurementScopeReseed, type FiredAnchor } from './measurement'
 import { useStreamingSettleGrace, useGeometrySync } from './geometryScheduling'
 
 // The hook's public helpers, defined where their rules live and re-exported
@@ -133,6 +133,7 @@ export function useVirtualChat<T>(
     heightScopeKey,
     canMeasure,
     estimatedHeight = DEFAULT_ESTIMATED,
+    rowHeightModel,
     overscan = DEFAULT_OVERSCAN,
     followOutput = true,
     initialPlacement = 'bottom',
@@ -178,6 +179,8 @@ export function useVirtualChat<T>(
   // Live items array (lets imperative callbacks read current state).
   const itemsRef = useRef(items)
   itemsRef.current = items
+  const rowHeightModelRef = useRef(rowHeightModel)
+  rowHeightModelRef.current = rowHeightModel
   const getKeyRef = useRef(getKey)
   getKeyRef.current = getKey
 
@@ -251,15 +254,39 @@ export function useVirtualChat<T>(
   } = useScrollerElement(externalScrollerRef)
   const follow = useFollowState(followOutput)
   const view = useWindowState(itemCount, overscan, initialPlacement, sessionId)
-  const { windowRange, setWindowRange, windowRangeRef } = view
+  const { windowRange, setWindowRange, windowRangeRef, resolveWindowRange } = view
   // Render phase: TRIGGERS 1-7 capture the reader's row against the PREVIOUS
   // commit's DOM, and plan this commit's height retirements. The height scope
   // goes in so TRIGGER 7 sees the swap in the render that constructs the cold
   // owner below.
   const shift = useShiftCapture({
     items, getKey, sessionId, heightScopeKey, itemCount, onTopReached, windowRange, windowRangeRef,
-    scrollerRef, elIndexRef, itemsRef, getKeyRef, getStableIdRef, anchorIdOf, follow,
+    scrollerRef, elIndexRef, itemsRef, getKeyRef, getStableIdRef, getAltIdRef, anchorIdOf, follow,
   })
+  // TRIGGER 1 re-base in the capture render itself. Rendering the prepend with
+  // the PREVIOUS range mounts the rows that now sit at those indices -- the
+  // oldest rows of the page that just landed -- and unmounts every row the
+  // reader is looking at, only for part 1 to move the range back a commit
+  // later and mount the reader's rows again as new nodes. Updating the range
+  // here makes React re-run this render before committing anything, so the
+  // reader's rows keep their DOM nodes and the throwaway rows never mount.
+  // The target is derived from the COMMITTED range, so the re-run is a no-op.
+  // It is compared as the setter will commit it: a retained selection range
+  // widens every write, so the raw target can differ from the committed range
+  // forever, and an update per re-run would loop until React aborts the render.
+  // That range still names the pre-landing rows here, and it is not moved in
+  // this render: a render React discards must leave no trace. Part 1 moves it
+  // with the committed re-base, and the next window write trims the rows the
+  // stale range held through this one commit.
+  if (shift.shiftStageRef.current === 'awaiting-rebase' && shift.prependCountRef.current !== 0) {
+    const d = shift.prependCountRef.current
+    const base = windowRangeRef.current
+    const clampI = (i: number) => Math.max(0, Math.min(itemCount, i))
+    const target = resolveWindowRange({ start: clampI(base.start + d), end: clampI(base.end + d) })
+    shift.rebasedInRenderRef.current = true
+    if (windowRange.start !== target.start || windowRange.end !== target.end) setWindowRange(() => target)
+  }
+  useTailAppendMount({ itemCount, overscan, sessionId, windowRange, setWindowRange, resolveWindowRange, scrollerRef, shift, follow })
   // The committed-window mirror advances at COMMIT, right after the shift
   // capture's own baseline mirror and for the same reason: a discarded
   // concurrent attempt advancing it in render made the committing attempt's
@@ -284,9 +311,9 @@ export function useVirtualChat<T>(
   // geometry this render reads. Its store subscription registers the first
   // passive effects after the option-ref sync above.
   const heights = useHeightOwner({
-    sessionId, heightScopeKey, itemCount, estimatedHeight, itemsRef, getKeyRef, windowRange, shift,
+    sessionId, heightScopeKey, itemCount, estimatedHeight, itemsRef, getKeyRef, rowHeightModelRef, windowRange, shift,
   })
-  const { heightIndexRef, heightIndex, getH, offsetIndex, heightCommit, totalHeight, offsetBefore, offsetAfter } = heights
+  const { heightIndexRef, heightIndex, getH, offsetIndex, heightCommit, totalHeight, offsetBefore, offsetAfter, paintedHeightsRef } = heights
 
   // Keep the tracked scroller element in sync after every commit, so the
   // observer effects below re-attach the moment the node appears (or changes).
@@ -294,24 +321,32 @@ export function useVirtualChat<T>(
     syncScrollerEl()
   })
 
-  const ops = useWindowOperations({ overscan, getH, scrollerRef, leadingOffset, itemsRef, heightIndexRef, view, follow })
+  // The reader's row the last ResizeObserver fire measured: measurement owns
+  // it, and the window recompute keeps that row mounted (see FiredAnchor).
+  const firedAnchorRef = useRef<FiredAnchor | null>(null)
+  const ops = useWindowOperations({
+    overscan, getH, scrollerRef, leadingOffset, itemsRef, heightIndexRef, elIndexRef, paintedHeightsRef, firedAnchorRef, view, follow,
+  })
   const pinning = usePinning({
     followOutput, overscan, scrollerRef, itemsRef, runActiveRef, getH, setWindowRange, follow, reading,
   })
   const sync = useGeometrySync({ itemsRef, eagerFirstMeasureRef, heightIndexRef, shift, follow, pinning, ops })
   const measurement = useRowMeasurement({
     itemsRef, getKeyRef, streamingIndexRef, eagerFirstMeasureRef, elIndexRef, resizeObserverRef,
-    trailingRef, heightIndexRef, canMeasure, windowRangeRef, scrollerRef, grace, sync, follow,
+    trailingRef, heightIndexRef, canMeasure, windowRangeRef, scrollerRef, grace, sync, follow, firedAnchorRef,
+    getStableIdRef, getAltIdRef,
   })
 
   // Layout effects, pre-paint: the shift compensation's consumers, then
   // follow's placement pins.
   const compensation = useShiftCompensation({
     itemCount, windowRange, heightCommit, offsetIndex, scrollerRef, elIndexRef, itemsRef, anchorIdOf,
-    setWindowRange, shift, follow, pinning, reading, ops,
+    setWindowRange, shiftRetainedRange: view.shiftRetainedRange, shift, follow, pinning, reading, ops,
   })
   useFollowPlacementPins({
-    itemCount, overscan, sessionId, scrollerRef, leadingOffset, itemsRef, getKeyRef, setWindowRange, follow, pinning,
+    itemCount, overscan, sessionId, scrollerRef, leadingOffset, itemsRef, getKeyRef, getStableIdRef,
+    setWindowRange, shiftRetainedRange: view.shiftRetainedRange, follow, pinning,
+    stageLeadingOverscan: ops.stageLeadingOverscan,
   })
 
   // Passive effects: the DOM observers.
@@ -320,10 +355,10 @@ export function useVirtualChat<T>(
   })
   useScrollListener({ scrollerEl, bottomThreshold, setIsAtBottom, itemsRef, getKeyRef, follow, pinning, reading, measurement, ops })
   useCoverageWatchdog({ scrollerEl, leadingOffset, itemsRef, heightIndexRef, windowRangeRef, ops, follow, pinning })
-  useResizeObserver({ scrollerRef, scrollerEl, elIndexRef, trailingRef, resizeObserverRef, measurement, compensation, sync, pinning, ops })
+  useResizeObserver({ scrollerRef, scrollerEl, elIndexRef, trailingRef, resizeObserverRef, measurement, compensation, sync, pinning, reading, ops })
   useWindowEdgeTriggers({
     windowRange, itemCount, overscan, prefetchStartIndex, sessionId, scrollerRef, scrollerEl,
-    topSentinelRef, bottomSentinelRef, onTopReachedRef, itemsRef, setWindowRange,
+    topSentinelRef, bottomSentinelRef, onTopReachedRef, itemsRef, setWindowRange, ops,
   })
 
   // The slot-entry placement: the last layout effect that can place the reader,
@@ -367,7 +402,7 @@ export function useVirtualChat<T>(
       // something this refactor should quietly change.
       const cached = heightIndex.readMeasured(i)
       const height = cached !== undefined ? Math.max(cached, 1) : estimatedHeight
-      out.push({ data: it, index: i, key, mounted: true, height })
+      out.push({ data: it, index: i, key, mounted: true, height, ...(i < start || i >= end ? { offWindow: true as const } : undefined) })
     }
     if (!isSticky) {
       // Fast path: only the contiguous mounted window.
@@ -500,8 +535,10 @@ export function useVirtualChat<T>(
 
   return {
     farmIsMeasured: measurement.farmIsMeasured,
+    farmScope: heightScopeKey ?? sessionId,
     farmRecord: measurement.farmRecord,
     farmRowMounted: measurement.farmRowMounted,
+    farmInReach: measurement.farmInReach,
     scrollerRef,
     contentRef,
     topSentinelRef,

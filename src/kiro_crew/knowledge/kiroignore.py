@@ -3,7 +3,7 @@
 A folder source otherwise has no way to honour the project's own notion of what
 is generated: registering a directory holding several projects pulls whole
 ``cdk.out`` / coverage / lockfile trees into the Library at LLM cost, and the
-only remedy is hand-editing that source's ``ignore_patterns`` JSON. A
+only other remedy is that source's own ``ignore_patterns``. A
 ``.kiroignore`` file at the SOURCE ROOT moves that decision into the project,
 where it can be committed and reviewed.
 
@@ -45,6 +45,8 @@ repository -- silent data loss the user never asked for. Creating a
 
 from __future__ import annotations
 
+import codecs
+import hashlib
 import logging
 import os
 import re
@@ -72,6 +74,8 @@ class _Rule:
 def _translate(pattern: str) -> str:
     """Convert one glob body (no leading/trailing ``/``) to a regex fragment."""
     out: list[str] = []
+    # Index in ``out`` of the last ``*``, while only literals and ``?`` have followed it.
+    star = -1
     i, n = 0, len(pattern)
     while i < n:
         if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
@@ -79,8 +83,12 @@ def _translate(pattern: str) -> str:
             # ``/`` or the start, right-bounded by the ``/`` it consumes) matches
             # zero or more path segments. A ``**/`` that is NOT segment-aligned on
             # the left (``a**/b``) is not this form -- it falls through so each
-            # ``*`` degrades to the within-segment ``[^/]*``.
-            out.append("(?:[^/]+/)*")
+            # ``*`` degrades to the within-segment ``[^/]*``. Adjacent ones
+            # (``**/**/``) match what one matches, so they share one group: a
+            # second would let the engine try every split of the path between them.
+            if out[-1:] != ["(?:[^/]+/)*"]:
+                out.append("(?:[^/]+/)*")
+            star = -1
             i += 3
         elif pattern.startswith("**", i) and (i == 0 or pattern[i - 1] == "/") and i + 2 == n:
             # A ``**`` that forms a COMPLETE path segment -- left-bounded by ``/``
@@ -93,7 +101,17 @@ def _translate(pattern: str) -> str:
             out.append(".*")
             i += 2
         elif pattern[i] == "*":
-            out.append("[^/]*")
+            # A ``*`` and the fixed text up to the next ``*`` (literals and ``?``)
+            # become one atomic lazy group, ``(?>[^/]*?<text>)``, as in
+            # ``fnmatch.translate``: the shortest run that reaches the text never
+            # loses a match, and stars that cannot backtrack against each other
+            # keep matching linear in the name. The last ``*`` stays greedy;
+            # adjacent stars (``a**b``) are one.
+            if star < 0 or star < len(out) - 1:
+                if star >= 0:
+                    out[star:] = [f"(?>[^/]*?{''.join(out[star + 1:])})"]
+                star = len(out)
+                out.append("[^/]*")
             i += 1
         elif pattern[i] == "?":
             out.append("[^/]")
@@ -207,13 +225,42 @@ def _read_rule_file(path: Path, root: str | os.PathLike[str]) -> bytes | None:
     stays stdlib-only, and the heavy module is pulled in only when a rule file
     actually exists.
     """
-    from kiro_crew.hooks import FileTooLargeError, safe_read_file_bytes_nolink
+    from kiro_crew.hooks import safe_read_file_bytes_nolink
 
-    try:
-        return safe_read_file_bytes_nolink(str(path), str(root), max_bytes=MAX_FILE_BYTES)
-    except FileTooLargeError:
-        logger.warning("Ignoring %s: larger than %d bytes", path, MAX_FILE_BYTES)
-        return None
+    # A file over MAX_FILE_BYTES raises ``FileTooLargeError``, which :func:`load`
+    # reports on its own, apart from a refused read.
+    return safe_read_file_bytes_nolink(str(path), str(root), max_bytes=MAX_FILE_BYTES)
+
+
+#: Digests of rule files whose refused read has been logged: a sweep reads the file
+#: again every pass, and one warning per file says all there is to say. Bounded by
+#: :data:`_REFUSAL_REPORTED_MAX`; past it the set starts over (a file warns again).
+_REFUSAL_REPORTED: set[bytes] = set()
+_REFUSAL_REPORTED_MAX = 256
+
+
+def _first_report(path: Path, kind: str) -> bool:
+    """Record that *path* was warned about for *kind*; whether this is the first time.
+
+    Each kind (``size``, ``refused``) is its own record, so a file that warned once
+    for its size still warns when a later read of it is refused.
+    """
+    key = hashlib.sha256(f"{kind}\0{path}".encode("utf-8", "surrogatepass")).digest()[:16]
+    if key in _REFUSAL_REPORTED:
+        return False
+    if len(_REFUSAL_REPORTED) >= _REFUSAL_REPORTED_MAX:
+        _REFUSAL_REPORTED.clear()
+    _REFUSAL_REPORTED.add(key)
+    return True
+
+
+def _report_refused(path: Path) -> None:
+    """Log once that *path* exists but its read was refused, so its rules do not apply."""
+    if not _first_report(path, "refused"):
+        return
+    logger.warning(
+        "%r exists but could not be read safely (a link, a file outside the folder, "
+        "or a protected file), so its rules are not applied", path)
 
 
 def load(root: str | os.PathLike[str]) -> KiroIgnore | None:
@@ -232,11 +279,32 @@ def load(root: str | os.PathLike[str]) -> KiroIgnore | None:
         # guarded read below.
         if not path.is_file():
             return None
-        raw = _read_rule_file(path, root)
-        if raw is None:
+        from kiro_crew.hooks import FileTooLargeError
+
+        try:
+            raw = _read_rule_file(path, root)
+        except FileTooLargeError:
+            if _first_report(path, "size"):
+                logger.warning("Ignoring %s: larger than %d bytes", path, MAX_FILE_BYTES)
             return None
-        # errors="replace" so a stray non-UTF-8 byte costs one pattern, not the file.
-        text = raw.decode("utf-8", errors="replace")
+        if raw is None:
+            _report_refused(path)
+            return None
+        # errors="replace" so a stray non-UTF-8 byte costs one pattern, not the
+        # file; utf-8-sig so a BOM (Notepad) does not spoil the first pattern.
+        # Windows PowerShell 5.1's Out-File and ``>`` write UTF-16 with a BOM;
+        # read as UTF-8 every rule would be NUL-interleaved and match nothing.
+        if raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            text = raw.decode("utf-16", errors="replace")
+        else:
+            text = raw.decode("utf-8-sig", errors="replace")
+        if "\x00" in text:
+            # No rule can contain NUL; this is BOM-less UTF-16 or a binary
+            # file, and its rules will match nothing. Say so instead of
+            # silently indexing everything the user meant to exclude.
+            logger.warning(
+                "%s in %s contains NUL characters, so its rules match nothing; "
+                "save it as UTF-8", KIROIGNORE_FILENAME, root)
     except Exception:
         logger.debug("Could not read %s in %s", KIROIGNORE_FILENAME, root, exc_info=True)
         return None

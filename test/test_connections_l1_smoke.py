@@ -16,6 +16,7 @@ import pytest
 from kiro_crew import mcp_grant
 from kiro_crew.connections import get_provider, l1_smoke
 from kiro_crew.mcp_discovery import McpServerInfo
+from kiro_crew.testing.wait import wait_until
 
 MCP_URL = "https://mcp.example.com/mcp"
 SESSION_ID = "sess-abc123"
@@ -236,6 +237,26 @@ async def test_pass_runs_the_exchange_and_binds_every_timeout(granted):
     assert all(call[1]["timeout"].total == 3.5 for call in session.calls)
     assert all(call[1]["allow_redirects"] is False for call in session.calls)
     assert all(call[0] == MCP_URL for call in session.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_fixture_tool_on_a_later_page_of_the_list_is_found(granted):
+    result = {"tools": [{"name": "other_tool"}], "nextCursor": "p2"}
+    first = FakeResponse(200, {"jsonrpc": "2.0", "id": 2, "result": result})
+    session = FakeSession([*upto_list(first), tools_list_ok(tools=("other_tool", FIXTURE_TOOL))])
+    result = await run_one(session, cache_dir=granted)
+    assert (result["verdict"], result["tools_listed"]) == ("PASS", 2)
+    assert session.calls[-1][1]["json"]["params"] == {"cursor": "p2"}
+
+
+@pytest.mark.asyncio
+async def test_a_later_page_with_no_tools_field_is_malformed_not_a_missing_tool(granted):
+    result = {"tools": [{"name": FIXTURE_TOOL}], "nextCursor": "p2"}
+    first = FakeResponse(200, {"jsonrpc": "2.0", "id": 2, "result": result})
+    second = FakeResponse(200, {"jsonrpc": "2.0", "id": 4, "result": {}})
+    result = await run_one(FakeSession([*upto_list(first), second]), cache_dir=granted)
+    assert result["verdict"] == "FAIL"
+    assert result["errors"] == ["tools/list did not return a list"]
 
 
 @pytest.mark.asyncio
@@ -770,9 +791,7 @@ def test_the_report_is_written_before_the_loop_joins_leaked_workers(tmp_path, mo
     )
     worker.start()
     try:
-        deadline = time.monotonic() + 5
-        while not report_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        wait_until(report_path.exists, describe=lambda: "the report was never written")
         # main is still blocked joining the worker, yet the report is on disk.
         assert worker.is_alive() and report_path.exists()
     finally:

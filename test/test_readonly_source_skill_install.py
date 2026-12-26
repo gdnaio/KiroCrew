@@ -337,6 +337,8 @@ class TestDeployManagedReplacement:
         import kiro_crew.deploy as deploy_pkg
 
         self._install_once(tmp_path, monkeypatch)
+        # Windows moves the copy aside instead (test_deploy_skill_refresh_held_file.py).
+        monkeypatch.setattr(deploy_pkg.platform_compat, "IS_WINDOWS", False)
         monkeypatch.setattr(deploy_pkg, "rmtree_force", lambda _p: False)
 
         with pytest.raises(OSError, match="could not remove"):
@@ -381,7 +383,7 @@ class TestDeployLinkMigrationIsJunctionAware:
         (target / "SKILL.md").write_text("theirs", encoding="utf-8")
         # Carry the marker too: the old code's ``exists()`` branch then chose
         # rmtree_force THROUGH the link, which is the destructive shape.
-        (target / deploy_pkg._MANAGED_MARKER).write_text("")
+        (target / deploy_pkg._MANAGED_MARKER).write_text("", encoding="utf-8")
         platform_compat.symlink_or_junction(str(target), str(link))
         assert platform_compat.is_link_or_junction(link)
 

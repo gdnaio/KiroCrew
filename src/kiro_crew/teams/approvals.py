@@ -33,7 +33,7 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
-from kiro_crew.constants import DENY_CAUSE_APPROVAL_TIMEOUT
+from kiro_crew.constants import DENY_CAUSE_APPROVAL_TIMEOUT, DENY_CAUSE_APPROVAL_UNDELIVERABLE
 from kiro_crew.messaging.approval import adoptable_reservation
 from kiro_crew.messaging.renderer import nonce_eq
 from kiro_crew.sel import sel
@@ -168,17 +168,6 @@ class TeamsApprovalDecider:
         self.last_deny_cause = ""
         request_id = str(getattr(event, "request_id", ""))
         key = registry_key(self.session_key, request_id)
-        if request_id in self._abandoned:
-            # The renderer already knows the user never saw this prompt. Clear the
-            # reservation ``arm`` opened as well: this return is ahead of the
-            # ``finally`` below, so nothing else would drop it and the registry
-            # entry would outlive a card nobody received.
-            self._abandoned.discard(request_id)
-            self._futures.pop(request_id, None)
-            self._nonces.pop(request_id, None)
-            if TeamsApprovalDecider._REGISTRY.get(key) is self:
-                TeamsApprovalDecider._REGISTRY.pop(key, None)
-            return False
         loop = asyncio.get_running_loop()
         # Adopt the reservation opened when this card's nonce was armed. The click
         # may ALREADY have landed, in the gap between the card going out and this
@@ -186,7 +175,20 @@ class TeamsApprovalDecider:
         # there is nothing left to await. Minting a fresh future here would discard
         # that decision and deny when the window elapsed.
         reserved = adoptable_reservation(self._futures.get(request_id), loop)
-        if reserved is not None and reserved.done():
+        if request_id in self._abandoned or reserved is None:
+            # The user never saw this prompt: the renderer abandoned its card, or
+            # armed none (a muted conversation's SilentRenderer posts nothing).
+            # Clear what ``arm`` opened as well: this return is ahead of the
+            # ``finally`` below, so nothing else would drop it and the registry
+            # entry would outlive a card nobody received.
+            self._abandoned.discard(request_id)
+            self._futures.pop(request_id, None)
+            self._nonces.pop(request_id, None)
+            if TeamsApprovalDecider._REGISTRY.get(key) is self:
+                TeamsApprovalDecider._REGISTRY.pop(key, None)
+            self.last_deny_cause = DENY_CAUSE_APPROVAL_UNDELIVERABLE
+            return False
+        if reserved.done():
             if reserved.cancelled() or reserved.exception() is not None:
                 # A torn-down reservation, not a decision. Open a fresh window
                 # rather than read it as consent or as a refusal.
@@ -206,9 +208,6 @@ class TeamsApprovalDecider:
             return await asyncio.wait_for(future, timeout=APPROVAL_TIMEOUT_SECS)
         except asyncio.TimeoutError:
             logger.info("Teams: tool approval timed out for %s; denying", key)
-            # Recorded for the driver, which steers the cause into the turn
-            # before it rejects, so the model hears "expired" not "denied".
-            self.last_deny_cause = DENY_CAUSE_APPROVAL_TIMEOUT
             if self.on_expired is not None:
                 try:
                     await self.on_expired(request_id)
@@ -216,6 +215,10 @@ class TeamsApprovalDecider:
                     # The decision is already made; a failed edit must not become
                     # the reason the turn does not continue.
                     logger.debug("Teams: settling an expired prompt failed", exc_info=True)
+            # Recorded for the driver, which steers the cause into the turn before it
+            # rejects, so the model hears "expired" not "denied". Last: another card of
+            # the turn can be answered during the edit, and it reads this field too.
+            self.last_deny_cause = DENY_CAUSE_APPROVAL_TIMEOUT
             return False
         finally:
             self._futures.pop(request_id, None)

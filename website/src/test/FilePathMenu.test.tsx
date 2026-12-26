@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderWithProviders } from './helpers'
 import FilePathMenu from '../components/FilePathMenu'
+import { ChatRunsHereCtx } from '../components/markdown/contexts'
+import { i18nT } from '../i18n/t'
 import {
   consumeChatHandoff,
   installSoftNavigate,
@@ -12,7 +14,7 @@ import {
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
 
-const brandingEnv = vi.hoisted(() => ({ directLocal: true }))
+const brandingEnv = vi.hoisted(() => ({ directLocal: true, desktopLauncher: true, remoteEditor: 'kiro', remoteEditorHost: '' }))
 const platformEnv = vi.hoisted(() => ({ value: 'other' as 'other' | 'darwin' | 'windows' }))
 const editorEnv = vi.hoisted(() => ({
   enabled: false,
@@ -20,7 +22,13 @@ const editorEnv = vi.hoisted(() => ({
 }))
 
 vi.mock('../hooks/useBranding', () => ({
-  useBranding: () => ({ botName: 'Test', avatar: '', directLocal: brandingEnv.directLocal }),
+  useBranding: () => ({
+    botName: 'Test', avatar: '',
+    directLocal: brandingEnv.directLocal,
+    desktopLauncher: brandingEnv.desktopLauncher,
+    remoteEditor: brandingEnv.remoteEditor,
+    remoteEditorHost: brandingEnv.remoteEditorHost,
+  }),
 }))
 
 // The reveal label is platform-aware (names Finder / File Explorer on the
@@ -32,6 +40,8 @@ vi.mock('../hooks/useGatewayPlatform', () => ({
 
 vi.mock('../lib/electron', () => ({
   canOpenFileInEditor: () => editorEnv.enabled,
+  // Whether this window's gateway runs on this computer, as the desktop shell confirms it.
+  canPickFolderNatively: () => Promise.resolve(editorEnv.enabled),
   openFileInEditor: editorEnv.open,
 }))
 
@@ -55,12 +65,16 @@ vi.mock('../utils/clipboard', () => ({
 
 import { api } from '../api/client'
 import { copyToClipboard } from '../utils/clipboard'
+import { waitForMenuFocusRestore } from './focusRestore'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 beforeEach(() => {
   vi.clearAllMocks()
   brandingEnv.directLocal = true
+  brandingEnv.desktopLauncher = true
+  brandingEnv.remoteEditor = 'kiro'
+  brandingEnv.remoteEditorHost = ''
   platformEnv.value = 'other'
   editorEnv.enabled = false
   editorEnv.open.mockResolvedValue({ ok: true })
@@ -74,6 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   brandingEnv.directLocal = true
+  brandingEnv.desktopLauncher = true
   platformEnv.value = 'other'
   editorEnv.enabled = false
   __resetNavSeamForTests()
@@ -157,7 +172,7 @@ describe('FilePathMenu', () => {
       })
       fireEvent.click(screen.getByText('Copy path'))
 
-      expect(copyToClipboard).toHaveBeenCalledWith(TEST_PATH)
+      await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(TEST_PATH))
     })
   })
 
@@ -181,18 +196,15 @@ describe('FilePathMenu', () => {
     })
   })
 
-  // A direct-local HEADLESS session (e.g. SSH loopback) is still directLocal, so
-  // the Open/Reveal rows render — but files.py has no desktop to drive and
-  // degrades the action to a clipboard copy (`{ copy }`). The row must
-  // acknowledge that copy through the same inline "Path copied" swap the Copy
-  // row uses, rather than silently copying under a "Show in file manager" label.
-  describe('reveal/open degrades to a clipboard copy (headless direct-local)', () => {
-    it('acknowledges the copy with "Path copied" instead of a silent no-op', async () => {
-      ;(api.revealPath as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        ok: true,
-        copy: TEST_PATH,
-      })
+  // The reported case: a direct-local browser (an `ssh -L` tunnel reads as one)
+  // on a gateway host with no desktop launcher, a headless Linux box. Every
+  // reveal or open there could only be answered with a clipboard copy, so
+  // "Show in file manager" copied the path and the Copy row read "Path copied".
+  // Neither native row is offered on such a host.
+  describe('a direct-local session whose gateway host has no desktop launcher', () => {
+    beforeEach(() => { brandingEnv.desktopLauncher = false })
 
+    it('offers neither native row, only Copy path', async () => {
       renderWithProviders(
         <FilePathMenu filePath={TEST_PATH}>
           <span data-testid="trigger">report.md</span>
@@ -202,29 +214,58 @@ describe('FilePathMenu', () => {
       rightClick(screen.getByTestId('trigger'))
 
       await waitFor(() => {
-        expect(screen.getByText('Show in file manager')).toBeInTheDocument()
+        expect(screen.getByText('Copy path')).toBeInTheDocument()
       })
-      fireEvent.click(screen.getByText('Show in file manager'))
-
-      // The backend degraded to a copy: the path is written and the menu's Copy
-      // row flips to the "Path copied" acknowledgment (menu stays open on select).
-      await waitFor(() => {
-        expect(copyToClipboard).toHaveBeenCalledWith(TEST_PATH)
-      })
-      await waitFor(() => {
-        expect(screen.getByText('Path copied')).toBeInTheDocument()
-      })
+      expect(screen.queryByText('Show in file manager')).not.toBeInTheDocument()
+      expect(screen.queryByText('Open with default app')).not.toBeInTheDocument()
+      expect(api.revealPath).not.toHaveBeenCalled()
     })
 
-    it('flips to the copy-failed wording when the clipboard write fails', async () => {
-      // A degrade that could not reach the clipboard must not be acknowledged as
-      // a copy — the row would claim success while the clipboard still holds the
-      // previous contents.
-      ;(copyToClipboard as ReturnType<typeof vi.fn>).mockResolvedValueOnce(false)
-      ;(api.revealPath as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        ok: true,
-        copy: TEST_PATH,
-      })
+    it('hides the native rows for a directory too, as in the report', async () => {
+      renderWithProviders(
+        <FilePathMenu filePath="/home/user/project/reports" kind="dir">
+          <span data-testid="trigger">reports</span>
+        </FilePathMenu>,
+      )
+
+      rightClick(screen.getByTestId('trigger'))
+
+      const rows = await screen.findAllByRole('menuitem')
+      expect(rows.map(r => r.getAttribute('aria-label'))).toEqual(['Copy path'])
+    })
+  })
+
+  // The other half of the pair: the same direct-local session on a host that
+  // can open a file manager keeps both rows, so the gate hides them only where
+  // they could never work.
+  it('keeps both native rows on a direct-local host that can open a file manager', async () => {
+    brandingEnv.desktopLauncher = true
+    renderWithProviders(
+      <FilePathMenu filePath={TEST_PATH}>
+        <span data-testid="trigger">report.md</span>
+      </FilePathMenu>,
+    )
+
+    rightClick(screen.getByTestId('trigger'))
+
+    const rows = await screen.findAllByRole('menuitem')
+    expect(rows.map(r => r.getAttribute('aria-label'))).toEqual([
+      'Open with default app',
+      'Show in file manager',
+      'Copy path',
+    ])
+  })
+
+  // A host WITH a launcher can still fail to start it, and the backend then
+  // answers the clipboard fallback (`{ copy }`). The menu says so in its notice
+  // and never dresses the copy up as the Copy row's own "Path copied", which is
+  // what made the reveal row read as if it were wired to Copy.
+  describe('a reveal or open the host could only answer with a copy', () => {
+    it.each([
+      ['Show in file manager', 'reveal'],
+      ['Open with default app', 'open'],
+    ])('"%s" says the path was copied instead, and leaves the Copy row alone', async (row, action) => {
+      vi.mocked(api.revealPath).mockResolvedValueOnce({ ok: true, copy: TEST_PATH })
 
       renderWithProviders(
         <FilePathMenu filePath={TEST_PATH}>
@@ -233,18 +274,55 @@ describe('FilePathMenu', () => {
       )
 
       rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByText(row))
 
-      await waitFor(() => {
-        expect(screen.getByText('Show in file manager')).toBeInTheDocument()
-      })
-      fireEvent.click(screen.getByText('Show in file manager'))
-
-      await waitFor(() => {
-        expect(screen.getByText('Couldn’t copy the path')).toBeInTheDocument()
-      })
+      const notice = await screen.findByTestId('file-path-menu-error')
+      expect(notice).toHaveTextContent(i18nT('components.filePathMenu.reveal_copied_instead'))
+      expect(api.revealPath).toHaveBeenCalledWith(TEST_PATH, action)
+      expect(copyToClipboard).toHaveBeenCalledWith(TEST_PATH)
       expect(screen.queryByText('Path copied')).not.toBeInTheDocument()
+      expect(screen.getByRole('menuitem', { name: 'Copy path' })).toBeInTheDocument()
     })
 
+    it('reports the plain failure when the clipboard write fails too', async () => {
+      // Nothing reached the clipboard, so the notice must not claim a copy: the
+      // user would paste whatever was there before.
+      vi.mocked(copyToClipboard).mockResolvedValueOnce(false)
+      vi.mocked(api.revealPath).mockResolvedValueOnce({ ok: true, copy: TEST_PATH })
+
+      renderWithProviders(
+        <FilePathMenu filePath={TEST_PATH}>
+          <span data-testid="trigger">report.md</span>
+        </FilePathMenu>,
+      )
+
+      rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByText('Show in file manager'))
+
+      const notice = await screen.findByTestId('file-path-menu-error')
+      expect(notice).toHaveTextContent(i18nT('components.filePathMenu.reveal_failed'))
+      expect(notice).not.toHaveTextContent(i18nT('components.filePathMenu.reveal_copied_instead'))
+      expect(screen.queryByText('Path copied')).not.toBeInTheDocument()
+      expect(screen.queryByText('Couldn’t copy the path')).not.toBeInTheDocument()
+    })
+
+    it('says nothing when the file manager opened', async () => {
+      renderWithProviders(
+        <FilePathMenu filePath={TEST_PATH}>
+          <span data-testid="trigger">report.md</span>
+        </FilePathMenu>,
+      )
+
+      rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByText('Show in file manager'))
+
+      await waitFor(() => expect(api.revealPath).toHaveBeenCalledWith(TEST_PATH, 'reveal'))
+      expect(copyToClipboard).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('file-path-menu-error')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('Copy path acknowledgment', () => {
     it('flips the Copy row to the failed wording when the write returns false', async () => {
       // Same defect, second site: `copyPath`'s try/catch only ever saw the
       // throwing branch, so a `false` return read as success.
@@ -285,27 +363,28 @@ describe('FilePathMenu', () => {
 
       rightClick(screen.getByTestId('trigger'))
       const reveal = await screen.findByRole('menuitem', { name: 'Show in file manager' })
-      reveal.focus()
+      act(() => { reveal.focus() })
       await user.keyboard('{Enter}')
       const alert = await screen.findByTestId('file-path-menu-error')
       expect(api.revealPath).toHaveBeenCalledTimes(1)
 
-      reveal.focus()
+      act(() => { reveal.focus() })
       await user.keyboard('{Enter}')
       await waitFor(() => expect(api.revealPath).toHaveBeenCalledTimes(2))
       await screen.findByTestId('file-path-menu-error')
 
-      reveal.focus()
+      act(() => { reveal.focus() })
       await user.keyboard('{ArrowDown}')
       const handoff = screen.getByRole('menuitem', { name: /^ask the agent$/i })
       expect(handoff).toHaveFocus()
       expect(handoff).toHaveAttribute('aria-describedby', alert.id)
       expect(handoff.getAttribute('title')).toBeTruthy()
       expect(handoff.querySelector('svg')).toHaveClass('text-muted')
-      await user.keyboard(key)
+      await act(async () => { await user.keyboard(key) })
 
       expect(consumeChatHandoff()).toContain('Couldn’t open this path on the machine running Kiro Crew.')
       expect(api.revealPath).toHaveBeenCalledTimes(2)
+      await waitForMenuFocusRestore()
     })
 
     it('gives an editor-launch failure its own described hand-off item', async () => {
@@ -320,19 +399,142 @@ describe('FilePathMenu', () => {
 
       rightClick(screen.getByTestId('trigger'))
       const openInEditor = await screen.findByRole('menuitem', { name: 'Open in editor' })
-      openInEditor.focus()
+      act(() => { openInEditor.focus() })
       await user.keyboard('{Enter}')
       const alert = await screen.findByTestId('file-path-menu-editor-error')
 
-      openInEditor.focus()
+      act(() => { openInEditor.focus() })
       await user.keyboard('{ArrowDown}')
       const handoff = screen.getByRole('menuitem', { name: /^ask the agent$/i })
       expect(handoff).toHaveFocus()
       expect(handoff).toHaveAttribute('aria-describedby', alert.id)
-      await user.keyboard('{Enter}')
+      await act(async () => { await user.keyboard('{Enter}') })
 
       expect(consumeChatHandoff()).toContain('editor refused')
       expect(editorEnv.open).toHaveBeenCalledTimes(1)
+      await waitForMenuFocusRestore()
+    })
+
+    it('opens the path in Kiro IDE through its file link when the desktop shell runs here', async () => {
+      editorEnv.enabled = true
+      const open = vi.spyOn(window, 'open').mockReturnValue(null)
+      renderWithProviders(
+        <ChatRunsHereCtx.Provider value>
+<FilePathMenu filePath="/home/user/my project/service.py">
+          <span data-testid="trigger">service.py</span>
+        </FilePathMenu>
+</ChatRunsHereCtx.Provider>,
+      )
+
+      rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Open in Kiro IDE' }))
+
+      expect(open).toHaveBeenCalledWith('kiro://file/home/user/my%20project/service.py:1', '_blank', 'noopener,noreferrer')
+      expect(editorEnv.open).not.toHaveBeenCalled()
+      open.mockRestore()
+      await waitForMenuFocusRestore()
+    })
+
+    it('opens the file at the line a reference cites', async () => {
+      editorEnv.enabled = true
+      const open = vi.spyOn(window, 'open').mockReturnValue(null)
+      renderWithProviders(
+        <ChatRunsHereCtx.Provider value>
+          <FilePathMenu filePath="/home/user/service.py" line={447}>
+            <span data-testid="trigger">service.py:447</span>
+          </FilePathMenu>
+        </ChatRunsHereCtx.Provider>,
+      )
+      rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Open in Kiro IDE' }))
+      expect(open).toHaveBeenCalledWith('kiro://file/home/user/service.py:447', '_blank', 'noopener,noreferrer')
+      open.mockRestore()
+      await waitForMenuFocusRestore()
+    })
+
+    it('takes the local link, never the SSH link, when an SSH host is set', async () => {
+      brandingEnv.remoteEditorHost = 'dev-box'
+      editorEnv.enabled = true
+      const open = vi.spyOn(window, 'open').mockReturnValue(null)
+      renderWithProviders(
+        <ChatRunsHereCtx.Provider value>
+<FilePathMenu filePath="/home/user/a.py">
+          <span data-testid="trigger">a.py</span>
+        </FilePathMenu>
+</ChatRunsHereCtx.Provider>,
+      )
+      rightClick(screen.getByTestId('trigger'))
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Open in Kiro IDE' }))
+      expect(open).toHaveBeenCalledWith('kiro://file/home/user/a.py:1', '_blank', 'noopener,noreferrer')
+      open.mockRestore()
+      await waitForMenuFocusRestore()
+    })
+
+    it('offers no editor row for a path in a chat that does not run on this computer, nor where no chat said', async () => {
+      editorEnv.enabled = true
+      renderWithProviders(
+        <ChatRunsHereCtx.Provider value={false}>
+          <FilePathMenu filePath="/home/user/a.py">
+            <span data-testid="trigger">a.py</span>
+          </FilePathMenu>
+        </ChatRunsHereCtx.Provider>,
+      )
+      rightClick(screen.getByTestId('trigger'))
+      await screen.findAllByRole('menuitem')
+      expect(screen.queryByRole('menuitem', { name: /^Open in (VS Code|Kiro IDE)$/ })).toBeNull()
+      await waitForMenuFocusRestore()
+    })
+
+    it('offers no editor row in the desktop agent window, whose open handler refuses an editor link', async () => {
+      editorEnv.enabled = true
+      window.history.pushState({}, '', '/desktop-agent')
+      try {
+        renderWithProviders(
+          <ChatRunsHereCtx.Provider value>
+<FilePathMenu filePath="/home/user/a.py">
+            <span data-testid="trigger">a.py</span>
+          </FilePathMenu>
+</ChatRunsHereCtx.Provider>,
+        )
+        rightClick(screen.getByTestId('trigger'))
+        await screen.findAllByRole('menuitem')
+        expect(screen.queryByRole('menuitem', { name: /^Open in (VS Code|Kiro IDE)$/ })).toBeNull()
+      } finally {
+        window.history.pushState({}, '', '/')
+      }
+      await waitForMenuFocusRestore()
+    })
+
+    it('names VS Code when Settings picks it, and offers no editor row outside the desktop shell, for a folder or a ~ path', async () => {
+      brandingEnv.remoteEditor = 'vscode'
+      editorEnv.enabled = true
+      const { unmount } = renderWithProviders(
+        <ChatRunsHereCtx.Provider value>
+<FilePathMenu filePath={TEST_PATH}>
+          <span data-testid="trigger">report.md</span>
+        </FilePathMenu>
+</ChatRunsHereCtx.Provider>,
+      )
+      rightClick(screen.getByTestId('trigger'))
+      expect(await screen.findByRole('menuitem', { name: 'Open in VS Code' })).toBeInTheDocument()
+      unmount()
+      await waitForMenuFocusRestore()
+
+      for (const [enabled, path, kind] of [[false, TEST_PATH, 'file'], [true, TEST_PATH, 'dir'], [true, '~/notes.md', 'file']] as const) {
+        editorEnv.enabled = enabled
+        const view = renderWithProviders(
+          <ChatRunsHereCtx.Provider value>
+<FilePathMenu filePath={path} kind={kind}>
+            <span data-testid="trigger">x</span>
+          </FilePathMenu>
+</ChatRunsHereCtx.Provider>,
+        )
+        rightClick(screen.getByTestId('trigger'))
+        await screen.findAllByRole('menuitem')
+        expect(screen.queryByRole('menuitem', { name: /^Open in (VS Code|Kiro IDE)$/ })).toBeNull()
+        view.unmount()
+        await waitForMenuFocusRestore()
+      }
     })
   })
 

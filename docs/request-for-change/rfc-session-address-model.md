@@ -3,8 +3,8 @@ title: Session Address Model — an opaque conversation identity with an attribu
 status: partial
 author: nrb
 created: 2026-08-17
-last-audited: 2026-10-06
-audited-at: 9348a25a34
+last-audited: 2026-11-19
+audited-at: fc89562d69
 doc-pr: 4077
 revision: 3
 implementation-prs: [1366, 1455, 1480, 1539, 1921]
@@ -158,7 +158,7 @@ The entry gains these fields. Each replaces exactly one shape-read, and each has
 | `surface` | `sel.py`, `context.py`, `validation.py` prefix ladders | mint site |
 | `channels[]` | Phase 0's in-memory attach set (`_dashboard_surfaced` in `session_surface.py`) — persists what already exists, and holds channels only, per §5.3 | attach/detach |
 | `stateful` | `_STATELESS_PREFIXES` in `session_parts/policy.py` plus exact-key handling | mint site, mutable thereafter |
-| `restricted` | constructed `dashboard:` keys in dashboard persistence/handlers, read by `handlers/_shared.py:_is_restricted_session` | the restrict/unrestrict handler |
+| `restricted` | constructed `dashboard:` keys in dashboard persistence/handlers, read by `handlers/_shared_session_memory.py:_is_restricted_session` | the restrict/unrestrict handler |
 | `approval_policy` | session policy lookups keyed by a constructed or effective session key | the approval handler |
 | `delegated` | `_DELEGATED_CALLER_PREFIXES`, read by `_caller_app_scope` in `mcp_dashboard_caller_scope.py` | mint site |
 | `nudgeable`, `nudge_mode` | `binding_key_for` + `is_channel_key` (`autonudge.py` and its channel predicates) | mint site |

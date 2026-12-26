@@ -24,17 +24,24 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
 } from 'react'
 import { useVirtualChat } from '../../hooks/virtualizer/useVirtualChat'
 import EarlierMessagesBar from '../../pages/chat/EarlierMessagesBar'
+import { useEarlierHistoryWalk } from './useEarlierHistoryWalk'
 import TranscriptScrollShell, { useTranscriptWidth } from '../../pages/chat/TranscriptScrollShell'
 import type { DisplayItem } from '../../pages/chat/types'
 import { anchorAltIdFor, stableAnchorIdFor, uniqueRowKeys, virtualKeyFor } from './rowKeys'
 import { useStableMessageKey } from './useStableMessageKey'
 
-/** The host's earlier-history paging state, rendered as the bar above the rows. */
+/** The host's earlier-history paging state, rendered as the bar above the rows.
+ *
+ *  Supplying it also arms the automatic walk (`useEarlierHistoryWalk`): a
+ *  reader who climbs to the top gets the next page without pressing the bar,
+ *  under the main page's gates. The bar stays as the visible affordance, the
+ *  control for a scroll method the walk cannot see, and the retry on failure. */
 export interface TranscriptEarlierPaging {
   /** Older rows exist beyond what `items` holds; the bar renders only when true. */
   hasMore: boolean
@@ -64,6 +71,11 @@ export interface VirtualTranscriptHandle {
    *  host covers the transcript with a skeleton for exactly this window (see
    *  `useVirtualChat`'s own `restoreGate`). */
   restoreGate: boolean
+  /** Count a reader gesture the host forwarded to the transcript from outside
+   *  the scroller (the pinned prompt card's wheel or touch move) as real input
+   *  for the `earlier` walk, which otherwise trusts only input on the scroller.
+   *  Optional because test doubles of this handle leave it out. */
+  noteReaderInput?: () => void
 }
 
 export interface VirtualTranscriptProps {
@@ -99,15 +111,18 @@ export interface VirtualTranscriptProps {
   belowRows?: React.ReactNode
   earlier?: TranscriptEarlierPaging
   /** Level-triggered older-history walk: fires while the reader is parked near
-   *  the top with more history to load. An alternative to the `earlier` bar for
-   *  a host (the main page) that drives an automatic walk rather than an
-   *  explicit "Load earlier" button — supply one model, not both. */
+   *  the top with more history to load. An alternative to the `earlier` model
+   *  for a host (the main page) that drives its own walk and bar rather than
+   *  taking this component's — supply one model, not both. */
   onTopReached?: () => void
   /** Prefetch lead for the older-history walk (rows from the top at which to
    *  begin fetching). Only meaningful alongside `onTopReached`. */
   prefetchStartIndex?: number
   /** Rows to hide by `visibility` (a bubble the pinned banner stands in for). */
   isRowHidden?: (item: DisplayItem, index: number) => boolean
+  /** Rows that stay mounted, out of sight, once the reader has had them on
+   *  screen and scrolls away: an iframe whose state a remount would lose. */
+  keepMounted?: (item: DisplayItem) => boolean
   /** The hidden row's action strip is still uncovered — on screen below the
    *  card standing in for the row's bubble. Written as the `folding` value of
    *  the row's `data-pinned-standin` marker — what index.css keys the row's
@@ -117,11 +132,20 @@ export interface VirtualTranscriptProps {
    *  than a richer `isRowHidden` answer: at most one row is hidden, so this is a
    *  property of the pin, not of a row. */
   hiddenRowStripUncovered?: boolean
+  /** Text for the shell's one live region; see TranscriptScrollShell's
+   *  `announcement`. The host decides when to speak (useTranscriptAnnouncement). */
+  announcement?: string
 }
 
 /** Virtualizer tuning shared with the main chat page. */
 const ESTIMATED_ROW_HEIGHT = 100
 const OVERSCAN = 6
+
+/** A `keepMounted` row off the window has no box: the spacer holds its height,
+ *  and nothing that measures rows or reads their geometry may find it. */
+const OFF_WINDOW_ROW = {
+  ref: undefined, 'data-display-index': undefined, style: { visibility: 'hidden', height: 0, overflow: 'hidden' },
+} as const
 
 const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptProps>(
   function VirtualTranscript({
@@ -142,7 +166,9 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
     onTopReached,
     prefetchStartIndex,
     isRowHidden,
+    keepMounted,
     hiddenRowStripUncovered,
+    announcement,
   }, ref) {
     const ownScrollerRef = useRef<HTMLDivElement | null>(null)
     const scrollerRef = externalScrollerRef ?? ownScrollerRef
@@ -163,6 +189,14 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
       (it: DisplayItem, i: number) => anchorAltIdFor(it, i, msgKey),
       [msgKey],
     )
+
+    // The `keepMounted` rows the window has held in this session, by key.
+    const keptRef = useRef(new Set<string>())
+    const isSticky = useCallback(
+      (it: DisplayItem, i: number) => keptRef.current.has(rowKeys[i]) && keepMounted?.(it) === true,
+      [rowKeys, keepMounted],
+    )
+    useLayoutEffect(() => () => keptRef.current.clear(), [sessionId])
 
     // Only the shipped host prefixes encode a raw slot after one colon.
     // Put that slot first for storageGc, retaining the host as a height-only
@@ -190,10 +224,28 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
       initialPlacement,
       onTopReached,
       prefetchStartIndex,
+      isSticky: keepMounted ? isSticky : undefined,
+    })
+    useLayoutEffect(() => {
+      if (keepMounted) for (const vi of virt.virtualItems) if (keepMounted(vi.data)) keptRef.current.add(vi.key)
+    }, [virt.virtualItems, keepMounted])
+
+    // The `earlier` model's automatic half: pages the host's onLoad in when the
+    // reader climbs to the bar, so the bar is not one click per page. Reads the
+    // virtualizer's follow and measurement state, which is why it lives here
+    // and not in each host.
+    const { noteReaderInput, loadEarlierByHand } = useEarlierHistoryWalk({
+      scrollerRef,
+      sessionId,
+      earlier,
+      getFollow: virt.getFollow,
+      getMountedIndices: () => virt.virtualItems.filter(v => !v.offWindow).map(v => v.index),
+      farmIsMeasured: virt.farmIsMeasured,
+      itemCount: items.length,
     })
 
-    // Two older-history models must not run on one mount: the `earlier` bar's
-    // onLoad and the level-triggered onTopReached walk would both fetch the
+    // Two older-history models must not run on one mount: the `earlier` model's
+    // walk and the level-triggered onTopReached walk would both fetch the
     // same older slice, racing two prepends into `items`. The prop docs say
     // "supply one model, not both"; warn a host that wired both, at author time.
     if (import.meta.env.DEV && onTopReached && earlier?.hasMore) {
@@ -211,6 +263,7 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
       getFollow: virt.getFollow,
       farmIsMeasured: virt.farmIsMeasured,
       restoreGate: virt.restoreGate,
+      noteReaderInput,
     }), [
       virt.scrollToBottom,
       virt.mountIndex,
@@ -218,6 +271,7 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
       virt.getFollow,
       virt.farmIsMeasured,
       virt.restoreGate,
+      noteReaderInput,
     ])
 
     const { isAtBottom } = virt
@@ -235,18 +289,16 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
         onScrollerElement={bindScroller}
         onScroll={handleScroll}
         virt={virt}
-        loadingOlder={earlier?.loading ?? false}
-        // The bar carries its own busy state; the header-pinned overlay
-        // belongs to the page's overlay header, which these hosts do not have.
-        spinnerNearTop={false}
+        // The bar carries its own busy state.
         headerSpacer={false}
+        announcement={announcement}
         scrollerStyle={scrollerStyle}
         aboveRows={<>
           {earlier?.hasMore && (
             <EarlierMessagesBar
               loading={earlier.loading}
               failed={earlier.failed}
-              onLoad={earlier.onLoad}
+              onLoad={loadEarlierByHand}
               onFocusRelease={releaseFocusToScroller}
               handOff={earlier.handOff}
             />
@@ -272,8 +324,13 @@ const VirtualTranscript = forwardRef<VirtualTranscriptHandle, VirtualTranscriptP
               key={vi.key}
               ref={virt.measureRef(vi.index)}
               data-display-index={vi.index}
+              // One display item is one turn (or one loose row): the image
+              // viewer pages a reply's images together with its file cards
+              // inside it (dispatchLightbox).
+              data-image-turn=""
               data-pinned-standin={hidden ? (hiddenRowStripUncovered ? 'folding' : '') : undefined}
               style={hidden ? { visibility: 'hidden' } : undefined}
+              {...(vi.offWindow ? OFF_WINDOW_ROW : undefined)}
             >
               {renderRow(vi.data, vi.index)}
             </div>

@@ -1,10 +1,6 @@
 """Tests for the background history consolidator's memory and lesson writes.
 
-Covers ``HistoryConsolidator``: its tool-free LLM turn, the offset that advances
-only on success, the writes kept off the event loop, ``consolidate_session`` and
-``consolidate_now``, the value guard, the source a consolidated memory is written
-under, the embedder breaker, and the lesson scope and applies tier. Skill
-detection and auto-skills are in ``test_history_auto_skills.py``.
+Skill detection and auto-skills are in ``test_history_auto_skills.py``.
 """
 
 from __future__ import annotations
@@ -21,19 +17,18 @@ from consolidation_lease_helpers import lease_aware_log
 
 from kiro_crew.history import _CONSOLIDATION_THRESHOLD, ConversationLog, HistoryConsolidator
 
-# ---------------------------------------------------------------------------
+#: These tests start background helper turns, which are skipped while the host's
+#: memory posture is critical (see ``ample_host_free_memory``).
+pytestmark = pytest.mark.usefixtures("ample_host_free_memory")
+
 # Tests for consolidation offset only advances on success
-# ---------------------------------------------------------------------------
 
 
 class TestConsolidationToolPolicy:
     """The background consolidation LLM turn must run tool-free on ALL providers.
 
-    kiro scopes the kirocrew-lite session to tools:[] via set_mode, but the
-    Claude Code backend skips set_mode and injects the full kirocrew-core/cron
-    toolset (auto-approved). To keep parity — and prevent a background turn from
-    firing side-effecting tools like send_message/learn_add — _call_llm must
-    reject all tools regardless of provider.
+    The Claude Code backend skips set_mode and injects the full auto-approved toolset,
+    so _call_llm itself must reject every tool (send_message, learn_add, ...).
     """
 
     @pytest.mark.asyncio
@@ -75,6 +70,9 @@ class TestConsolidationOffset:
         log._count_messages.return_value = msg_count
         # A fresh span is eligible; maybe_consolidate's pre-check reads this.
         log.consolidation_retry_state.return_value = (0, 0.0)
+        # No recorded prefs position, so the first count starts at the marker.
+        log.prefs_position.return_value = None
+        log.consolidated_offset.return_value = 0
         return HistoryConsolidator(log=log, memory=MagicMock(), sessions=None)
 
     def test_offset_advances_on_success(self):
@@ -128,11 +126,8 @@ class TestConsolidationOffset:
 class TestConsolidationDoesNotBlockLoop:
     """Structured-memory writes embed synchronously (blocking urllib to Ollama).
 
-    _consolidate runs as an asyncio.create_task on the event loop thread, so it
-    MUST offload _write_structured_memory to a worker thread — otherwise a slow
-    or stalled embedding endpoint freezes the whole gateway loop (heartbeats,
-    Slack, dashboard) and can trip the faulthandler hard-kill. Regression guard
-    for the loop-stall crash traced to embeddings.py urlopen on the loop thread.
+    _consolidate runs on the event loop, so it must offload _write_structured_memory
+    to a thread; a stalled embedder would freeze the gateway and trip the faulthandler.
     """
 
     @pytest.mark.asyncio
@@ -235,7 +230,7 @@ class TestConsolidationDoesNotBlockLoop:
             "via asyncio.to_thread()."
         )
 
-    def test_save_lessons_caps_oversized_list(self):
+    def test_save_lessons_caps_oversized_list(self, caplog):
         """The LLM lessons array is capped like semantic/episodic: each
         write_lesson can perform up to 6 blocking embeds, so an uncapped list
         would occupy a worker thread for minutes."""
@@ -255,9 +250,12 @@ class TestConsolidationDoesNotBlockLoop:
             {"rule": f"lesson number {i}", "category": "tool"}
             for i in range(_MAX_LESSONS_PER_CONSOLIDATION * 3)
         ]
-        c._save_lessons(oversized)
+        with caplog.at_level(logging.INFO, logger="kiro_crew.history"):
+            c._save_lessons(oversized)
 
-        assert vector_store.write_lesson.call_count == _MAX_LESSONS_PER_CONSOLIDATION
+        cap = _MAX_LESSONS_PER_CONSOLIDATION
+        assert f"Extracted {cap} lesson(s) from chat (vector store)" in caplog.text
+        assert vector_store.write_lesson.call_count == cap
 
 
 class TestConsolidateSession:
@@ -306,7 +304,7 @@ class TestConsolidateSession:
 
         assert reads, "premise: the eligibility check read the transcript"
         assert all(tid != loop_thread for _kind, tid in reads), reads
-        run.assert_awaited_once_with(key, include_history=True)
+        run.assert_awaited_once_with(key, include_history=True, defer_unattended=True)
 
     @pytest.mark.asyncio
     async def test_repeated_expiry_starts_one_read_per_transcript(self, tmp_path):
@@ -348,7 +346,7 @@ class TestConsolidateSession:
                 await asyncio.wait_for(asyncio.gather(*list(consolidator._tasks)), timeout=60)
 
         assert calls == [key]
-        run.assert_awaited_once_with(key, include_history=True)
+        run.assert_awaited_once_with(key, include_history=True, defer_unattended=True)
         assert not consolidator._counting
 
     @pytest.mark.asyncio
@@ -414,10 +412,13 @@ class TestConsolidateSession:
 
         consolidator = HistoryConsolidator(log=conv_log, memory=mem)
 
-        # No messages for this key
-        consolidator.consolidate_session("dashboard:chat-empty")
-        # No tasks should be created
-        assert len(consolidator._tasks) == 0
+        # No messages for this key: the off-loop check finds no transcript
+        with patch.object(consolidator, "_consolidate", new_callable=AsyncMock) as run:
+            consolidator.consolidate_session("dashboard:chat-empty")
+            await asyncio.wait_for(asyncio.gather(*list(consolidator._tasks)), timeout=30)
+        run.assert_not_awaited()
+        assert not consolidator._counting
+        assert "dashboard:chat-empty" not in consolidator._running
 
     @pytest.mark.asyncio
     async def test_consolidate_session_skips_already_running(self, tmp_path):
@@ -432,7 +433,6 @@ class TestConsolidateSession:
         consolidator = HistoryConsolidator(log=conv_log, memory=mem)
         conv_log.append("dashboard:chat-dup", "user", "hello")
 
-        # Simulate already running
         consolidator._running.add("dashboard:chat-dup")
         consolidator.consolidate_session("dashboard:chat-dup")
         # No new tasks created
@@ -497,7 +497,7 @@ class TestConsolidateSession:
         assert "dashboard:chat-fail" not in consolidator._running
 
     @pytest.mark.asyncio
-    async def test_consolidate_now_skips_sensitive(self, tmp_path):
+    async def test_consolidate_now_skips_sensitive(self, tmp_path, caplog):
         """consolidate_now skips sessions that touched sensitive paths."""
         from kiro_crew.memory import MemoryStore
 
@@ -511,9 +511,15 @@ class TestConsolidateSession:
             "dashboard:chat-sens2", "assistant", "read .ssh/id_rsa", tools=["cat .ssh/id_rsa"]
         )
 
-        with patch.object(consolidator, "_consolidate", new_callable=AsyncMock) as mock_consolidate:
-            await consolidator.consolidate_now("dashboard:chat-sens2")
-            mock_consolidate.assert_not_called()
+        with (
+            patch.object(consolidator, "_consolidate", new_callable=AsyncMock) as mock_consolidate,
+            caplog.at_level(logging.INFO, logger="kiro_crew.history"),
+        ):
+            assert await consolidator.consolidate_now("dashboard:chat-sens2") is True
+        messages = [r.getMessage() for r in caplog.records if r.name == "kiro_crew.history"]
+        assert "consolidate_now skipped for dashboard:chat-sens2: sensitive session" in messages
+        assert conv_log.unconsolidated_count("dashboard:chat-sens2") == 1
+        mock_consolidate.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_consolidate_now_happy_path(self, tmp_path):
@@ -529,7 +535,8 @@ class TestConsolidateSession:
         conv_log.append("dashboard:chat-ok", "user", "hello world")
 
         with patch.object(consolidator, "_consolidate", new_callable=AsyncMock) as mock_consolidate:
-            await consolidator.consolidate_now("dashboard:chat-ok")
+            # A completed pass that advanced nothing still reports done.
+            assert await consolidator.consolidate_now("dashboard:chat-ok") is True
             mock_consolidate.assert_called_once_with("dashboard:chat-ok", include_history=True)
 
     @pytest.mark.asyncio
@@ -545,7 +552,7 @@ class TestConsolidateSession:
         consolidator = HistoryConsolidator(log=conv_log, memory=mem)
 
         with patch.object(consolidator, "_consolidate", new_callable=AsyncMock) as mock_consolidate:
-            await consolidator.consolidate_now("dashboard:chat-nonexist")
+            assert await consolidator.consolidate_now("dashboard:chat-nonexist") is True
             mock_consolidate.assert_not_called()
 
 
@@ -771,11 +778,8 @@ class TestConsolidationDoesNotImpersonateUser:
 class TestConsolidationEmbedBreaker:
     """One consolidation pass must not pay a slow embedder once per item.
 
-    Every memory a pass writes embeds its text inline, so an embedder that is slow
-    for the first row is slow for all of them — and each failed embed stores the
-    same NULL-vector row the repair sweep would have filled anyway. The pass
-    therefore measures its own write time and, past the budget, defers the
-    remaining embeddings instead of re-paying the latency per item.
+    Past its write-time budget the pass defers the remaining embeddings; the repair
+    sweep fills the NULL vectors later anyway.
     """
 
     @staticmethod
@@ -845,14 +849,137 @@ class TestConsolidationEmbedBreaker:
             assert all(row["embedding"] is None for row in rows)
             deferrals = [
                 r
-                for r in caplog.records
+                for r in self._budget_records(caplog)
                 if "embedding is deferred to the repair sweep" in r.getMessage()
             ]
             assert len(deferrals) == 1, (
                 "the deferral must be logged once per pass, not once per row; got "
                 f"{[r.getMessage() for r in deferrals]}"
             )
-            assert deferrals[0].levelno == logging.WARNING
+            # INFO: the repair sweep heals a slow embedder's deferral by design.
+            assert deferrals[0].levelno == logging.INFO
+        finally:
+            store.close()
+
+    @staticmethod
+    def _budget_records(caplog):
+        # This test's thread only: a consolidation another test left running on the
+        # worker logs the same lines, and the exact-count asserts would count them.
+        me = threading.get_ident()
+        return [
+            r
+            for r in caplog.records
+            if r.thread == me and r.getMessage().startswith("Consolidation spent ")
+        ]
+
+    def test_a_trip_at_the_bulk_lane_pace_is_not_a_warning(
+        self, monkeypatch, caplog, manual_clock
+    ) -> None:
+        """Embeds at the default bulk lane's pace trip the budget on most passes.
+
+        The trip defers the rest of the pass to the repair sweep, which is the
+        designed, self-healing path; a WARNING for it fired about 250 times a day.
+        """
+        from kiro_crew import history_consolidation_memory as hcm
+
+        manual_clock.install(monkeypatch, hcm)
+        budget = hcm._EmbedBudget(60.0, logging.getLogger("kiro_crew.history"))
+        with caplog.at_level(logging.DEBUG, logger="kiro_crew.history"):
+            for _ in range(8):
+                with budget.measured():
+                    manual_clock.advance(14.0)  # the embed, at the bulk lane's pace
+                    with budget.storage():
+                        manual_clock.advance(0.05)  # the SQLite write
+        assert budget.tripped
+        assert not budget.stalled
+        records = self._budget_records(caplog)
+        assert [r.levelno for r in records] == [logging.INFO], [
+            f"{r.levelname}: {r.getMessage()}" for r in records
+        ]
+        assert "deferred to the repair sweep" in records[0].getMessage()
+
+    def test_storage_alone_spending_the_budget_still_warns_once(
+        self, monkeypatch, caplog, manual_clock
+    ) -> None:
+        """A lock or disk stall is not healed by deferring the embedding, so it warns."""
+        from kiro_crew import history_consolidation_memory as hcm
+
+        manual_clock.install(monkeypatch, hcm)
+        budget = hcm._EmbedBudget(60.0, logging.getLogger("kiro_crew.history"))
+        with caplog.at_level(logging.DEBUG, logger="kiro_crew.history"):
+            for _ in range(5):
+                # Outside measured(), as the semantic tier's write is: storage time
+                # feeds the stall check only and must not arm the deferral latch.
+                with budget.storage():
+                    manual_clock.advance(25.0)
+        assert budget.stalled
+        assert not budget.tripped, "the stall check changed when the pass defers"
+        records = self._budget_records(caplog)
+        assert [r.levelno for r in records] == [logging.WARNING], [
+            f"{r.levelname}: {r.getMessage()}" for r in records
+        ]
+        assert "stalling on a lock or the disk" in records[0].getMessage()
+
+    def test_both_tiers_time_the_store_write_for_the_stall_check(
+        self, tmp_path, monkeypatch, caplog, manual_clock
+    ) -> None:
+        """Each tier's write runs inside storage(); a fast embedder still embeds inline."""
+        from kiro_crew import history_consolidation_memory as hcm
+
+        manual_clock.install(monkeypatch, hcm)
+        store = self._store(tmp_path)
+        calls = []
+
+        def fast_embed(text):
+            index = len(calls)
+            calls.append(text)
+            vec = [0.0] * 8
+            vec[index % 8] = 1.0
+            return vec
+
+        store.embed_fn = fast_embed
+        store.set_embedding_dim(8)
+
+        def stalled(write):
+            def wrapper(*args, **kwargs):
+                manual_clock.advance(21.0)
+                return write(*args, **kwargs)
+
+            return wrapper
+
+        keys = [f"project.p{i}.status" for i in range(3)]
+        try:
+            monkeypatch.setattr(store, "set_semantic", stalled(store.set_semantic))
+            with caplog.at_level(logging.DEBUG, logger="kiro_crew.history"):
+                self._consolidator(store)._write_structured_memory(
+                    {
+                        "semantic": [
+                            {"key": k, "value": f"green {i}", "confidence": 0.9}
+                            for i, k in enumerate(keys)
+                        ]
+                    },
+                    "sess-1",
+                )
+            semantic = self._budget_records(caplog)
+            assert [r.levelno for r in semantic] == [logging.WARNING], [
+                f"{r.levelname}: {r.getMessage()}" for r in semantic
+            ]
+            assert all(
+                store.get_semantic(k)["embedding"] is not None for k in keys
+            ), "semantic storage time armed the deferral latch"
+
+            caplog.clear()
+            monkeypatch.setattr(store, "write_episodic", stalled(store.write_episodic))
+            with caplog.at_level(logging.DEBUG, logger="kiro_crew.history"):
+                self._consolidator(store)._write_structured_memory(
+                    {"episodic": self._episodes(3)}, "sess-2"
+                )
+            # The episodic write is charged to both checks, and storage() exits
+            # inside measured(): the stall warning first, then the routine trip.
+            episodic = self._budget_records(caplog)
+            assert [r.levelno for r in episodic] == [logging.WARNING, logging.INFO], [
+                f"{r.levelname}: {r.getMessage()}" for r in episodic
+            ]
         finally:
             store.close()
 
@@ -871,6 +998,7 @@ class TestConsolidationEmbedBreaker:
             return vec
 
         store.embed_fn = fast_embed
+        store.set_embedding_dim(8)
         try:
             self._consolidator(store)._write_structured_memory(
                 {"episodic": self._episodes(5)}, "sess-1"
@@ -930,11 +1058,8 @@ class TestConsolidationEmbedBreaker:
     ) -> None:
         """A row admitted without dedup must not displace one it never compared.
 
-        Deferring leaves the vector NULL, which skips the similarity dedup. On a
-        legacy V1 store at its episodic cap the insert would then tombstone the
-        lowest-importance row to make room for a possible paraphrase. The refusal
-        is the cheaper loss: the transcript is still on disk, the evicted row is
-        not.
+        A NULL vector skips dedup, so a V1 store at its episodic cap would evict a row
+        for a possible paraphrase. Refusing is cheaper: the transcript stays on disk.
         """
         from kiro_crew import history_consolidation
         from kiro_crew.vector_memory import VectorMemoryStore
@@ -1016,11 +1141,7 @@ class TestConsolidationEmbedBreaker:
 class TestConsolidationLessonScope:
     """Consolidation forwards a model-supplied ``repo_scope`` into the lesson write.
 
-    ``write_lesson`` has accepted ``repo_scope`` all along, but ``_save_lessons``
-    never passed it, so consolidation-written lessons could not be
-    project-scoped -- and since the context gate drops out-of-scope lessons
-    before ranking, the scope lever was unreachable for every consolidation
-    write. These tests pin the forwarding on both write paths.
+    Pinned on both write paths of ``_save_lessons``.
     """
 
     @staticmethod
@@ -1200,12 +1321,8 @@ class TestConsolidationLessonScope:
 class TestConsolidationLessonApplies:
     """Consolidation states the authored ``applies`` tier on both lesson write paths.
 
-    Every other write surface (``learn_add``, ``POST /api/lessons``) states the
-    tier; consolidation is the highest-volume writer, so without this its rows
-    all land unstated and are served as standing rules. The tier is untrusted
-    model output: the two literals round-trip, an omitted key lands unstated,
-    and a misspelling is logged and lands unstated rather than dropping the
-    correction.
+    Unstated rows are served as standing rules. The tier is untrusted model output: the
+    two literals round-trip, and an omitted or misspelled key (logged) lands unstated.
     """
 
     _consolidator = staticmethod(TestConsolidationLessonScope._consolidator)

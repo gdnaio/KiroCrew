@@ -1,9 +1,10 @@
 /**
  * Inbound webhooks — rail-and-detail surface for `POST /api/hooks/agent`.
  *
- * CAPTURED: Settings > Developer > Feature Previews shows a screenshot of this
- * page in its "See what it looks like" dialog. A visible change here makes that
- * picture stale — re-shoot with `scripts/capture-feature-previews.mjs`.
+ * The Advanced side of webhooks: tokens that start isolated runs, the contexts agents
+ * registered, and every recorded call. A token bound to a chat or a Bot is a connection
+ * and is managed in Settings > Webhooks (`pages/settings/WebhooksPanel.tsx`), so the
+ * rail leaves it out.
  *
  * Shape (Option C revised): a Webhooks plane whose rail contains only
  * first-class sources, plus an Activity plane for registered contexts and runs.
@@ -24,30 +25,33 @@
  * every call is refused with 503 before any auth work, while tokens and run
  * history are kept, so the Setup pane has THREE states, not two.
  */
+import { useOwnerOnlyAction } from '../hooks/sharedCrew/useOwnerOnlyAction'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Trans } from 'react-i18next'
 import {
-  AlertTriangle, Check, ChevronDown, ChevronRight, Circle, Clock, Copy, KeyRound,
+  AlertTriangle, Check, ChevronDown, ChevronRight, Circle, Clock, KeyRound,
   Minus, Play, Power, ShieldAlert, ShieldCheck, Trash2, Webhook, X, PanelLeftOpen,
 } from 'lucide-react'
 
 import { api } from '../api/client'
 import { exampleFor } from './webhooks/requestExamples'
 import type { ExampleMode } from './webhooks/requestExamples'
+import { targetName } from './webhooks/connectionText'
+import { CodeBlock, CopyButton, CopyField } from './webhooks/copyBlocks'
 import type {
   WebhookFreshness, WebhookOutcome, WebhookRunRecord,
   WebhookTestResult, WebhookTokenCreated, WebhookTokenEntry, WebhooksView,
 } from '../api/client'
 import AgentSelector, { type KiroCrewAgent } from '../components/AgentSelector'
-import ErrorNotice from '../components/ErrorNotice'
-import { copyToClipboard, copyCode } from '../utils/clipboard'
-import { useScrollEdges } from '../hooks/useScrollEdges'
+import ErrorNotice, { HiddenWhileWaiting } from '../components/ErrorNotice'
 import Tablist, { type TablistTab } from '../components/Tablist'
 import { TABS_RAIL_ROW_CLASS } from '../components/ui/tabsPill'
 import { Badge, Btn, Checkbox, IconButton, Input, PageHeader, SearchInput, Skeleton } from '../components/ui'
 import { useColumnResize, type CollapseConfig } from '../hooks/useColumnResize'
 import { useIsMobile } from '../hooks/useIsMobile'
 import { timeAgo } from '../utils/timeAgo'
+import { queryReadFailed } from '../utils/queryReadFailed'
 
 import { fmtBytes, fmtDateTime, fmtDuration, fmtNumber, fmtUnit } from '../i18n/format'
 import { i18nT } from '../i18n/t'
@@ -105,6 +109,10 @@ const OUTCOME: Record<WebhookOutcome, {
     label: () => i18nT('pages.webhooksPage.completed'), badge: 'ok', dot: 'bg-ok',
     blurb: () => i18nT('pages.webhooksPage.completed_blurb'),
   },
+  degraded: {
+    label: () => i18nT('pages.webhooksPage.degraded'), badge: 'warn', dot: 'bg-warn',
+    blurb: () => i18nT('pages.webhooksPage.degraded_blurb'),
+  },
   timeout: {
     label: () => i18nT('pages.webhooksPage.timed_out'), badge: 'warn', dot: 'bg-warn',
     blurb: () => i18nT('pages.webhooksPage.timed_out_blurb'),
@@ -125,6 +133,24 @@ const OUTCOME: Record<WebhookOutcome, {
     label: () => i18nT('pages.webhooksPage.disabled'), badge: 'muted', dot: 'bg-muted',
     blurb: () => i18nT('pages.webhooksPage.disabled_blurb'),
   },
+  delivered: {
+    label: () => i18nT('pages.webhooksPage.delivered'), badge: 'ok', dot: 'bg-ok',
+    blurb: () => i18nT('pages.webhooksPage.delivered_blurb'),
+  },
+  undelivered: {
+    label: () => i18nT('pages.webhooksPage.not_delivered'), badge: 'err', dot: 'bg-danger',
+    blurb: () => i18nT('pages.webhooksPage.undelivered_blurb'),
+  },
+}
+
+/** Nothing went wrong: a finished run, or a message a chat or Bot took. */
+function runSucceeded(run: WebhookRunRecord): boolean {
+  return run.outcome === 'completed' || run.outcome === 'delivered'
+}
+
+/** What a call goes by: its hook ID, else the name of the token it came on. */
+function runTitle(run: WebhookRunRecord | null | undefined): string {
+  return run?.hook_id ?? ((run?.token_id && run.name) || i18nT('pages.settings.webhooksPanel.unknown_sender'))
 }
 
 /* ── selection ─────────────────────────────────────────────────────────── */
@@ -179,12 +205,13 @@ function usedAgo(ts: number | null | undefined): string {
 function durationLabel(ms: number): string {
   if (!ms) return '—'
   if (ms < 1000) return fmtUnit(ms, 'millisecond')
-  if (ms < 60_000) {
+  // Round to whole seconds once, before the minute test and the split, so 59.6s
+  // reads `1m 0s` (not `60s`) and 119.6s reads `2m 0s` (not `1m 60s`).
+  const secs = Math.round(ms / 1000)
+  if (secs < 60) {
     return fmtUnit(ms / 1000, 'second', { maximumFractionDigits: ms < 10_000 ? 1 : 0 })
   }
-  return fmtDuration(
-    [[Math.floor(ms / 60_000), 'minute'], [Math.round((ms % 60_000) / 1000), 'second']],
-  )
+  return fmtDuration([[Math.floor(secs / 60), 'minute'], [secs % 60, 'second']])
 }
 
 function sizeLabel(chars: number): string {
@@ -266,46 +293,6 @@ function Kv({ rows }: { rows: [string, React.ReactNode][] }) {
         </div>
       ))}
     </dl>
-  )
-}
-
-function CopyField({ value, label, mask }: { value: string; label: string; mask?: boolean }) {
-  const [copied, setCopied] = useState(false)
-  const [attachEdges, edges, remeasure] = useScrollEdges<HTMLSpanElement>()
-  useEffect(() => { remeasure() }, [value, mask, remeasure])
-  const handleCopy = async () => {
-    if (await copyToClipboard(value)) {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    }
-  }
-  return (
-    <div className="flex items-center gap-2 bg-bg-elevated border border-border rounded-md pl-3 pr-1.5 py-1.5">
-      {/* Wrapper for the edge cues: the fades anchor to this non-scrolling
-          parent, not the scrolled span. from-bg-elevated matches the field. */}
-      <div className="relative flex-1 min-w-0">
-        <span ref={attachEdges} className={`block min-w-0 font-mono text-[12px] overflow-x-auto whitespace-nowrap scrollbar-none ${mask ? 'text-muted' : 'text-card-fg'}`}>
-          {value}
-        </span>
-        {edges.left && (
-          <div aria-hidden="true" data-testid="webhook-copyfield-cue-left" className="pointer-events-none absolute left-0 top-0 bottom-0 w-4 z-10 bg-gradient-to-r from-bg-elevated to-transparent" />
-        )}
-        {edges.right && (
-          <div aria-hidden="true" data-testid="webhook-copyfield-cue-right" className="pointer-events-none absolute right-0 top-0 bottom-0 w-4 z-10 bg-gradient-to-l from-bg-elevated to-transparent" />
-        )}
-      </div>
-      <IconButton aria-label={label} onClick={handleCopy} title={label}>
-        {copied ? <Check size={14} className="text-ok" /> : <Copy size={14} />}
-      </IconButton>
-    </div>
-  )
-}
-
-function CodeBlock({ code, label }: { code: string; label: string }) {
-  return (
-    <pre className="bg-bg-elevated border border-border rounded-md px-3 py-2.5 font-mono text-[12px] leading-relaxed text-card-fg overflow-x-auto" aria-label={label}>
-      {code}
-    </pre>
   )
 }
 
@@ -422,15 +409,6 @@ export default function WebhooksPage() {
   // once the banner closes, and the dismiss button sits next to the copy
   // buttons, so a single mis-click would destroy them.
   const [dismissArmed, setDismissArmed] = useState(false)
-  // Gates the copy-token / copy-signing-secret Btn confirmations below on the
-  // shared helper's returned boolean — CopyField above has its own per-field
-  // state, but these two are separate buttons for the same values.
-  const [tokenCopied, setTokenCopied] = useState(false)
-  const [signingCopied, setSigningCopied] = useState(false)
-  // Gates the two request-example copy buttons ('run' = the standalone request
-  // example, 'call' = the "call this hook" example) independently — they never
-  // show at the same time, but each has its own timer.
-  const [exampleCopied, setExampleCopied] = useState<'run' | 'call' | null>(null)
   // Two-step arm for turning the kill switch OFF. Turning it back ON is a single
   // click — that direction is not destructive.
   const [switchArmed, setSwitchArmed] = useState(false)
@@ -451,13 +429,14 @@ export default function WebhooksPage() {
     retry: false,
   })
   const view = data ?? EMPTY_VIEW
+  const tokens = useMemo(() => view.tokens.filter(t => !t.target), [view.tokens])
   const initialSourceSelected = useRef(false)
   useEffect(() => {
     if (isLoading || initialSourceSelected.current) return
     initialSourceSelected.current = true
-    const firstSource = view.tokens[0]
+    const firstSource = tokens[0]
     if (firstSource) setSelection({ kind: 'token', id: firstSource.id })
-  }, [isLoading, view.tokens])
+  }, [isLoading, tokens])
   const agentsQuery = useQuery<KiroCrewAgent[]>({
     queryKey: ['agents-installed'],
     queryFn: async () => {
@@ -469,6 +448,12 @@ export default function WebhooksPage() {
   const agents = agentsQuery.data ?? []
   // A roster that failed to LOAD must not look like an install with no agents,
   // so the failure is rendered at page level (below), with its own Retry.
+  // queryReadFailed, not `isError`: with no roster cached a Retry clears `error`
+  // and returns to pending, so a row keyed on `isError` alone would unmount its
+  // own Retry -- and the keyboard focus on it -- for the whole retry. The row
+  // stays mounted through the retry and shows a loading line in place of the
+  // error message while `error` is briefly cleared.
+  const rosterFailed = queryReadFailed(agentsQuery)
   const rosterError = agentsQuery.isError
     ? (agentsQuery.error instanceof Error ? agentsQuery.error.message : String(agentsQuery.error))
     : null
@@ -496,6 +481,7 @@ export default function WebhooksPage() {
   const live = switchOn && hasTokens
   const signatureWindow = view.limits.signature_window_seconds ?? 300
 
+  const switchHeld = useOwnerOnlyAction('webhooks.switch')
   const setSwitch = useMutation({
     mutationFn: (enabled: boolean) => Promise.resolve(api.setWebhooksEnabled?.(enabled)),
     onSuccess: () => {
@@ -551,8 +537,11 @@ export default function WebhooksPage() {
     onError: (e: Error) => setTestResult({ ok: false, status: 0, error: e.message }),
   })
 
-  const mutationError = createToken.error || updateToken.error || revokeToken.error
-    || deleteContext.error || setSwitch.error
+  // The banner reports the most recently started action only: a later action
+  // that succeeds clears an older failure, and a newer failure replaces it.
+  const latestMutation = [createToken, updateToken, revokeToken, deleteContext, setSwitch]
+    .reduce((a, m) => (m.submittedAt > a.submittedAt ? m : a))
+  const mutationError = latestMutation.error
   const mutationMessage = mutationError instanceof Error ? mutationError.message : null
 
   /* filter applies to every group at once */
@@ -560,7 +549,6 @@ export default function WebhooksPage() {
   const match = (...parts: (string | null | undefined)[]) =>
     !q || parts.some(p => (p || '').toLowerCase().includes(q))
 
-  const tokens = view.tokens
   const contexts = useMemo(
     () => view.contexts.filter(c => match(c.hook_id, c.session_key, c.freshness)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -573,7 +561,7 @@ export default function WebhooksPage() {
   )
 
   const selectedToken = selection.kind === 'token'
-    ? view.tokens.find(t => t.id === selection.id) ?? null : null
+    ? tokens.find(t => t.id === selection.id) ?? null : null
   const selectedContext = selection.kind === 'context'
     ? view.contexts.find(c => c.hook_id === selection.hookId) ?? null : null
   const selectedRun = selection.kind === 'run'
@@ -589,7 +577,7 @@ export default function WebhooksPage() {
 
   const leaf = pane === 'token' ? selectedToken?.label ?? i18nT('pages.webhooksPage.token')
     : pane === 'context' ? selectedContext?.hook_id ?? i18nT('pages.webhooksPage.context')
-      : pane === 'run' ? `${OUTCOME[selectedRun?.outcome ?? 'completed'].label()} · ${selectedRun?.hook_id ?? i18nT('pages.webhooksPage.unknown_caller')}`
+      : pane === 'run' ? `${OUTCOME[selectedRun?.outcome ?? 'completed'].label()} · ${runTitle(selectedRun)}`
         : plane === 'activity'
           ? i18nT('pages.artifactDetailPage.activity')
           : i18nT('pages.webhooksPage.let_an_outside_system_wake_up_your_agent')
@@ -598,7 +586,7 @@ export default function WebhooksPage() {
   // signed form rather than a snippet that would start failing with 401 the
   // moment a token exists.
   const defaultMode: ExampleMode =
-    view.tokens.length === 0 || view.tokens.some(t => t.require_signature) ? 'signed' : 'bearer'
+    tokens.length === 0 || tokens.some(t => t.require_signature) ? 'signed' : 'bearer'
   /* ── rail ── */
 
   const railBody = plane === 'sources'
@@ -607,7 +595,10 @@ export default function WebhooksPage() {
         {tokens.length === 0
           ? (
             <GroupEmpty>
-              {i18nT('pages.webhooksPage.no_tokens_yet_until_one_exists_every_inbound_cal')}
+              {view.tokens.length > 0
+                // The connections in Settings are tokens too, and they are answered.
+                ? i18nT('pages.webhooksPage.no_credential_yet')
+                : i18nT('pages.webhooksPage.no_tokens_yet_until_one_exists_every_inbound_cal')}
             </GroupEmpty>
           )
           : tokens.map(token => (
@@ -617,7 +608,7 @@ export default function WebhooksPage() {
               onClick={() => select({ kind: 'token', id: token.id })}
               dot={<Dot className={token.enabled !== false ? 'bg-ok' : 'bg-muted'} />}
               title={token.label}
-              subtitle={`${i18nT('pages.channelPage.agent')}: ${token.agent || '—'}`}
+              subtitle={i18nT('pages.webhooksPage.token_agent', { agent: token.agent || '—' })}
               age={usedAgo(token.last_used_at)}
               testId={`webhook-row-token-${token.id}`}
             />
@@ -669,8 +660,8 @@ export default function WebhooksPage() {
               active={pane === 'run' && selectedRun?.id === run.id}
               onClick={() => select({ kind: 'run', id: run.id })}
               dot={<Dot className={OUTCOME[run.outcome].dot} square />}
-              title={<span className="font-mono">{run.hook_id ?? i18nT('pages.webhooksPage.unknown_caller')}</span>}
-              subtitle={`${OUTCOME[run.outcome].label()}${run.outcome === 'completed' ? ` — ${durationLabel(run.duration_ms)} · ${sizeLabel(run.result_chars)}` : ''}`}
+              title={<span className="font-mono">{runTitle(run)}</span>}
+              subtitle={`${OUTCOME[run.outcome].label()}${run.outcome === 'completed' || run.outcome === 'degraded' ? ` — ${durationLabel(run.duration_ms)} · ${sizeLabel(run.result_chars)}` : ''}`}
               age={timeAgo(run.started_at)}
               testId={`webhook-row-run-${run.id}`}
             />
@@ -691,7 +682,7 @@ export default function WebhooksPage() {
         {switchOn ? (hasTokens ? i18nT('pages.webhooksPage.on') : i18nT('pages.webhooksPage.no_credential_yet')) : i18nT('pages.webhooksPage.off')}
       </Badge>
       <span className="ml-auto flex items-center gap-1.5 flex-wrap justify-end">
-        {switchOn
+        {switchHeld ? <span className="text-[12px] text-muted">{i18nT('sharedCrew.owner_only')}</span> : switchOn
           ? (switchArmed
             ? (
               <>
@@ -758,23 +749,13 @@ export default function WebhooksPage() {
           </div>
         )}
         <div className="flex items-center gap-2 flex-wrap">
-          <Btn onClick={async () => {
-            if (await copyToClipboard(revealed.token)) {
-              setTokenCopied(true)
-              setTimeout(() => setTokenCopied(false), 1500)
-            }
-          }}>
-            {tokenCopied ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {i18nT('pages.webhooksPage.copy_token')}
-          </Btn>
+          <CopyButton value={revealed.token} label={i18nT('pages.webhooksPage.copy_token')} />
           {revealed.signing_secret && (
-            <Btn data-testid="webhook-reveal-copy-signing" onClick={async () => {
-              if (await copyToClipboard(revealed.signing_secret ?? '')) {
-                setSigningCopied(true)
-                setTimeout(() => setSigningCopied(false), 1500)
-              }
-            }}>
-              {signingCopied ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {i18nT('pages.webhooksPage.copy_signing_secret')}
-            </Btn>
+            <CopyButton
+              value={revealed.signing_secret}
+              label={i18nT('pages.webhooksPage.copy_signing_secret')}
+              testId="webhook-reveal-copy-signing"
+            />
           )}
           {dismissArmed
             ? (
@@ -783,7 +764,7 @@ export default function WebhooksPage() {
                 onClick={() => { setRevealed(null); setDismissArmed(false) }}
                 data-testid="webhook-reveal-dismiss-confirm"
               >
-                <X size={13} /> {i18nT('pages.webhooksPage.confirm_hide')} {i18nT('pages.webhooksPage.permanently')}
+                <X size={13} /> {i18nT('pages.webhooksPage.confirm_hide_permanently')}
               </Btn>
             )
             : (
@@ -864,7 +845,7 @@ export default function WebhooksPage() {
           <div className="min-w-0">
             <div className="text-[14px] font-semibold text-text-strong truncate">{selectedToken.label}</div>
             <div className="text-[12px] text-muted truncate">
-              {i18nT('pages.channelPage.agent')}: {selectedToken.agent || '—'}
+              {i18nT('pages.webhooksPage.token_agent', { agent: selectedToken.agent || '—' })}
             </div>
           </div>
           <Badge variant={selectedToken.enabled !== false ? 'ok' : 'muted'} className="ml-auto shrink-0">
@@ -915,7 +896,7 @@ export default function WebhooksPage() {
                   agents={agents}
                   defaultAgent={selectedToken.agent
                     ? agents[0]?.name ?? ''
-                    : i18nT('apps.meetings.taskSidebar.unassigned')}
+                    : i18nT('pages.webhooksPage.unassigned')}
                   value={selectedToken.agent}
                   onChange={agent => updateToken.mutate({ id: selectedToken.id, patch: { agent } })}
                 />
@@ -955,19 +936,14 @@ export default function WebhooksPage() {
         collapsible
         defaultCollapsed
         right={(
-          <Btn onClick={async () => {
-            const ok = await copyCode(exampleFor(
+          <CopyButton
+            code
+            label={i18nT('pages.webhooksPage.copy')}
+            value={exampleFor(
               selectedToken.require_signature ? 'signed' : 'bearer',
               view.url, 'hook:my-job', i18nT('pages.webhooksPage.job_finished_3_findings'), signatureWindow,
-            ))
-            if (ok) {
-              setExampleCopied('run')
-              setTimeout(() => setExampleCopied(null), 1500)
-            }
-          }}
-          >
-            {exampleCopied === 'run' ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {i18nT('pages.webhooksPage.copy')}
-          </Btn>
+            )}
+          />
         )}
       >
         <CodeBlock
@@ -1036,7 +1012,7 @@ export default function WebhooksPage() {
           {FRESHNESS[selectedContext.freshness].label()}
         </Badge>}
       >
-        {FRESHNESS[selectedContext.freshness].effect()} {i18nT('pages.webhooksPage.context_goes_stale_after_1_hour_and_expires_afte')}
+        {i18nT('pages.webhooksPage.context_freshness_note', { effect: FRESHNESS[selectedContext.freshness].effect() })}
       </Banner>
 
       <Section
@@ -1045,6 +1021,7 @@ export default function WebhooksPage() {
           <Btn
             danger
             data-testid="webhook-delete-context"
+            onKeyDown={ignoreHeldActivation}
             onClick={() => (confirmDelete === selectedContext.hook_id
               ? deleteContext.mutate(selectedContext.hook_id)
               : setConfirmDelete(selectedContext.hook_id))}
@@ -1066,7 +1043,7 @@ export default function WebhooksPage() {
               <span className="text-muted">{FRESHNESS[selectedContext.freshness].effect()}</span>
             </span>
           )],
-          [i18nT('pages.webhooksPage.stored_size'), `${fmtNumber(selectedContext.context_chars)} chars`],
+          [i18nT('pages.webhooksPage.stored_size'), i18nT('pages.webhooksPage.stored_chars', { count: selectedContext.context_chars, n: fmtNumber(selectedContext.context_chars) })],
         ]}
         />
         {confirmDelete === selectedContext.hook_id && (
@@ -1078,7 +1055,7 @@ export default function WebhooksPage() {
 
       <Section
         title={i18nT('pages.webhooksPage.stored_context_summary')}
-        right={<Badge variant="muted">{fmtNumber(selectedContext.context_chars)} {i18nT('pages.webhooksPage.chars')}</Badge>}
+        right={<Badge variant="muted">{i18nT('pages.webhooksPage.stored_chars', { count: selectedContext.context_chars, n: fmtNumber(selectedContext.context_chars) })}</Badge>}
       >
         {selectedContext.context_summary
           ? (
@@ -1091,7 +1068,7 @@ export default function WebhooksPage() {
           )
           : <div className="text-[13px] text-muted">{i18nT('pages.webhooksPage.no_summary_stored_for_this_hook')}</div>}
         <Hint>
-          {i18nT('pages.webhooksPage.written_by_the')} <code className="font-mono">{i18nT('pages.webhooksPage.register_hook')}</code> {i18nT('pages.webhooksPage.tool_the_agent_reads_it_before_the_inbound_messa')}
+          <Trans i18nKey="pages.webhooksPage.context_written_by_tool" components={{ tool: <code className="font-mono">{i18nT('pages.webhooksPage.register_hook')}</code> }} />
         </Hint>
       </Section>
 
@@ -1106,18 +1083,13 @@ export default function WebhooksPage() {
       <Section
         title={i18nT('pages.webhooksPage.call_this_hook')}
         right={(
-          <Btn onClick={async () => {
-            const ok = await copyCode(exampleFor(
+          <CopyButton
+            code
+            label={i18nT('pages.webhooksPage.copy')}
+            value={exampleFor(
               defaultMode, view.url, selectedContext.session_key, i18nT('pages.webhooksPage.status_update'), signatureWindow,
-            ))
-            if (ok) {
-              setExampleCopied('call')
-              setTimeout(() => setExampleCopied(null), 1500)
-            }
-          }}
-          >
-            {exampleCopied === 'call' ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {i18nT('pages.webhooksPage.copy')}
-          </Btn>
+            )}
+          />
         )}
       >
         <CodeBlock
@@ -1135,14 +1107,29 @@ export default function WebhooksPage() {
     </>
   )
 
+  // A degraded run's detail is "<missing servers> | <delivery>" (hooks.py joins
+  // them once, last). Split it once: the notice names the servers, the
+  // Delivered to row keeps the delivery, and neither shows the other's part.
+  const degradedSplit = selectedRun?.outcome === 'degraded' && selectedRun.detail
+    ? (() => {
+        const at = selectedRun.detail.lastIndexOf(' | ')
+        return at < 0
+          ? { missing: selectedRun.detail, delivery: '' }
+          : { missing: selectedRun.detail.slice(0, at), delivery: selectedRun.detail.slice(at + 3) }
+      })()
+    : null
+
+  const deliveredTo = view.tokens.find(t => t.id === selectedRun?.token_id)?.target
   const runPane = selectedRun && (
     <>
       <Banner
-        tone={selectedRun.outcome === 'completed' ? 'ok'
-          : selectedRun.outcome === 'timeout' ? 'warn' : 'danger'}
-        icon={selectedRun.outcome === 'completed'
+        tone={runSucceeded(selectedRun) ? 'ok'
+          : selectedRun.outcome === 'timeout' || selectedRun.outcome === 'degraded' ? 'warn'
+            : 'danger'}
+        icon={runSucceeded(selectedRun)
           ? <Check size={16} className="text-ok" />
-          : <AlertTriangle size={16} className={selectedRun.outcome === 'timeout' ? 'text-warn' : 'text-danger'} />}
+          : <AlertTriangle size={16} className={selectedRun.outcome === 'timeout' || selectedRun.outcome === 'degraded'
+            ? 'text-warn' : 'text-danger'} />}
         title={`${OUTCOME[selectedRun.outcome].label()} · ${timeAgo(selectedRun.started_at)}`}
         right={<Badge variant={OUTCOME[selectedRun.outcome].badge}>
           {OUTCOME[selectedRun.outcome].label()}
@@ -1155,7 +1142,7 @@ export default function WebhooksPage() {
         <Kv rows={[
           [i18nT('pages.webhooksPage.hook_id'), selectedRun.hook_id
             ? <code key="h" className="font-mono">{selectedRun.hook_id}</code>
-            : <span key="h" className="text-muted">{i18nT('pages.webhooksPage.unknown_the_call_never_authenticated')}</span>],
+            : <span key="h" className="text-muted">{selectedRun.token_id ? '—' : i18nT('pages.webhooksPage.unknown_the_call_never_authenticated')}</span>],
           [i18nT('pages.webhooksPage.session_key'), selectedRun.session_key
             ? <code key="s" className="font-mono">{selectedRun.session_key}</code>
             : <span key="s" className="text-muted">—</span>],
@@ -1167,8 +1154,11 @@ export default function WebhooksPage() {
           // EITHER destination succeeded. Naming both here claimed a Slack DM
           // had gone out on runs where only the dashboard notification landed.
           // `detail` carries the exact set ("Delivered to ..."), so show that.
-          [i18nT('pages.webhooksPage.delivered_to'), selectedRun.delivered
-            ? (selectedRun.detail || i18nT('pages.webhooksPage.dashboard_notification_slack_dm'))
+          [i18nT('pages.webhooksPage.delivered_to'), selectedRun.outcome === 'delivered'
+            ? ((deliveredTo && targetName(deliveredTo)) || selectedRun.session_key)
+            : selectedRun.delivered
+            ? ((degradedSplit ? degradedSplit.delivery : selectedRun.detail)
+              || i18nT('pages.webhooksPage.dashboard_notification_slack_dm'))
             : <span key="d" className="text-muted">{i18nT('pages.webhooksPage.not_delivered')}</span>],
           [i18nT('pages.webhooksPage.authorized_by'), selectedRun.token_id
             ? (
@@ -1186,12 +1176,18 @@ export default function WebhooksPage() {
         />
       </Section>
 
-      {selectedRun.outcome !== 'completed' && (
-        <Section title={i18nT('pages.webhooksPage.failure_detail')}>
+      {/* A degraded run's detail names the server it went without, so it gets
+          this notice too, under a title that says so: one fixed place for the
+          name whether or not anything was delivered. */}
+      {!runSucceeded(selectedRun) && (
+        <Section title={selectedRun.outcome === 'degraded'
+          ? i18nT('pages.webhooksPage.missing_servers')
+          : i18nT('pages.webhooksPage.failure_detail')}>
           {/* Hand-off while the new-source draft is empty: the run itself is
               history and cannot be lost, see hasSourceDraft. */}
           <ErrorNotice
-            message={selectedRun.detail || OUTCOME[selectedRun.outcome].blurb()}
+            message={(degradedSplit ? degradedSplit.missing : selectedRun.detail)
+              || OUTCOME[selectedRun.outcome].blurb()}
             askAgent={!hasSourceDraft}
             testId="webhook-run-failure"
           />
@@ -1230,14 +1226,14 @@ export default function WebhooksPage() {
           )
           : undefined}
       />
-      <div className={TABS_RAIL_ROW_CLASS}>
+      <div className={`${TABS_RAIL_ROW_CLASS} pl-rail-offset-0 pr-rail-offset-0`}>
       <Tablist
-        tabs={buildWebhooksPlanes(view.tokens.length, view.contexts.length + view.runs.length)}
+        tabs={buildWebhooksPlanes(tokens.length, view.contexts.length + view.runs.length)}
         value={plane}
         onChange={next => {
           setPlane(next)
           if (next === 'sources') {
-            setSelection(view.tokens[0] ? { kind: 'token', id: view.tokens[0].id } : SETUP)
+            setSelection(tokens[0] ? { kind: 'token', id: tokens[0].id } : SETUP)
           } else if (view.runs[0]) {
             setSelection({ kind: 'run', id: view.runs[0].id })
           } else if (view.contexts[0]) {
@@ -1341,7 +1337,7 @@ export default function WebhooksPage() {
         />
       )}
 
-      <main className={`flex-1 min-w-0 min-h-0 flex-col bg-bg ${mobileRailOpen ? 'hidden' : 'flex'}`}>
+      <div className={`flex-1 min-w-0 min-h-0 flex-col bg-bg ${mobileRailOpen ? 'hidden' : 'flex'}`}>
         <div className="h-[46px] shrink-0 flex items-center gap-2 px-4 border-b border-border bg-bg-accent">
           {/* Just the selected entity. PageHeader carries "Webhooks" directly
               above this bar, so a "Webhooks /" prefix here printed the word
@@ -1365,27 +1361,38 @@ export default function WebhooksPage() {
                   message={loadError}
                   askAgent={!hasSourceDraft}
                 />
-                <Btn onClick={reload} className="shrink-0">{i18nT('pages.webhooksPage.retry')}</Btn>
+                <HiddenWhileWaiting message={loadError}><Btn onClick={reload} className="shrink-0">{i18nT('pages.webhooksPage.retry')}</Btn></HiddenWhileWaiting>
               </div>
               <p className="text-[12px] text-muted">
                 {i18nT('pages.webhooksPage.reference_below_still_describes_the_endpoint')}
               </p>
             </div>
           )}
-          {rosterError && (
+          {rosterFailed && (
             <div className="flex items-start gap-2.5 px-4 py-3 border-b border-border" data-testid="webhooks-roster-error">
               {/* Hand-off only while the new-source draft is empty (hasSourceDraft):
                   the destination-agent picker below is part of that draft. Retry
                   stays a sibling — retry and hand-off are different next steps. */}
-              <ErrorNotice
-                className="flex-1"
-                title={i18nT('components.agentSelector.roster_load_failed')}
-                message={rosterError}
-                askAgent={!hasSourceDraft}
-              />
-              <Btn onClick={() => { void agentsQuery.refetch() }} disabled={agentsQuery.isFetching} className="shrink-0">
-                {i18nT('pages.webhooksPage.retry')}
-              </Btn>
+              {/* The error text is briefly cleared while a retry reads (ErrorNotice
+                  renders nothing without a message), so show a loading line in its
+                  place rather than leaving the Retry alone with no context. */}
+              {rosterError ? (
+                <ErrorNotice
+                  className="flex-1"
+                  title={i18nT('components.agentSelector.roster_load_failed')}
+                  message={rosterError}
+                  askAgent={!hasSourceDraft}
+                />
+              ) : (
+                <p role="status" className="flex-1 text-[13px] text-muted">{i18nT('components.agentSelector.retrying')}</p>
+              )}
+              {/* busy, not native `disabled`: a disabled button leaves the tab
+                  order, dropping a keyboard user to the page body for the retry. */}
+              <HiddenWhileWaiting message={rosterError}>
+                <Btn busy={agentsQuery.isFetching} onClick={() => { void agentsQuery.refetch() }} className="shrink-0">
+                  {i18nT('pages.webhooksPage.retry')}
+                </Btn>
+              </HiddenWhileWaiting>
             </div>
           )}
           {mutationMessage && (
@@ -1411,7 +1418,7 @@ export default function WebhooksPage() {
                   title={i18nT('pages.webhooksPage.test_request_accepted_http', { status: testResult.status })}
                   right={<Btn onClick={() => setTestResult(null)}><X size={13} /> {i18nT('pages.webhooksPage.dismiss')}</Btn>}
                 >
-                  {i18nT('pages.webhooksPage.session')} <code className="font-mono">{testResult.session_key}</code> {i18nT('pages.webhooksPage.started_the_agent_s_answer_arrives_in_notificati')}
+                  <Trans i18nKey="pages.webhooksPage.test_session_started" components={{ session: <code className="font-mono">{testResult.session_key}</code> }} />
                 </Banner>
               )
               : (
@@ -1439,7 +1446,7 @@ export default function WebhooksPage() {
                 ? contextPane
                 : pane === 'run' ? runPane : activityEmptyPane}
         </div>
-      </main>
+      </div>
       </div>
     </div>
   )
@@ -1467,6 +1474,14 @@ function SigningBadge({ required, tokenId }: { required: boolean; tokenId: strin
   )
 }
 
+/** A two-step destructive button arms in place, so the key that armed it is
+ *  still on it. A held Enter or Space repeats, and each repeat clicks a
+ *  focused button, which would confirm with no second press. Ignore repeats;
+ *  a fresh press still works. */
+function ignoreHeldActivation(e: React.KeyboardEvent) {
+  if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault()
+}
+
 /** Picks which form the shared request example is shown in. Static labels, no
  *  motion — the snippet below it is what changes. */
 function RevokeButton({ token, confirming, onArm, onConfirm, onCancel }: {
@@ -1476,6 +1491,14 @@ function RevokeButton({ token, confirming, onArm, onConfirm, onCancel }: {
   onConfirm: () => void
   onCancel: () => void
 }) {
+  // Keep unmounts itself, which would drop focus to the page: hand it back to
+  // Revoke, only after a Keep press so nothing is stolen on render.
+  const revokeRef = useRef<HTMLButtonElement>(null)
+  const keptRef = useRef(false)
+  useEffect(() => {
+    if (!confirming && keptRef.current) revokeRef.current?.focus()
+    keptRef.current = false
+  }, [confirming])
   if (token.legacy) {
     return (
       <span className="text-[12px] text-muted">
@@ -1489,13 +1512,15 @@ function RevokeButton({ token, confirming, onArm, onConfirm, onCancel }: {
         <span className="w-full text-right text-[12px] text-muted">{i18nT('pages.webhooksPage.calls_using_it_start_failing_with_401')}</span>
       )}
       <Btn
+        ref={revokeRef}
         danger
         data-testid={`webhook-revoke-${token.id}`}
         onClick={() => (confirming ? onConfirm() : onArm())}
+        onKeyDown={ignoreHeldActivation}
       >
         <Trash2 size={13} /> {confirming ? i18nT('pages.webhooksPage.confirm_revoke') : i18nT('pages.webhooksPage.revoke')}
       </Btn>
-      {confirming && <Btn onClick={onCancel}>{i18nT('pages.webhooksPage.keep')}</Btn>}
+      {confirming && <Btn onClick={() => { keptRef.current = true; onCancel() }}>{i18nT('pages.webhooksPage.keep')}</Btn>}
     </span>
   )
 }
@@ -1507,6 +1532,8 @@ function TokenLink({ tokenId, tokens, onSelect }: {
 }) {
   const token = tokens.find(t => t.id === tokenId)
   if (!token) return <span className="text-muted">{tokenId} {i18nT('pages.webhooksPage.revoked')}</span>
+  // A connection has no row here to open: Settings > Webhooks manages it.
+  if (token.target) return <span>{token.label}</span>
   return (
     <button type="button" className="text-accent hover:underline" onClick={() => onSelect(token.id)}>
       {token.label}
@@ -1536,13 +1563,13 @@ function RunList({ runs, empty, onSelect }: {
           <span className="flex-1 min-w-0">
             <span className="flex items-center gap-2 flex-wrap">
               <Badge variant={OUTCOME[r.outcome].badge}>{OUTCOME[r.outcome].label()}</Badge>
-              <span className="text-[13px] text-text-strong truncate">{r.name || r.hook_id || i18nT('pages.webhooksPage.unknown_caller')}</span>
+              <span className="text-[13px] text-text-strong truncate">{r.name || r.hook_id || i18nT('pages.settings.webhooksPanel.unknown_sender')}</span>
               <span className="ml-auto text-[11px] text-muted-strong">{timeAgo(r.started_at)}</span>
             </span>
             <span className="flex gap-3.5 mt-1 text-[11px] text-muted-strong font-mono">
               <span>{durationLabel(r.duration_ms)}</span>
               <span>{sizeLabel(r.result_chars)}</span>
-              <span>{r.delivered ? 'delivered' : i18nT('pages.webhooksPage.not_delivered')}</span>
+              <span>{r.delivered ? i18nT('pages.webhooksPage.delivered') : i18nT('pages.webhooksPage.not_delivered')}</span>
             </span>
           </span>
         </button>

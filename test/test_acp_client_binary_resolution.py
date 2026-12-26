@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from acp_client_helpers import _native_projection_for_fake_processes  # noqa: F401 - fixture
 from acp_client_helpers import _pin_the_installed_kiro_cli_version  # noqa: F401 - fixture
+from acp_client_helpers import _windows_cleanup_admission_passes_through  # noqa: F401
 from acp_client_helpers import _POSIX_EXEC_PATHS_ONLY, _stop_stderr_drain
 from spawn_test_helpers import strip_spawn_shim
 
@@ -20,6 +21,15 @@ from kiro_crew.acp.client import (
     _resolve_vendored_claude_acp,
     _vendored_acp_roots,
 )
+from kiro_crew.acp.transport_errors import AcpError
+from kiro_crew.agent_sdk.backends import (
+    ACP_BACKEND_COPILOT,
+    ACP_BACKEND_GOOSE,
+    ACP_BACKEND_OPENCODE,
+    ACP_BACKEND_STRANDS,
+)
+from kiro_crew.agent_sdk.drivers.acp_vocab import is_user_worded_failure
+from kiro_crew.testing.ids import UNALLOCATABLE_PID
 
 
 class TestVendoredClaudeAcp:
@@ -68,8 +78,8 @@ class TestVendoredClaudeAcp:
         assert _resolve_vendored_claude_acp(pkg_dir=pkg_dir) is None
 
     def test_skips_incomplete_copy_missing_deps(self, tmp_path, monkeypatch):
-        # Regression: an entry script whose dependency Node could not import must
-        # be rejected (it would crash with ERR_MODULE_NOT_FOUND @agentclientprotocol/sdk),
+        # An entry script whose dependency Node cannot import must be
+        # rejected (it would crash with ERR_MODULE_NOT_FOUND @agentclientprotocol/sdk),
         # falling through to a complete copy under KIROCREW_PROJECT_DIR.
         pkg_dir = tmp_path / "site-packages" / "kiro_crew"
         pkg_dir.mkdir(parents=True)
@@ -91,6 +101,13 @@ class TestVendoredClaudeAcp:
 
 
 class TestResolveClaudeAcpBin:
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, _floor_monkeypatch):
+        # These tests fake the home; a host MISE_DATA_DIR (a gateway child gets
+        # one from env.activate_mise) would point the lookup at the real installs.
+        _floor_monkeypatch.delenv("MISE_DATA_DIR", raising=False)
+        _floor_monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+
     def test_env_override_wins(self, tmp_path, monkeypatch):
         from kiro_crew.acp import client as client_mod
         from kiro_crew.acp.client import _resolve_claude_acp_bin
@@ -103,6 +120,20 @@ class TestResolveClaudeAcpBin:
         argv, _search_path = _resolve_claude_acp_bin()
         assert argv is not None
         assert str(bin_path) in argv
+
+    @_POSIX_EXEC_PATHS_ONLY
+    def test_a_relative_override_resolves_to_an_absolute_path(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import client as client_mod
+
+        bin_path = tmp_path / "my-adapter"
+        bin_path.write_text("#!/bin/sh\nexit 0\n")
+        bin_path.chmod(0o755)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CLAUDE_AGENT_ACP_BIN", "my-adapter")
+        monkeypatch.setattr(client_mod, "_mise_which", lambda tool: None)
+        argv, _search_path = client_mod._resolve_claude_acp_bin()
+        assert argv is not None and len(argv) == 1
+        assert os.path.isabs(argv[0]) and os.path.samefile(argv[0], bin_path)
 
     @_POSIX_EXEC_PATHS_ONLY
     def test_path_lookup(self, tmp_path, monkeypatch):
@@ -248,6 +279,240 @@ class TestResolveClaudeAcpBin:
         assert argv is None
         assert search_path == client_mod.augmented_path(os.environ.get("PATH", ""))
 
+    def test_shim_next_to_another_package_is_left_alone(self, tmp_path, monkeypatch):
+        """Only the shim npm wrote for the named bin is mapped to its target."""
+        from kiro_crew.acp import launch as launch_mod
+
+        shim = tmp_path / "claude-agent-acp.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        assert (
+            launch_mod._npm_windows_shim_target(
+                str(shim), "claude-agent-acp", _CLAUDE_ACP_PKG_ENTRY
+            )
+            is None
+        )
+        other = tmp_path / "codex-acp.cmd"
+        other.write_text("@echo off\n", encoding="utf-8")
+        entry = tmp_path / "node_modules" / _CLAUDE_ACP_PKG_ENTRY
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// adapter\n", encoding="utf-8")
+        assert (
+            launch_mod._npm_windows_shim_target(
+                str(other), "claude-agent-acp", _CLAUDE_ACP_PKG_ENTRY
+            )
+            is None
+        )
+        assert launch_mod._npm_windows_shim_target(
+            str(shim), "claude-agent-acp", _CLAUDE_ACP_PKG_ENTRY
+        ) == str(entry)
+
+    @staticmethod
+    def _windows_npm_adapter(
+        tmp_path: Path, monkeypatch, launcher: str, nodes: dict[str, Path]
+    ) -> tuple[Path, Path]:
+        """``npm i -g`` of the adapter on Windows: *launcher* beside the package, on PATH.
+
+        *nodes* holds the ``node`` PATH answers. Every other rung is silent.
+        """
+        from kiro_crew.acp import client as client_mod
+
+        prefix = tmp_path / "npm"
+        prefix.mkdir()
+        shim = prefix / launcher
+        shim.write_text("@echo off\n", encoding="utf-8")
+        entry = prefix / "node_modules" / _CLAUDE_ACP_PKG_ENTRY
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// adapter\n", encoding="utf-8")
+        for node in nodes.values():
+            node.parent.mkdir(parents=True, exist_ok=True)
+            node.write_bytes(b"MZ")
+        on_path = {"claude-agent-acp": shim, **nodes}
+        monkeypatch.delenv("CLAUDE_AGENT_ACP_BIN", raising=False)
+        monkeypatch.delenv("KIROCREW_PROJECT_DIR", raising=False)
+        monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "no-mise"))
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(
+            client_mod.platform_compat,
+            "is_executable_file",
+            lambda p, **_kw: Path(p).is_file() and Path(p).suffix in (".cmd", ".bat", ".exe"),
+        )
+        monkeypatch.setattr(client_mod, "_mise_which", lambda tool: None)
+        monkeypatch.setattr(
+            client_mod.shutil,
+            "which",
+            lambda name, path=None: str(on_path[name]) if name in on_path else None,
+        )
+        return shim, entry
+
+    @pytest.mark.parametrize(
+        "node_dir", ["nodejs", "npm"], ids=["node-on-path", "node-exe-beside-the-shim"]
+    )
+    def test_windows_npm_cmd_shim_is_run_as_its_script_under_node(
+        self, tmp_path, monkeypatch, node_dir
+    ):
+        """No batch file runs between Crew and the adapter: the spawn gets ``[node, script]``.
+
+        The ``node.exe`` npm put beside the shim wins, as the shim itself picks it.
+        """
+        from kiro_crew.acp import client as client_mod
+
+        path_node = tmp_path / "nodejs" / "node.exe"
+        _shim, entry = self._windows_npm_adapter(
+            tmp_path, monkeypatch, "claude-agent-acp.cmd", {"node": path_node}
+        )
+        node = tmp_path / node_dir / "node.exe"
+        node.write_bytes(b"MZ")
+        argv, _search_path = client_mod._resolve_claude_acp_bin()
+        assert argv == [str(node), str(entry.resolve())]
+
+    def test_windows_npm_cmd_shim_with_no_node_is_not_returned(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import client as client_mod
+
+        self._windows_npm_adapter(tmp_path, monkeypatch, "claude-agent-acp.cmd", {})
+        argv, _search_path = client_mod._resolve_claude_acp_bin()
+        assert argv is None
+
+    def test_a_launcher_that_is_not_a_batch_file_runs_as_is(self, tmp_path, monkeypatch):
+        """Only a batch shim is unwrapped: an ``.exe`` beside the package is the program."""
+        from kiro_crew.acp import client as client_mod
+
+        launcher, _entry = self._windows_npm_adapter(
+            tmp_path, monkeypatch, "claude-agent-acp.exe", {"node": tmp_path / "n" / "node.exe"}
+        )
+        argv, _search_path = client_mod._resolve_claude_acp_bin()
+        assert argv == [os.path.realpath(launcher)]
+
+
+class TestSelfServedCommand:
+    """``self_served_command`` maps only an npm ``.cmd`` shim on Windows."""
+
+    @staticmethod
+    def _shim(tmp_path, entry: str) -> tuple[Path, Path]:
+        target = tmp_path / "node_modules" / entry
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        shim = tmp_path / "opencode.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        return shim, target
+
+    @staticmethod
+    def _search(monkeypatch, *folders: Path) -> None:
+        """Crew's own PATH lookup answers *folders*, so no real Node on this machine counts,
+        with the Windows suffix list pinned, so the host's own ``PATHEXT`` decides nothing."""
+        from kiro_crew import env as env_mod
+
+        joined = os.pathsep.join(str(folder) for folder in folders)
+        monkeypatch.setattr(env_mod, "augmented_path", lambda *_a, **_kw: joined)
+        # Windows ``which`` tries ``node.exe`` only when PATHEXT lists ``.EXE``; ``.CMD``
+        # stays so a ``which("node")`` regression would find the node.cmd fixture.
+        monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+
+    @staticmethod
+    def _empty_cwd(monkeypatch, tmp_path) -> None:
+        """On Windows ``shutil.which`` also searches the working directory, so run
+        from an empty one: a ``node.exe`` where pytest started must not answer."""
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+
+    @staticmethod
+    def _file(path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"MZ")
+        path.chmod(0o755)
+        return path
+
+    def test_off_windows_the_binary_is_kept(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode.exe")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", False)
+        assert launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim), {}) == [str(shim)]
+
+    def test_an_older_script_entry_runs_with_the_node_on_path(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        node = self._file(tmp_path / "nodejs" / "node.exe")
+        self._empty_cwd(monkeypatch, tmp_path)
+        self._search(monkeypatch, tmp_path / "empty", node.parent)
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        assert launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim), {}) == [
+            str(node),
+            str(target.resolve()),
+        ]
+
+    def test_a_relative_folder_s_node_is_handed_over_absolute(self, tmp_path, monkeypatch):
+        # The launcher runs in the project folder, where a relative path names another file.
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        node = self._file(tmp_path / "gateway" / "rel" / "node.exe")
+        monkeypatch.chdir(tmp_path / "gateway")
+        self._search(monkeypatch, Path("rel"))
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        argv = launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim), {})
+        assert argv[0] == str(node)
+        assert os.path.isabs(argv[0])
+
+    def test_a_script_entry_with_no_node_is_refused_not_run_as_the_shim(
+        self, tmp_path, monkeypatch
+    ):
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        self._empty_cwd(monkeypatch, tmp_path)
+        self._search(monkeypatch, tmp_path / "empty")
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        with pytest.raises(
+            AcpError, match=r"^opencode needs Node\.js, but no node\.exe was found\. Install"
+        ) as raised:
+            launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim), {})
+        exc = raised.value
+        assert exc.user_worded is True
+        assert exc.transient is False
+        assert is_user_worded_failure(exc)
+        assert str(shim) not in str(exc)
+
+    def test_a_node_cmd_on_path_is_refused_not_run_as_the_node(self, tmp_path, monkeypatch):
+        # A batch ``node.cmd`` still starts through cmd.exe, which drops a UNC work dir.
+        from kiro_crew.acp import launch as launch_mod
+
+        shim, _target = self._shim(tmp_path, "opencode-ai/bin/opencode")
+        node_cmd = self._file(tmp_path / "nodejs" / "node.cmd")
+        self._empty_cwd(monkeypatch, tmp_path)
+        self._search(monkeypatch, node_cmd.parent)
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        with pytest.raises(AcpError, match=r"no node\.exe was found"):
+            launch_mod.self_served_command(ACP_BACKEND_OPENCODE, str(shim), {})
+
+    def test_a_row_without_npm_entries_keeps_the_shim(self, tmp_path, monkeypatch):
+        from kiro_crew.acp import launch as launch_mod
+
+        monkeypatch.setattr(launch_mod.platform_compat, "IS_WINDOWS", True)
+        shim = tmp_path / "goose.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        assert launch_mod.self_served_command(ACP_BACKEND_GOOSE, str(shim), {}) == [str(shim)]
+
+    def test_every_npm_harness_started_on_windows_names_what_its_launcher_runs(self):
+        # A harness that native Windows starts and npm installs runs the file its
+        # ``.cmd`` launcher would start; a row with no entries keeps the launcher.
+        from kiro_crew.agent_sdk.backends_launch import ACP_BACKEND_LAUNCH
+        from kiro_crew.agent_sdk.tool_gate import WINDOWS_MASK_STATE_FOLDERS
+
+        npm_rows = {
+            backend: ACP_BACKEND_LAUNCH[backend]
+            for backend in WINDOWS_MASK_STATE_FOLDERS
+            if backend in ACP_BACKEND_LAUNCH
+            and ACP_BACKEND_LAUNCH[backend].install_command.startswith("npm i -g ")
+        }
+        assert {ACP_BACKEND_COPILOT, ACP_BACKEND_OPENCODE} <= set(npm_rows)
+        # Strands keeps its launcher: on Windows it lets the launcher pick its Node
+        # (``pi_node.choose_pi_node``).
+        assert sorted(b for b, row in npm_rows.items() if not row.npm_bin_entries) == [
+            ACP_BACKEND_STRANDS
+        ]
+
 
 class TestResolveClaudeCodeExecutable:
     def test_env_override_wins(self, tmp_path, monkeypatch):
@@ -290,6 +555,34 @@ class TestResolveClaudeCodeExecutable:
         )
         assert client_mod._resolve_claude_code_executable() == "/srv/u/.toolbox/bin/claude"
 
+    @_POSIX_EXEC_PATHS_ONLY
+    def test_windows_toolbox_claude_off_the_inherited_path_is_found(self, monkeypatch, tmp_path):
+        """A Toolbox install on Windows lands in ``%LOCALAPPDATA%\\Toolbox\\bin``.
+
+        The gateway's own PATH may not hold that dir, and the Agent Harness
+        probe must still find the ``claude`` there.
+        """
+        from kiro_crew import env as env_mod
+        from kiro_crew.acp import client as client_mod
+
+        bin_dir = tmp_path / "Local" / "Toolbox" / "bin"
+        bin_dir.mkdir(parents=True)
+        claude = bin_dir / "claude"
+        claude.write_text("#!/bin/sh\n")
+        claude.chmod(0o755)
+        monkeypatch.delenv("CLAUDE_CODE_EXECUTABLE", raising=False)
+        monkeypatch.setattr(client_mod, "_mise_which", lambda tool: None)
+        monkeypatch.setattr(env_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        # The fixed well-known dirs (``/usr/local/bin`` and the like) sit ahead of
+        # the Toolbox dir, so a ``claude`` the host already has there would win.
+        # Empty them so only the fixture tree can answer.
+        monkeypatch.setattr(env_mod, "_EXTRA_PATH_DIRS", ())
+        monkeypatch.setattr(env_mod, "_node_all_bin_dirs", lambda *a, **k: [])
+        assert client_mod._resolve_claude_code_executable() == str(claude)
+
     def test_none_when_absent(self, monkeypatch):
         from kiro_crew.acp import client as client_mod
 
@@ -297,6 +590,63 @@ class TestResolveClaudeCodeExecutable:
         monkeypatch.setattr(client_mod, "_mise_which", lambda tool: None)
         monkeypatch.setattr(client_mod.shutil, "which", lambda name, path=None: None)
         assert client_mod._resolve_claude_code_executable() is None
+
+    @staticmethod
+    def _npm_windows_claude(bin_dir: Path, *, with_exe: bool) -> tuple[Path, Path]:
+        """The layout ``npm i -g @anthropic-ai/claude-code`` leaves on Windows."""
+        bin_dir.mkdir(parents=True)
+        shim = bin_dir / "claude.cmd"
+        shim.write_text("@echo off\n", encoding="utf-8")
+        exe = bin_dir / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        if with_exe:
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"MZ")
+        return shim, exe
+
+    @pytest.mark.parametrize("via", ["path", "mise"])
+    def test_windows_npm_cmd_shim_is_replaced_by_its_exe(self, tmp_path, monkeypatch, via):
+        """The adapter execFile()s CLAUDE_CODE_EXECUTABLE with no shell.
+
+        Node refuses a ``.cmd`` there with ``spawn EINVAL`` (CVE-2024-27980), so the
+        npm shim must never be the value: the ``claude.exe`` it runs is.
+        """
+        from kiro_crew.acp import client as client_mod
+
+        shim, exe = self._npm_windows_claude(tmp_path / "npm", with_exe=True)
+        monkeypatch.delenv("CLAUDE_CODE_EXECUTABLE", raising=False)
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(
+            client_mod, "_mise_which", lambda tool: str(shim) if via == "mise" else None
+        )
+        monkeypatch.setattr(
+            client_mod.shutil,
+            "which",
+            lambda name, path=None: str(shim) if via == "path" and name == "claude" else None,
+        )
+        assert client_mod._resolve_claude_code_executable() == str(exe)
+
+    def test_windows_cmd_shim_without_an_exe_is_not_passed(self, tmp_path, monkeypatch, caplog):
+        """A batch shim Node cannot spawn is withheld, with a warning naming it."""
+        from kiro_crew.acp import client as client_mod
+
+        shim, _exe = self._npm_windows_claude(tmp_path / "npm", with_exe=False)
+        monkeypatch.delenv("CLAUDE_CODE_EXECUTABLE", raising=False)
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(client_mod, "_mise_which", lambda tool: None)
+        monkeypatch.setattr(client_mod.shutil, "which", lambda name, path=None: str(shim))
+        with caplog.at_level("WARNING", logger="kiro_crew.acp.client"):
+            assert client_mod._resolve_claude_code_executable() is None
+        assert str(shim) in caplog.text
+
+    def test_cmd_shim_is_kept_off_windows(self, tmp_path, monkeypatch):
+        """The swap is a Windows rule: POSIX Node spawns any executable file."""
+        from kiro_crew.acp import client as client_mod
+
+        shim, _exe = self._npm_windows_claude(tmp_path / "npm", with_exe=True)
+        monkeypatch.delenv("CLAUDE_CODE_EXECUTABLE", raising=False)
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", False)
+        monkeypatch.setattr(client_mod, "_mise_which", lambda tool: str(shim))
+        assert client_mod._resolve_claude_code_executable() == str(shim)
 
 
 class TestMiseWhich:
@@ -353,6 +703,41 @@ class TestMiseWhich:
         mock_sub.TimeoutExpired = subprocess.TimeoutExpired
         monkeypatch.setattr(client_mod, "subprocess_mod", mock_sub)
         assert _mise_which("claude-agent-acp") is None
+
+    @pytest.mark.parametrize("host_encoding", ["cp1252", "ascii"])
+    def test_non_ascii_path_survives_a_non_utf8_host_codepage(
+        self, tmp_path, monkeypatch, host_encoding
+    ):
+        """mise prints the path as UTF-8; a profile dir like ``José`` must resolve.
+
+        The stand-in decodes the way ``subprocess`` does: with ``encoding=`` when
+        given, else the host code page. cp1252 mangles the path (no such file, so
+        the lookup falls through to None); ascii raises ``UnicodeDecodeError``,
+        which escapes the ``TimeoutExpired``/``OSError`` handler.
+        """
+        import subprocess
+
+        from kiro_crew.acp import client as client_mod
+        from kiro_crew.acp.client import _mise_which
+
+        script = tmp_path / "José" / "node"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        payload = (str(script) + "\n").encode("utf-8")
+
+        def _decoding_run(argv, **kwargs):
+            codec = kwargs.get("encoding") or host_encoding
+            return subprocess.CompletedProcess(argv, 0, payload.decode(codec), "")
+
+        monkeypatch.setattr(
+            client_mod.shutil,
+            "which",
+            lambda name: str(tmp_path / "mise") if name == "mise" else None,
+        )
+        mock_sub = MagicMock(run=_decoding_run)
+        mock_sub.TimeoutExpired = subprocess.TimeoutExpired
+        monkeypatch.setattr(client_mod, "subprocess_mod", mock_sub)
+        assert _mise_which("node") == str(script)
 
 
 class TestResolveKiroBinEnvOverride:
@@ -426,6 +811,7 @@ class TestResolveKiroBinEnvOverride:
 
     @pytest.mark.asyncio
     async def test_spawn_launches_self_updated_override(self, tmp_path):
+        from kiro_crew import kiro_cli as kiro_cli_module
         from kiro_crew import sandbox as sandbox_module
         from kiro_crew.acp import client as client_module
         from kiro_crew.kiro_prerequisite import KiroPrerequisiteService
@@ -434,8 +820,7 @@ class TestResolveKiroBinEnvOverride:
         fake.write_bytes(b"#!/bin/sh\n# original\n")
         fake.chmod(0o755)
         mock_exec = AsyncMock()
-        # nosemgrep: kirocrew.mock-pid-allocatable -- pre-existing literal pid on a mocked process; tracked for a de-flake pass
-        mock_exec.return_value.pid = 12345
+        mock_exec.return_value.pid = UNALLOCATABLE_PID
         with (
             patch.dict("os.environ", {"KIROCREW_KIRO_BIN": str(fake)}),
             patch("kiro_crew.session._track_pid"),
@@ -452,6 +837,9 @@ class TestResolveKiroBinEnvOverride:
                 "resolve_kiro_cli",
                 return_value=str(fake),
             ),
+            # The engine probe runs through the sandboxed runner, which would
+            # meet the mocked create_subprocess_exec below; it lists no v2 here.
+            patch.object(kiro_cli_module, "kas_relay_help", return_value=None),
             patch(
                 "asyncio.create_subprocess_exec",
                 mock_exec,
@@ -466,7 +854,15 @@ class TestResolveKiroBinEnvOverride:
 
             client = AcpClient(work_dir=tmp_path / "workspace")
             await client._spawn()
-            mock_exec.assert_awaited()
+            assert mock_exec.await_count == 1
+            launched = [
+                a
+                for a in mock_exec.await_args.args
+                if isinstance(a, str) and os.path.realpath(a) == os.path.realpath(fake)
+            ]
+            assert launched, mock_exec.await_args.args
+            # The path launched holds the updated bytes, not a pre-update copy.
+            assert Path(launched[0]).read_bytes() == b"#!/bin/sh\n# self-updated\n"
 
             await _stop_stderr_drain(client)
 
@@ -519,11 +915,15 @@ class TestResolveKiroBinEnvOverride:
         # path is runtime-owned, so only its presence and shape are pinned here.
         extra_private = wrap_kwargs.pop("extra_private_dirs")
         assert isinstance(extra_private, (list, tuple))
-        # The default tier leaves ~/.ssh readable, so the ssh-agent socket is kept.
+        # The default tier leaves ~/.ssh readable, so the ssh-agent socket is kept;
+        # the list is where the wrap reports the forward it applied.
         assert wrap_kwargs == {
             "strip_python_env": True,
             "is_kiro_cli": True,
+            "forward_ssh_auth_sock_out": [sys.platform != "win32"],
             **({} if sys.platform == "win32" else {"forward_ssh_auth_sock": True}),
+            # The session folder, whose project MCP files the wrap seals.
+            "project_folder": str(client._work_dir),
         }
         voice_guard.assert_called_once_with(client._work_dir)
         spawn_call = mock_exec.await_args
@@ -535,20 +935,10 @@ class TestResolveKiroBinEnvOverride:
             "--agent",
             client._agent,
         )
-        # No inherited snapshot descriptor: the installed binary is exec'd in
-        # place, so there is nothing to hand down to the wrapper chain.
-        #
-        # macOS is the exception, and for a different fd:
-        # bind_voice_safe_agent_workspace opens the agent workspace as a
-        # directory descriptor there so the child enters it by fchdir instead of
-        # re-resolving a pathname a same-UID symlink retarget could aim
-        # elsewhere. _spawn hands that descriptor to create_subprocess_limited
-        # as chdir_fd, which folds exactly that one fd into pass_fds so the
-        # spawn shim inherits it. Off darwin the binding returns None, so
-        # chdir_fd is None and pass_fds stays absent. The binding is also gated
-        # on the harness owning an internal sandbox (ACP_BACKENDS_INTERNAL_SANDBOX,
-        # which the default Kiro backend built here belongs to), so a backend
-        # outside that set stays on the pathname cwd whatever the platform says.
+        # No inherited snapshot descriptor: the installed binary is exec'd in place.
+        # On macOS bind_voice_safe_agent_workspace passes one directory fd as chdir_fd
+        # (fchdir resists a symlink retarget), so pass_fds holds exactly that fd. Off
+        # darwin, or outside ACP_BACKENDS_INTERNAL_SANDBOX, pass_fds stays absent.
         if sys.platform == "darwin":
             pass_fds = spawn_call.kwargs["pass_fds"]
             # Exactly the bound workspace descriptor, nothing else: no snapshot
@@ -675,27 +1065,72 @@ class TestResolveKiroBinEnvOverride:
 class TestMiseNodeInstallsDir:
     """ACP node resolution must honour mise's real data root.
 
-    ``_mise_node_installs_dir`` must not hardcode ``~/.local/share/mise``,
-    silently missing installs whenever ``MISE_DATA_DIR`` or ``XDG_DATA_HOME``
-    relocated the data dir — while ``env.mise_data_dir`` already resolved the
-    same root correctly for the build toolchain. These pin the consolidated
-    behaviour for the helper and both of its consumers' entry points.
+    ``_mise_node_installs_dir`` must follow ``MISE_DATA_DIR`` and ``XDG_DATA_HOME`` like
+    ``env.mise_data_dir``, for the helper and both consumers.
     """
 
     @pytest.fixture(autouse=True)
-    # nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- no test in this module calls monkeypatch.undo()
-    def _clean_env(self, monkeypatch):
-        monkeypatch.delenv("MISE_DATA_DIR", raising=False)
-        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    def _clean_env(self, _floor_monkeypatch):
+        _floor_monkeypatch.delenv("MISE_DATA_DIR", raising=False)
+        _floor_monkeypatch.delenv("XDG_DATA_HOME", raising=False)
 
     def test_default_layout_is_unchanged(self, tmp_path, monkeypatch):
         from kiro_crew.acp import client as client_mod
 
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", False)
         monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
         assert (
             client_mod._mise_node_installs_dir()
             == tmp_path / ".local" / "share" / "mise" / "installs" / "node"
         )
+
+    def test_windows_node_exe_in_the_version_folder_is_resolved(self, tmp_path, monkeypatch):
+        """mise on Windows: data dir ``%LOCALAPPDATA%\\mise``, and ``node.exe`` in the
+        version folder itself. A ``.cmd`` launcher there gets no interpreter."""
+        from kiro_crew.acp import client as client_mod
+
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "L"))
+        version_dir = tmp_path / "L" / "mise" / "installs" / "node" / "20.0.0"
+        script = version_dir / "node_modules" / "adapter" / "cli.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/usr/bin/env node\n")
+        shim = version_dir / "adapter.cmd"
+        shim.write_text("@echo off\n")
+        assert client_mod._resolve_node_for_script(str(script)) is None
+
+        (version_dir / "node.exe").write_bytes(b"MZ")
+        node = str(version_dir.resolve() / "node.exe")
+        assert client_mod._resolve_node_for_script(str(script)) == node
+        assert client_mod._resolve_node_for_script(str(shim)) is None
+
+    def test_windows_older_mise_root_is_read_second(self, tmp_path, monkeypatch):
+        """On Windows ``~\\.local\\share\\mise``, mise's data dir there before
+        ``%LOCALAPPDATA%\\mise``, is the second installs dir; ``MISE_DATA_DIR`` or a
+        POSIX host leaves one."""
+        from kiro_crew.acp import client as client_mod
+        from kiro_crew.acp import launch
+
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", True)
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "L"))
+        new = tmp_path / "L" / "mise" / "installs" / "node"
+        old = tmp_path / ".local" / "share" / "mise" / "installs" / "node"
+        assert launch._mise_node_installs_dirs() == (new, old)
+        for installs in (new, old):
+            version_dir = installs / "22.0.0"
+            script = version_dir / "node_modules" / "adapter" / "cli.js"
+            script.parent.mkdir(parents=True)
+            script.write_text("#!/usr/bin/env node\n")
+            (version_dir / "node.exe").write_bytes(b"MZ")
+            node = str(version_dir.resolve() / "node.exe")
+            assert client_mod._resolve_node_for_script(str(script)) == node
+
+        monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "moved"))
+        assert launch._mise_node_installs_dirs() == (tmp_path / "moved" / "installs" / "node",)
+        monkeypatch.delenv("MISE_DATA_DIR")
+        monkeypatch.setattr(client_mod.platform_compat, "IS_WINDOWS", False)
+        assert launch._mise_node_installs_dirs() == (old,)
 
     def test_mise_data_dir_env_is_honoured(self, tmp_path, monkeypatch):
         from kiro_crew.acp import client as client_mod

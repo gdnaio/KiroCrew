@@ -13,36 +13,13 @@
  * a hint line, because the two states look identical from this tab and only one
  * of them is fixed by picking a folder.
  */
+import { BASE, FILES, FakeApiError, mockApi, openCreateDialog, renderTab, seedSteeringMocks } from './steeringTabSetup'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react'
+import { render, screen, waitFor, fireEvent, within, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-
-const mockApi = vi.hoisted(() => ({
-  steeringFiles: vi.fn(),
-  steeringFile: vi.fn(),
-  createSteering: vi.fn(),
-  updateSteering: vi.fn(),
-  deleteSteering: vi.fn(),
-}))
-/** Stand-in for the real `ApiError`, hoisted because `vi.mock`'s factory is
- *  hoisted with it — a class declared at normal top level is still uninitialized
- *  when the factory runs. The component branches on `status` and reads the machine
- *  code out of `body`, so those two fields are what a fake has to carry. */
-const FakeApiError = vi.hoisted(() => class FakeApiError extends Error {
-  status: number
-  body: string
-  constructor(status: number, message: string, body = '') {
-    super(message)
-    this.name = 'ApiError'
-    this.status = status
-    this.body = body
-  }
-})
-vi.mock('../api/client', () => ({ api: mockApi, ApiError: FakeApiError }))
-vi.mock('../components/MarkdownRenderer', () => ({
-  default: ({ content }: { content: string }) => <div data-testid="md">{content}</div>,
-}))
-
+import { confirmAction } from './confirmAction'
+import { i18nT } from '../i18n/t'
+import { namedCeiling } from './namedCeiling'
 import SteeringTab, { steeringBody } from '../pages/overview/SteeringTab'
 import { store } from '../store'
 import { setActiveSlot } from '../store/chatSlice'
@@ -59,36 +36,6 @@ const SCOPE_HINT = {
   set: 'Writes to ~/proj/.kiro/steering.',
   none: 'Workspace scope needs a project. Open a chat, choose a folder with the project button beside the composer, then reopen this dialog.',
   ambiguous: 'Your open chats are on different projects, so no single project applies. Close or re-point one, then reopen this dialog.',
-}
-
-const FILES = {
-  files: [
-    { key: 'user/personal.md', name: 'personal.md', rel: 'personal.md', source: 'user', path: '~/.kiro/steering/personal.md', size: 12, description: 'Personal', inclusion: 'always', inclusion_declared: '', file_match_pattern: '', linked: false, editable: true, target: '' },
-    { key: 'workspace/api.md', name: 'api.md', rel: 'api.md', source: 'workspace', path: '~/proj/.kiro/steering/api.md', size: 20, description: 'API standards', inclusion: 'always', inclusion_declared: '', file_match_pattern: '', linked: false, editable: true, target: '' },
-  ],
-  roots: [
-    { source: 'user', path: '~/.kiro/steering', exists: true },
-    { source: 'workspace', path: '~/proj/.kiro/steering', exists: true },
-  ],
-  project: '~/proj',
-  project_key: 'pk-listed',
-  project_state: 'set' as const,
-}
-
-function renderTab() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
-  return render(<QueryClientProvider client={qc}><SteeringTab /></QueryClientProvider>)
-}
-
-/** Open the create dialog on a freshly-rendered tab.
- *
- *  The visible "New Steering File" button and the dialog's own "New steering
- *  file" title differ in case, so the button stays unambiguous once the dialog
- *  is up. */
-async function openCreateDialog() {
-  await waitFor(() => expect(screen.getByText('New Steering File')).toBeInTheDocument())
-  fireEvent.click(screen.getByText('New Steering File'))
-  return screen.getByRole('dialog')
 }
 
 /** Render with one project state, read the Scope row and the hint under it, then
@@ -112,15 +59,8 @@ async function scopeRowFor(list: object) {
 }
 
 beforeEach(() => {
-  // The tab reads `chat.activeSlot` off the real store at mount, so every test
-  // starts from "no chat open" and opts in explicitly.
-  store.dispatch(setActiveSlot(null))
-  Object.values(mockApi).forEach(m => m.mockReset())
-  mockApi.steeringFiles.mockResolvedValue(FILES)
-  mockApi.steeringFile.mockResolvedValue({ key: 'user/personal.md', content: '# Personal\nbody', path: '~/.kiro/steering/personal.md', source: 'user' })
-  mockApi.createSteering.mockResolvedValue({ ok: true, key: 'workspace/new.md' })
-  mockApi.updateSteering.mockResolvedValue({ ok: true })
-  mockApi.deleteSteering.mockResolvedValue({ ok: true })
+  vi.resetAllMocks()
+  seedSteeringMocks()
 })
 
 describe('SteeringTab', () => {
@@ -133,6 +73,14 @@ describe('SteeringTab', () => {
     expect(screen.getAllByText('Global').length).toBeGreaterThan(0)
     expect(screen.getAllByText('Workspace').length).toBeGreaterThan(0)
     expect(screen.getByText('Steering (2)')).toBeInTheDocument()
+    expect(screen.queryByTestId('steering-cloud-truncated')).not.toBeInTheDocument()
+  })
+
+  it('shows when the cloud listing is incomplete alongside the retained rows', async () => {
+    mockApi.steeringFiles.mockResolvedValue({ ...FILES, cloud_truncated: true })
+    renderTab()
+    expect(await screen.findByTestId('steering-cloud-truncated')).toHaveTextContent('Kiro syncs more files than this list shows.')
+    expect(screen.getByRole('button', { name: 'Select personal.md' })).toBeInTheDocument()
   })
 
   it('badges a linked entry and disables Edit and Delete on it', async () => {
@@ -146,7 +94,7 @@ describe('SteeringTab', () => {
       linked: true, editable: false, target: '~/dotfiles/conventions.md',
     }
     mockApi.steeringFiles.mockResolvedValue({ ...FILES, files: [linked, FILES.files[1]] })
-    mockApi.steeringFile.mockResolvedValue({ key: 'user/conventions.md', content: '# Conventions\nbody', path: '~/dotfiles/conventions.md', source: 'user' })
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE, key: 'user/conventions.md', content: '# Conventions\nbody', path: '~/dotfiles/conventions.md', source: 'user' })
     renderTab()
     await waitFor(() => expect(screen.getByText('conventions.md')).toBeInTheDocument())
     // Icon-only marker on the ROW only (chip text would truncate the filename
@@ -170,6 +118,85 @@ describe('SteeringTab', () => {
       'title',
       'Linked from ~/dotfiles/conventions.md — read-only. Edit the target file instead.',
     )
+  })
+
+  it('lists a link the dashboard may not read as linked, not shown, and never fetches it', async () => {
+    // kiro-cli loads a link wherever it points, so the tab lists it; the
+    // server sends no target or metadata and refuses to read it, so the tab
+    // must say so instead of asking for a body that will 404.
+    const NOT_SHOWN = 'Linked, not shown. This link points outside the folders the dashboard may read, so its contents are not opened here. Sessions can still load it.'
+    const outside = {
+      ...FILES.files[0],
+      key: 'user/context/probe.md', name: 'probe.md', rel: 'context/probe.md',
+      path: '~/.kiro/steering/context/probe.md', size: 0, description: '',
+      linked: true, editable: false, readable: false, target: '',
+    }
+    mockApi.steeringFiles.mockResolvedValue({ ...FILES, files: [outside, FILES.files[1]] })
+    renderTab()
+    await waitFor(() => expect(screen.getByText('context/probe.md', { selector: '[role="group"] span' })).toBeInTheDocument())
+    expect(screen.getByText('Steering (2)')).toBeInTheDocument()
+    expect(screen.getByTestId('steering-linked-chip')).toHaveAttribute('title', NOT_SHOWN)
+    await waitFor(() => expect(screen.getByText(NOT_SHOWN)).toBeInTheDocument())
+    expect(screen.getByText('Edit')).toBeDisabled()
+    expect(screen.getByText('Delete')).toBeDisabled()
+    expect(screen.getByText('Edit')).toHaveAttribute('title', NOT_SHOWN)
+    // No body, no loading spinner and no guessed mode for a file never read.
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('md')).not.toBeInTheDocument()
+    expect(screen.queryByText('always')).not.toBeInTheDocument()
+    expect(mockApi.steeringFile).not.toHaveBeenCalled()
+
+    // A readable entry beside it still fetches and renders.
+    fireEvent.click(screen.getByRole('button', { name: 'Select api.md' }))
+    await waitFor(() => expect(screen.getByTestId('md')).toBeInTheDocument())
+    expect(mockApi.steeringFile).toHaveBeenCalledTimes(1)
+    expect(mockApi.steeringFile.mock.calls[0][0]).toBe('workspace/api.md')
+  })
+
+  it('lists the documents Kiro cloud syncs as read-only, with their mode, and never fetches them', async () => {
+    // KAS loads these from its replica; the server lists them by name and
+    // declaration only and refuses every write, so the tab shows no body and no
+    // live Edit or Delete.
+    const READ_ONLY = 'Synced from Kiro — listed only. Its contents are not shown here. Change it in Kiro.'
+    const cloud = (source: string, rel: string, inclusion: string) => ({
+      ...FILES.files[0],
+      key: `${source}/${rel}`, name: rel, rel, source,
+      path: `~/.kiro/cloud-cache/resolved/config/x/steering/${rel}`,
+      description: `Doc ${rel}`, inclusion, inclusion_declared: inclusion,
+      linked: false, editable: false, readable: false, target: '',
+    })
+    mockApi.steeringFiles.mockResolvedValue({
+      ...FILES,
+      files: [cloud('kiro-org', 'org.md', 'manual'), cloud('kiro-cloud', 'mine.md', 'always'), FILES.files[1]],
+    })
+    renderTab()
+    await waitFor(() => expect(screen.getByText('Steering (3)')).toBeInTheDocument())
+    const list = screen.getByRole('group', { name: 'Steering files' })
+    expect(within(list).getByText('Organization')).toBeInTheDocument()
+    expect(within(list).getByText('Your account')).toBeInTheDocument()
+    expect(within(list).getByText('manual')).toBeInTheDocument()
+    expect(screen.queryByTestId('steering-linked-chip')).not.toBeInTheDocument()
+
+    await waitFor(() => expect(screen.getByText(READ_ONLY)).toBeInTheDocument())
+    expect(screen.getByText('Edit')).toBeDisabled()
+    expect(screen.getByText('Delete')).toBeDisabled()
+    expect(screen.getByText('Delete')).toHaveAttribute('title', READ_ONLY)
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('md')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Select mine.md' }))
+    await waitFor(() => expect(screen.getByText('mine.md', { selector: '.text-sm.font-bold' })).toBeInTheDocument())
+    expect(screen.getByText(READ_ONLY)).toBeInTheDocument()
+    expect(mockApi.steeringFile).not.toHaveBeenCalled()
+  })
+
+  it('shows a refused read instead of loading forever', async () => {
+    mockApi.steeringFile.mockRejectedValue(new FakeApiError(413, 'file too large (300000 bytes)'))
+    renderTab()
+    await waitFor(() => expect(screen.getByText('file too large (300000 bytes)')).toBeInTheDocument())
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument()
+    // View mode holds no draft, so the refused read hands off to the agent.
+    const notice = screen.getByText('file too large (300000 bytes)').closest('[role="alert"]') as HTMLElement
+    expect(within(notice).getByRole('button', { name: /Ask the agent/ })).toBeInTheDocument()
   })
 
   it('keeps Edit and Delete live on a regular entry beside a linked one', async () => {
@@ -204,10 +231,10 @@ describe('SteeringTab', () => {
     // every row would bury the ones that mean something. In the header there is
     // room, and the mode is the document's own property.
     renderTab()
-    await waitFor(() => expect(screen.getByText('personal.md')).toBeInTheDocument())
-    const list = screen.getByRole('listbox', { name: 'Steering files' })
+    // The header's chip comes with the auto-selection, a render after the rows.
+    await waitFor(() => expect(screen.getAllByText('always').length).toBe(1))
+    const list = screen.getByRole('group', { name: 'Steering files' })
     expect(within(list).queryByText('always')).not.toBeInTheDocument()
-    expect(screen.getAllByText('always').length).toBe(1)
   })
 
   it('chips a non-default mode with the token the file actually declares', async () => {
@@ -269,7 +296,7 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '# Personal\nbody', undefined, 'pk-listed',
-      { inclusion: 'manual' },
+      { inclusion: 'manual' }, BASE,
     ))
   })
 
@@ -287,7 +314,7 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '# Personal\nbody', undefined, 'pk-listed',
-      { inclusion: 'fileMatch', file_match_pattern: 'src/**/*.ts' },
+      { inclusion: 'fileMatch', file_match_pattern: 'src/**/*.ts' }, BASE,
     ))
   })
 
@@ -308,7 +335,7 @@ describe('SteeringTab', () => {
     // it as a heading, so a document that declares a mode was shown its own YAML
     // in the largest type on the pane, above its title. The chip already states
     // the mode.
-    mockApi.steeringFile.mockResolvedValue({
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE,
       key: 'user/personal.md',
       content: '---\ninclusion: manual\ndescription: Outage recovery.\n---\n# Personal\nbody',
       path: '~/.kiro/steering/personal.md',
@@ -323,7 +350,7 @@ describe('SteeringTab', () => {
   it('still edits the RAW text, front matter included', async () => {
     // Stripping in the editor would delete the declaration on the next save.
     const raw = '---\ninclusion: manual\n---\n# Personal\nbody'
-    mockApi.steeringFile.mockResolvedValue({
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE,
       key: 'user/personal.md', content: raw, path: '~/.kiro/steering/personal.md', source: 'user',
     })
     renderTab()
@@ -336,7 +363,7 @@ describe('SteeringTab', () => {
     // The server applies a declaration ON TOP of the submitted text, so sending
     // the seeded values unconditionally would revert front matter the user had
     // just edited by hand in the textarea.
-    mockApi.steeringFile.mockResolvedValue({
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE,
       key: 'user/personal.md',
       content: '---\ninclusion: manual\n---\n# Personal\nbody',
       path: '~/.kiro/steering/personal.md',
@@ -354,7 +381,7 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '---\ninclusion: always\n---\n# Personal\nbody',
-      undefined, 'pk-listed', undefined,
+      undefined, 'pk-listed', undefined, BASE,
     ))
   })
 
@@ -363,7 +390,7 @@ describe('SteeringTab', () => {
     // resolution made draft and base differ before the user touched anything, so
     // saving a text edit silently rewrote the author's declaration to `always` —
     // destroying the very spelling the warning chip exists to show.
-    mockApi.steeringFile.mockResolvedValue({
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE,
       key: 'user/personal.md',
       content: '---\ninclusion: manaul\n---\n# Personal\nbody',
       path: '~/.kiro/steering/personal.md',
@@ -381,7 +408,7 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '---\ninclusion: manaul\n---\n# Personal\nedited',
-      undefined, 'pk-listed', undefined,
+      undefined, 'pk-listed', undefined, BASE,
     ))
   })
 
@@ -412,7 +439,7 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '# Personal\nbody', undefined, 'pk-listed',
-      { file_match_pattern: 'src/**/*.ts' },
+      { file_match_pattern: 'src/**/*.ts' }, BASE,
     ))
   })
 
@@ -481,6 +508,27 @@ describe('SteeringTab', () => {
     expect(screen.getByText(/character this file format cannot store/i)).toBeInTheDocument()
   })
 
+  it('says why a save that would change another front-matter field was refused', async () => {
+    mockApi.steeringFiles.mockResolvedValue({
+      ...FILES,
+      files: [{ ...FILES.files[0], inclusion: 'fileMatch', inclusion_declared: 'fileMatch', file_match_pattern: 'a/**/*.ts' }],
+    })
+    mockApi.updateSteering.mockRejectedValue(Object.assign(
+      new Error('this edit would also change another front-matter field'),
+      { body: JSON.stringify({ code: 'steering_edit_changes_other_field' }) },
+    ))
+    renderTab()
+    // Chain: list query -> auto-select effect -> detail query -> markdown.
+    await waitFor(() => expect(screen.getByTestId('md')).toBeInTheDocument(), namedCeiling('STEERING_DETAIL_READY', 5000))
+    fireEvent.click(screen.getByText('Edit'))
+    fireEvent.change(screen.getByLabelText('File pattern'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('radio', { name: 'manual' }))
+    fireEvent.click(screen.getByText('Save'))
+    expect(await screen.findByText(
+      i18nT('pages.overview.steeringTab.declaration_changes_other_field'),
+    )).toBeInTheDocument()
+  })
+
   it('sends only the field whose control moved', async () => {
     mockApi.steeringFiles.mockResolvedValue({
       ...FILES,
@@ -495,14 +543,14 @@ describe('SteeringTab', () => {
     // is not cleared behind their back.
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith(
       'user/personal.md', '# Personal\nbody', undefined, 'pk-listed',
-      { file_match_pattern: 'b/**/*.ts' },
+      { file_match_pattern: 'b/**/*.ts' }, BASE,
     ))
   })
 
   it('seeds the next edit from the write, not from a stale cache', async () => {
     // A refetch can fail or lag. Re-seeding from the pre-save body would write
     // it back over what was just saved.
-    mockApi.steeringFile.mockResolvedValueOnce({
+    mockApi.steeringFile.mockResolvedValueOnce({ hash: BASE,
       key: 'user/personal.md', content: '# before', path: '~/.kiro/steering/personal.md', source: 'user',
     })
     mockApi.updateSteering.mockResolvedValue({ ok: true, content: '# after' })
@@ -549,6 +597,47 @@ describe('SteeringTab', () => {
     await waitFor(() => expect(screen.getByTestId('md')).toHaveTextContent('# Personal body'))
   })
 
+  it('names the inert refresh for the read in flight, keeps its focus, then restores it', async () => {
+    // An inert "Refresh steering files" reads as unavailable; while the refetch
+    // runs its name says it is busy instead. It stays focusable, so a keyboard
+    // user's focus is not dropped to the page for the whole refresh.
+    renderTab()
+    const idle = await screen.findByRole('button', { name: 'Refresh steering files' })
+    await waitFor(() => expect(idle).not.toHaveAttribute('aria-disabled'))
+
+    let release: (v: typeof FILES) => void = () => {}
+    mockApi.steeringFiles.mockReturnValue(new Promise(resolve => { release = resolve }))
+    idle.focus()
+    fireEvent.click(idle)
+
+    const busy = await screen.findByRole('button', { name: 'Refreshing steering files…' })
+    expect(busy).toHaveAttribute('aria-disabled', 'true')
+    expect(busy).toBeEnabled()
+    expect(busy).toHaveFocus()
+    expect(screen.queryByRole('button', { name: 'Refresh steering files' })).toBeNull()
+    const calls = mockApi.steeringFiles.mock.calls.length
+    fireEvent.click(busy)
+    expect(mockApi.steeringFiles.mock.calls.length).toBe(calls)
+
+    await act(async () => { release(FILES) })
+
+    const back = await screen.findByRole('button', { name: 'Refresh steering files' })
+    await waitFor(() => expect(back).not.toHaveAttribute('aria-disabled'))
+  })
+
+  it('says a failed refresh failed instead of keeping the last list silently', async () => {
+    renderTab()
+    const idle = await screen.findByRole('button', { name: 'Refresh steering files' })
+    await waitFor(() => expect(idle).not.toHaveAttribute('aria-disabled'))
+    expect(screen.queryByTestId('steering-list-failure')).toBeNull()
+
+    mockApi.steeringFiles.mockRejectedValue(new Error('steering list unavailable'))
+    fireEvent.click(idle)
+
+    const notice = await screen.findByTestId('steering-list-failure')
+    expect(notice).toHaveTextContent('steering list unavailable')
+  })
+
   it('shows an empty state naming both search roots when nothing is found', async () => {
     mockApi.steeringFiles.mockResolvedValue({ files: [], roots: FILES.roots, project: '~/proj' })
     renderTab()
@@ -564,21 +653,173 @@ describe('SteeringTab', () => {
     expect(editor.value).toBe('# Personal\nbody')
     fireEvent.change(editor, { target: { value: '# Personal\nchanged' } })
     fireEvent.click(screen.getByText('Save'))
-    await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# Personal\nchanged', undefined, 'pk-listed', undefined))
+    await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# Personal\nchanged', undefined, 'pk-listed', undefined, BASE))
   })
 
   it('Delete confirms before calling the API', async () => {
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const confirmSpy = vi.spyOn(window, 'confirm')
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Delete'))
-    expect(confirmSpy).toHaveBeenCalled()
+    await confirmAction('Cancel')
+    expect(confirmSpy).not.toHaveBeenCalled()
     expect(mockApi.deleteSteering).not.toHaveBeenCalled()
 
-    confirmSpy.mockReturnValue(true)
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledWith('user/personal.md', undefined, 'pk-listed'))
     confirmSpy.mockRestore()
+  })
+
+  it('deletes the file named when confirmation opened after selection changes', async () => {
+    renderTab()
+    fireEvent.click(await screen.findByText('Delete'))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent('personal.md')
+    fireEvent.click(screen.getByText('api.md'))
+    await waitFor(() => expect(within(screen.getByRole('group', { name: 'Steering files' })).getByRole('button', { name: /api.md/ })).toHaveAttribute('aria-current', 'true'))
+    await confirmAction('Delete')
+    await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledWith('user/personal.md', undefined, 'pk-listed'))
+  })
+
+  it('renders the full delete question for a long steering path in a wrapping body', async () => {
+    const rel = `${'nested-path-'.repeat(40)}suffix.md`
+    mockApi.steeringFiles.mockResolvedValue({ ...FILES, files: [{ ...FILES.files[0], key: `user/${rel}`, rel, name: rel }] })
+    renderTab()
+    fireEvent.click(await screen.findByText('Delete'))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete' })
+    const body = within(dialog).getByText(i18nT('pages.overview.steeringTab.delete_confirm', { path: rel }), { selector: 'p' })
+    expect(body).toHaveStyle({ overflowWrap: 'anywhere' })
+    await confirmAction('Cancel')
+    expect(mockApi.deleteSteering).not.toHaveBeenCalled()
+  })
+
+  it('deletes with the captured project fingerprint after the listing changes projects', async () => {
+    store.dispatch(setActiveSlot('chat-a'))
+    const key = 'workspace/api.md'
+    const slotKey = 'dashboard:chat-a'
+    const projectA = { ...FILES, files: [FILES.files[1]], project: '~/project-a', project_key: 'pk-A' }
+    const projectB = { ...projectA, project: '~/project-b', project_key: 'pk-B' }
+    mockApi.steeringFiles.mockResolvedValue(projectA)
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE, key, content: 'Project A body', source: 'workspace' })
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    render(<QueryClientProvider client={qc}><SteeringTab /></QueryClientProvider>)
+    await screen.findByText('Project A body')
+    fireEvent.click(screen.getByText('Delete'))
+    await screen.findByRole('dialog')
+
+    mockApi.steeringFiles.mockResolvedValue(projectB)
+    const detailB = { key, content: 'Project B body', source: 'workspace' }
+    act(() => {
+      qc.setQueryData(['steering-file', key, slotKey, 'pk-B'], detailB)
+      qc.setQueryData(['steering', slotKey], projectB)
+    })
+    await screen.findByText('Project B body')
+    await confirmAction('Delete')
+    await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledTimes(1))
+    expect(mockApi.deleteSteering).toHaveBeenCalledWith(key, slotKey, 'pk-A')
+    expect(qc.getQueryData(['steering-file', key, slotKey, 'pk-B'])).toEqual(detailB)
+  })
+
+  it.each(FILES.files)('evicts shared $source details and refreshes another slot after deletion', async file => {
+    const slotA = 'dashboard:chat-a'
+    const slotB = 'dashboard:chat-b'
+    const slotC = 'dashboard:chat-c'
+    const projectB = file.source === 'user' ? 'pk-B' : 'pk-A'
+    const listA = { ...FILES, files: [file], project_key: 'pk-A' }
+    const listB = { ...listA, project_key: projectB }
+    const listC = { ...listA, project_key: 'pk-C' }
+    const detail = { key: file.key, content: 'Deleted shared body', source: file.source }
+    const otherDetail = { ...detail, content: 'Other project body' }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    qc.setQueryData(['steering', slotA], listA)
+    qc.setQueryData(['steering', slotB], listB)
+    qc.setQueryData(['steering', slotC], listC)
+    qc.setQueryData(['steering-file', file.key, slotA, 'pk-A'], detail)
+    qc.setQueryData(['steering-file', file.key, slotB, projectB], detail)
+    qc.setQueryData(['steering-file', file.key, slotC, 'pk-C'], otherDetail)
+    const otherKey = 'workspace/keep.md'
+    qc.setQueryData(['steering-file', otherKey, slotB, projectB], { content: 'Keep this file' })
+    mockApi.steeringFiles.mockImplementation(async (slot: string) => ({
+      ...(slot === slotB ? listB : listA), files: [],
+    }))
+    mockApi.steeringFile.mockRejectedValue(new FakeApiError(404, 'file deleted'))
+
+    store.dispatch(setActiveSlot('chat-a'))
+    const view = render(<QueryClientProvider client={qc}><SteeringTab /></QueryClientProvider>)
+    await screen.findByText('Deleted shared body')
+    expect(mockApi.steeringFiles).not.toHaveBeenCalled()
+    expect(mockApi.steeringFile).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
+    await waitFor(() => expect(qc.getQueryState(['steering', slotB])?.isInvalidated).toBe(true))
+    expect(mockApi.deleteSteering).toHaveBeenCalledWith(file.key, slotA, 'pk-A')
+    expect(qc.getQueryState(['steering', slotC])?.isInvalidated).toBe(true)
+    expect(qc.getQueryData(['steering-file', file.key, slotA, 'pk-A'])).toBeUndefined()
+    expect(qc.getQueryData(['steering-file', file.key, slotB, projectB])).toBeUndefined()
+    expect(qc.getQueryData(['steering-file', file.key, slotC, 'pk-C']))
+      .toEqual(file.source === 'user' ? undefined : otherDetail)
+    expect(qc.getQueryData(['steering-file', otherKey, slotB, projectB])).toEqual({ content: 'Keep this file' })
+
+    view.unmount()
+    store.dispatch(setActiveSlot('chat-b'))
+    render(<QueryClientProvider client={qc}><SteeringTab /></QueryClientProvider>)
+    await waitFor(() => expect(qc.getQueryData<{ files: unknown[] }>(['steering', slotB])?.files).toEqual([]))
+    await waitFor(() => expect(screen.queryByText(file.name)).not.toBeInTheDocument())
+    expect(mockApi.steeringFiles).toHaveBeenCalledWith(slotB)
+    expect(screen.queryByText('Deleted shared body')).not.toBeInTheDocument()
+  })
+
+  it('ignores another delete while the first mutation is pending', async () => {
+    mockApi.deleteSteering.mockImplementation(() => new Promise(() => {}))
+    renderTab()
+    fireEvent.click(await screen.findByText('Delete'))
+    await confirmAction('Delete')
+    await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByText('Delete'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(mockApi.deleteSteering).toHaveBeenCalledTimes(1)
+  })
+
+  it('a file opened and edited while a delete is in flight keeps its editor when the delete lands', async () => {
+    mockApi.steeringFile.mockImplementation(async (key: string) => key === 'workspace/api.md'
+      ? { key, content: '# API\nbody', path: '~/proj/.kiro/steering/api.md', source: 'workspace' }
+      : { key, content: '# Personal\nbody', path: '~/.kiro/steering/personal.md', source: 'user' })
+    let land!: (v: { ok: boolean }) => void
+    mockApi.deleteSteering.mockImplementation(() => new Promise(resolve => { land = resolve }))
+    renderTab()
+    await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
+    await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledWith('user/personal.md', undefined, 'pk-listed'))
+
+    fireEvent.click(screen.getByText('api.md'))
+    await waitFor(() => expect(screen.getByText('Edit')).toBeEnabled())
+    fireEvent.click(screen.getByText('Edit'))
+    const editor = await screen.findByLabelText('Edit api.md') as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: '# API\nchanged' } })
+
+    await act(async () => { land({ ok: true }) })
+    expect((screen.getByLabelText('Edit api.md') as HTMLTextAreaElement).value).toBe('# API\nchanged')
+  })
+
+  it('clears a failed save notice once a later create succeeds', async () => {
+    mockApi.updateSteering.mockRejectedValueOnce(new Error('zz-save-refused'))
+    renderTab()
+    await waitFor(() => expect(screen.getByTestId('md')).toBeInTheDocument())
+    fireEvent.click(screen.getByText('Edit'))
+    fireEvent.click(screen.getByText('Save'))
+    expect(await screen.findByText(/zz-save-refused/)).toBeInTheDocument()
+    fireEvent.click(screen.getByText('New Steering File'))
+    fireEvent.change(screen.getByPlaceholderText('api-standards.md'), { target: { value: 'new.md' } })
+    fireEvent.click(screen.getByText('Create'))
+    await waitFor(() => expect(mockApi.createSteering).toHaveBeenCalled())
+    await waitFor(() => expect(screen.queryByText(/zz-save-refused/)).toBeNull())
+    // Reopening and cancelling the create dialog resets the create; the old
+    // save failure must not come back.
+    fireEvent.click(screen.getByText('New Steering File'))
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('Cancel'))
+    expect(screen.queryByText(/zz-save-refused/)).toBeNull()
   })
 
   it('create dialog forwards name, content and scope', async () => {
@@ -619,7 +860,7 @@ describe('SteeringTab', () => {
 
     const trigger = screen.getByRole('button', { name: 'Scope' })
     fireEvent.click(trigger)
-    // Named, not bare: the file list on the page behind the dialog is a listbox too.
+    // Named, not bare: a bare query would match any other listbox on the page behind the dialog.
     await screen.findByRole('listbox', { name: 'Scope' })
 
     // Still LISTED — the point of a per-option disabled over dropping the row is
@@ -689,7 +930,6 @@ describe('SteeringTab', () => {
 
   it('sends the active chat slot as the session key on every verb', async () => {
     store.dispatch(setActiveSlot('chat-7'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
 
     // The list and the detail both carry it, and both query keys include it, so
@@ -698,6 +938,7 @@ describe('SteeringTab', () => {
     await waitFor(() => expect(mockApi.steeringFile).toHaveBeenCalledWith('user/personal.md', 'dashboard:chat-7'))
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalledWith('user/personal.md', 'dashboard:chat-7', 'pk-listed'))
   })
 
@@ -725,7 +966,7 @@ describe('SteeringTab', () => {
     await waitFor(() => expect(screen.getByText('Edit')).toBeEnabled())
     fireEvent.click(screen.getByText('Edit'))
     fireEvent.click(screen.getByText('Save'))
-    await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# Personal\nbody', 'dashboard:chat-2', 'pk-listed', undefined))
+    await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# Personal\nbody', 'dashboard:chat-2', 'pk-listed', undefined, BASE))
   })
 
   it('commits a scope change through the dropdown', async () => {
@@ -747,10 +988,10 @@ describe('SteeringTab', () => {
 
   it('surfaces mutation errors inline', async () => {
     mockApi.deleteSteering.mockRejectedValue(new Error('restricted session cannot modify steering files'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(screen.getByText('restricted session cannot modify steering files')).toBeInTheDocument())
   })
 
@@ -780,11 +1021,11 @@ describe('SteeringTab', () => {
     mockApi.steeringFile
       .mockResolvedValueOnce({ key: 'user/personal.md', content: 'OLD deleted body', path: '~/x', source: 'user' })
       .mockResolvedValue({ key: 'user/personal.md', content: 'NEW recreated body', path: '~/x', source: 'user' })
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByTestId('md')).toHaveTextContent('OLD deleted body'))
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.deleteSteering).toHaveBeenCalled())
 
     fireEvent.click(screen.getByText('New Steering File'))
@@ -811,11 +1052,11 @@ describe('SteeringTab', () => {
     // cannot answer "which project did the user think they were editing". The
     // listing's fingerprint can, and the server refuses on a mismatch.
     store.dispatch(setActiveSlot('chat-9'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.deleteSteering)
       .toHaveBeenCalledWith('user/personal.md', 'dashboard:chat-9', 'pk-listed'))
   })
@@ -825,12 +1066,12 @@ describe('SteeringTab', () => {
     // them up would let the user hit the same refusal again.
     mockApi.deleteSteering.mockRejectedValue(
       new FakeApiError(409, 'the project is no longer active', JSON.stringify({ code: 'steering_project_changed' })))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     const listCalls = mockApi.steeringFiles.mock.calls.length
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.steeringFiles.mock.calls.length).toBeGreaterThan(listCalls))
   })
 
@@ -838,12 +1079,12 @@ describe('SteeringTab', () => {
     // Only a superseded-project refusal is fixed by refetching; a permission
     // error would just spin the list.
     mockApi.deleteSteering.mockRejectedValue(new Error('restricted session cannot modify steering files'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     const listCalls = mockApi.steeringFiles.mock.calls.length
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(screen.getByText(/restricted session/)).toBeInTheDocument())
     expect(mockApi.steeringFiles.mock.calls.length).toBe(listCalls)
   })
@@ -886,20 +1127,20 @@ describe('SteeringTab', () => {
     fireEvent.click(screen.getByText('Save'))
     await waitFor(() => expect(mockApi.updateSteering).toHaveBeenCalled())
     // pk-A — the project the CONTENT came from — never pk-B.
-    expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# draft from A', undefined, 'pk-A', undefined)
+    expect(mockApi.updateSteering).toHaveBeenCalledWith('user/personal.md', '# draft from A', undefined, 'pk-A', undefined, BASE)
   })
 
   it('does not serve one project\'s cached body as another project\'s same-named file', async () => {
     // `workspace/api.md` names a different file per project, so the detail query
     // key must carry the project or the cache answers for the wrong one.
     mockApi.steeringFiles.mockResolvedValue({ ...FILES, project_key: 'pk-A' })
-    mockApi.steeringFile.mockResolvedValue({ key: 'user/personal.md', content: 'BODY FROM A', path: '~/x', source: 'user' })
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE, key: 'user/personal.md', content: 'BODY FROM A', path: '~/x', source: 'user' })
     renderTab()
     await waitFor(() => expect(screen.getByTestId('md')).toHaveTextContent('BODY FROM A'))
     const before = mockApi.steeringFile.mock.calls.length
 
     mockApi.steeringFiles.mockResolvedValue({ ...FILES, project_key: 'pk-B' })
-    mockApi.steeringFile.mockResolvedValue({ key: 'user/personal.md', content: 'BODY FROM B', path: '~/x', source: 'user' })
+    mockApi.steeringFile.mockResolvedValue({ hash: BASE, key: 'user/personal.md', content: 'BODY FROM B', path: '~/x', source: 'user' })
     fireEvent.click(screen.getByLabelText('Refresh steering files'))
 
     // A refetch under the new project key, not a cache hit on the old one.
@@ -932,12 +1173,12 @@ describe('SteeringTab', () => {
     mockApi.steeringFiles.mockResolvedValue({ ...FILES, project_key: 'pk-A' })
     mockApi.deleteSteering.mockRejectedValue(
       new FakeApiError(409, 'the project is no longer active', JSON.stringify({ code: 'steering_project_changed' })))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     const listCalls = mockApi.steeringFiles.mock.calls.length
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(mockApi.steeringFiles.mock.calls.length).toBeGreaterThan(listCalls))
   })
 
@@ -949,12 +1190,12 @@ describe('SteeringTab', () => {
     // wording that shares NOTHING with the old regex.
     mockApi.deleteSteering.mockRejectedValue(
       new FakeApiError(409, 'totally reworded server text', JSON.stringify({ code: 'steering_project_changed' })))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     const listCalls = mockApi.steeringFiles.mock.calls.length
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     // Still recognised: refetched, and shown the localized conflict copy rather
     // than the server's prose.
     await waitFor(() => expect(mockApi.steeringFiles.mock.calls.length).toBeGreaterThan(listCalls))
@@ -987,12 +1228,12 @@ describe('SteeringTab', () => {
     // moved when something else entirely happened.
     mockApi.deleteSteering.mockRejectedValue(
       new FakeApiError(409, 'that file is locked by another writer', JSON.stringify({ code: 'steering_locked' })))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     const listCalls = mockApi.steeringFiles.mock.calls.length
 
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(screen.getByText(/locked by another writer/)).toBeInTheDocument())
     expect(screen.queryByText(/this list has been refreshed/)).not.toBeInTheDocument()
     // And no refetch, because nothing says the listing is stale.
@@ -1004,10 +1245,10 @@ describe('SteeringTab', () => {
     // server's own reason, which is often the only actionable detail.
     mockApi.deleteSteering.mockRejectedValue(
       new FakeApiError(403, 'restricted session cannot modify steering files', '{}'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     renderTab()
     await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument())
     fireEvent.click(screen.getByText('Delete'))
+    await confirmAction('Delete')
     await waitFor(() => expect(screen.getByText(/restricted session cannot modify/)).toBeInTheDocument())
   })
 
@@ -1095,7 +1336,6 @@ describe('SteeringTab', () => {
   })
 })
 
-
 describe('steeringBody', () => {
   it('removes a leading front-matter block', () => {
     expect(steeringBody('---\ninclusion: manual\n---\n# Title\nbody\n')).toBe('# Title\nbody\n')
@@ -1118,5 +1358,40 @@ describe('steeringBody', () => {
 
   it('handles CRLF', () => {
     expect(steeringBody('---\r\ninclusion: manual\r\n---\r\n# T\r\n')).toBe('# T\r\n')
+  })
+})
+
+describe('SteeringTab filter selection (#20262)', () => {
+  // A file listed first whose description mentions the query, then the file
+  // the user actually typed.
+  const MENTIONS = {
+    ...FILES,
+    files: [
+      { ...FILES.files[0], key: 'user/notes.md', name: 'notes.md', rel: 'notes.md', description: 'Notes on the api' },
+      FILES.files[1],
+    ],
+  }
+  const lastOpened = () => mockApi.steeringFile.mock.calls.at(-1)?.[0]
+
+  it('opens the file whose name matches the filter, not the first row', async () => {
+    mockApi.steeringFiles.mockResolvedValue(MENTIONS)
+    renderTab()
+    await waitFor(() => expect(lastOpened()).toBe('user/notes.md'))
+
+    fireEvent.change(screen.getByPlaceholderText(/filter steering/i), { target: { value: 'api' } })
+    // Both rows stay listed; the open file is the one that was typed.
+    await waitFor(() => expect(lastOpened()).toBe('workspace/api.md'))
+    expect(screen.getAllByText('notes.md').length).toBeGreaterThan(0)
+  })
+
+  it('keeps a file the user clicked while the filter still shows it', async () => {
+    mockApi.steeringFiles.mockResolvedValue(MENTIONS)
+    renderTab()
+    await waitFor(() => expect(lastOpened()).toBe('user/notes.md'))
+    fireEvent.click(screen.getAllByText('notes.md')[0])
+
+    fireEvent.change(screen.getByPlaceholderText(/filter steering/i), { target: { value: 'api' } })
+    await waitFor(() => expect(screen.getByText('api.md')).toBeInTheDocument())
+    expect(lastOpened()).toBe('user/notes.md')
   })
 })

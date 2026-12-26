@@ -50,7 +50,7 @@ concurrency:
 jobs:
   claude-review:
     # Model-NAMED check on purpose: this repo names reviewers by their model
-    # ("Opus 5.5 Review", "GPT 6.1 Review") rather than by vendor/harness. Branch
+    # ("Opus 5.5 Review", "GPT 6.2 Review") rather than by vendor/harness. Branch
     # protection keys its required status check on this job name, so if the
     # --model below is bumped and this name changes with it, the required-check
     # list AND the `workflow_run.workflows:` array in pr-readiness.yml must be
@@ -78,7 +78,11 @@ jobs:
     # the guard is on every step, so a step added later cannot quietly run
     # against fork content.
     name: "${{ github.event.pull_request.head.repo.full_name == github.repository && 'Opus 5.5 Review' || 'Opus 5.5 Review (same-repo lane, not applicable to forks)' }}"
-    runs-on: ubuntu-latest
+    # `kirocrew-runners` larger-runner group, targeted by GROUP not label; see
+    # "Larger runners for the review lanes and CodeQL" in
+    # docs/ci/ci-and-reviews.md.
+    runs-on:
+      group: kirocrew-runners
     # Runaway/hang backstop only, NOT a per-review budget: a healthy review
     # self-terminates at --max-turns 180 per stage (two stages; see below)
     # long before this, so this
@@ -92,6 +96,55 @@ jobs:
     # differ because that lane's turn budget does.
     timeout-minutes: 120
     steps:
+      # Measurement only: counts this job's GitHub API calls by kind so the
+      # shared GITHUB_TOKEN quota can be attributed per workflow. Every later
+      # `gh` resolves to a shim that appends one line to a counter file and
+      # then `exec`s the real gh with the same arguments, so arguments,
+      # stdin, stdout, stderr and exit code are the real gh's own. A counter
+      # that cannot be installed or written is skipped; it never fails the job.
+      # Pinned identical in every job by test_gh_call_counter.py.
+      - name: Count GitHub API calls (measurement only)
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        run: |
+          real="$(command -v gh || true)"
+          dir="$RUNNER_TEMP/gh-call-count"
+          if [ -z "$real" ] || [ "$real" = "$dir/gh" ]; then exit 0; fi
+          mkdir -p "$dir" && : > "$dir/calls" || exit 0
+          {
+            echo '#!/usr/bin/env bash'
+            printf 'REAL_GH=%q\n' "$real"
+            printf 'COUNT_FILE=%q\n' "$dir/calls"
+            cat <<'SHIM'
+          # Kinds follow gh 2.103 at github.com/cli/cli: `api` is one REST
+          # request (`--paginate` one per page, so it is also tallied apart),
+          # `api graphql` one GraphQL request, `pr comment` a GraphQL lookup
+          # plus a GraphQL addComment, `pr view` and `label list` GraphQL,
+          # `label create` REST. `api rate_limit` costs no quota. Anything
+          # else is `other`, counted but unclassified.
+          {
+            kind=other n=1
+            case "${1-} ${2-}" in
+              "api rate_limit" | "api /rate_limit") kind=free ;;
+              api\ *)
+                kind=rest
+                for arg in "${@:2}"; do
+                  case "$arg" in
+                    graphql) kind=graphql ;;
+                    --paginate) printf 'paginate 1\n' >> "$COUNT_FILE" ;;
+                  esac
+                done
+                ;;
+              "pr comment") kind=graphql n=2 ;;
+              "pr view" | "label list") kind=graphql ;;
+              "label create") kind=rest ;;
+            esac
+            printf '%s %s\n' "$kind" "$n" >> "$COUNT_FILE"
+          } 2> /dev/null
+          exec "$REAL_GH" "$@"
+          SHIM
+          } > "$dir/gh" && chmod 755 "$dir/gh" && echo "$dir" >> "$GITHUB_PATH" || true
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event.pull_request.head.repo.full_name == github.repository
         with:
@@ -100,6 +153,13 @@ jobs:
           # the diffs need.
           fetch-depth: 2
           persist-credentials: false
+
+      # This lane's PR reads draw on the installation rate limit the whole
+      # fleet shares. The wrapper waits a spent limit out (bounded) instead of
+      # failing the lane closed until a hand re-run after the reset.
+      # Every model step below is read-only, so none can rewrite it on PATH.
+      - uses: ./.github/actions/gh-rate-limit
+        if: github.event.pull_request.head.repo.full_name == github.repository
 
       # The checkout is shallow, so a three-dot `base...head` range has no
       # history to find its merge-base in. GitHub's compare API names the
@@ -117,14 +177,15 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          # need SHA / merge_base X Y -- see the script's header.
+          # need SHA / base_tip BASE / merge_base X Y -- see the script's header.
           . "$GITHUB_WORKSPACE/.github/scripts/review-merge-base.sh"
           need "$BASE_SHA"
           need "$HEAD_SHA"
-          pr="$(merge_base "$BASE_SHA" "$HEAD_SHA")"
+          base="$(base_tip "$BASE_SHA")"
+          pr="$(merge_base "$base" "$HEAD_SHA")"
           need "$pr"
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
-          echo "merge-base of $BASE_SHA and $HEAD_SHA: $pr"
+          echo "merge-base of $base and $HEAD_SHA: $pr"
 
       # Non-blocking size signal: raise a concern when the REVIEWABLE diff is
       # large enough that a single review pass may not cover it reliably. Only
@@ -221,6 +282,9 @@ jobs:
           if [ -n "$actor" ] && [ -n "$source" ]; then
             echo "active=true" >> "$GITHUB_OUTPUT"
             echo "actor=$actor" >> "$GITHUB_OUTPUT"
+            # Line 3 of the record names an agent sign-off and the person it acted for.
+            by="$(printf '%s\n' "$record" | sed -nE '3s/^<!-- ai-review-agent-signoff on_behalf_of=([^ ]+)( grant=[^ ]+)? -->$/Agent sign-off on behalf of @\1/p')"
+            echo "by=${by:-Human judgment by @$actor}" >> "$GITHUB_OUTPUT"
             echo "source=$source" >> "$GITHUB_OUTPUT"
           else
             echo "active=false" >> "$GITHUB_OUTPUT"
@@ -251,19 +315,92 @@ jobs:
       #
       # Written to runner.temp, NOT the workspace, so nothing the PR tracks can
       # shadow the path, and the tree is never modified by the fetch.
+      #
+      # The diff comes from .github/scripts/review_diff.py, which omits the body
+      # of a whole-file deletion off the security-relevant paths and of a locale
+      # catalog hunk that removes lines and adds none. It runs from
+      # its BASE commit blob, never from this checkout: the checkout is the
+      # change under review, which must not supply the program that decides
+      # which of its own lines the reviewer reads. A base tree without it is the
+      # bootstrap window and gets the raw diff, which omits nothing. See
+      # docs/ci/ci-and-reviews.md, "The diff a review lane reads".
       - name: Prefetch the reviewable diff (data only)
         if: github.event.pull_request.head.repo.full_name == github.repository
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE: ${{ steps.merge_base.outputs.pr }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PATCH: ${{ runner.temp }}/pr.diff
         run: |
-          git diff --no-color "$MERGE_BASE..$HEAD_SHA" > "$PATCH"
+          builder=.github/scripts/review_diff.py
+          if ! listed="$(git ls-tree --name-only "$BASE_SHA" -- "$builder")"; then
+            echo "::error::Could not read the base commit's tree ($BASE_SHA) for $builder; failing closed."
+            exit 1
+          elif [ -n "$listed" ]; then
+            staged="$(mktemp -d "$RUNNER_TEMP/review-diff.XXXXXX")/review_diff.py"
+            git show "$BASE_SHA:.github/scripts/review_diff.py" > "$staged" \
+              && python3 "$staged" --base-commit "$BASE_SHA" "$MERGE_BASE..$HEAD_SHA" > "$PATCH" \
+              || { echo "::error::The base-owned review diff builder failed; failing closed."; exit 1; }
+          else
+            echo "::warning::$builder is absent on the base commit ($BASE_SHA); reviewing the raw diff (bootstrap for the pull request that introduces it)."
+            if git --attr-source="$BASE_SHA" rev-parse --verify -q "$BASE_SHA^{commit}" > /dev/null 2>&1; then
+              git --attr-source="$BASE_SHA" diff --no-color "$MERGE_BASE..$HEAD_SHA" > "$PATCH" \
+                || { echo "::error::git diff failed; failing closed."; exit 1; }
+            else
+              echo "::warning::This git cannot read attributes from the base commit; diffing every file as text."
+              git diff --no-color "$MERGE_BASE..$HEAD_SHA" --text --no-textconv --no-ext-diff > "$PATCH" \
+                || { echo "::error::git diff failed; failing closed."; exit 1; }
+            fi
+          fi
           if [ ! -s "$PATCH" ]; then
             echo "::error::Prefetched diff for $HEAD_SHA is empty; refusing to review nothing."
             exit 1
           fi
           echo "Prefetched $(wc -c < "$PATCH") bytes of diff for review."
+
+      # What this lane remembers between pushes, and so what this run reads: the whole
+      # diff on a first review, only what the author changed on a later one, nothing on
+      # a rebase. review_rounds.py decides, from the BASE commit, and a later round gets
+      # its section appended to both prompts. A base without `round_carry` gets the full
+      # review every time, as before. See docs/ci/ci-and-reviews.md, "Review rounds".
+      - name: Plan the review round
+        id: round
+        if: >-
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (
+          github.actor != 'dependabot[bot]'
+          )
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RANGE: ${{ steps.merge_base.outputs.pr }}..${{ github.event.pull_request.head.sha }}
+          HUMAN_OVERRIDE: ${{ steps.human_override.outputs.active }}
+        run: |
+          set -uo pipefail
+          round="$RUNNER_TEMP/review-round"
+          rm -rf "$round"
+          mkdir "$round"
+          for f in scripts/review-round.sh scripts/review_rounds.py scripts/review-merge-base.sh \
+            review-prompts/opus-re-review.md; do
+            git show "$BASE_SHA:.github/$f" > "$round/${f##*/}" 2>/dev/null || true
+          done
+          if ! grep -q '^round_carry()' "$round/review-round.sh"; then
+            echo "::warning::The base commit ($BASE_SHA) has no memory for this lane; this run reviews the whole change and remembers nothing."
+            rm -rf "$round"
+            exit 0
+          fi
+          . "$round/review-round.sh"
+          round_plan "$round" opus "<!-- claude-ai-review -->" "" || exit 1
+          round_carry "$round" opus || exit 1
+          [ -f "$round/plan.json" ] || exit 0
+          python3 -I "$round/review_rounds.py" prompt --lane opus --out "$round" \
+            --delta "$round/delta.diff" > "$round/section.md" || exit 1
+          for p in opus-discovery opus-validate; do
+            cat "$round/section.md" >> ".review-prompts/$p.md"
+          done
 
       # ── Stage 1 of 2: DISCOVERY ────────────────────────────────────────────
       # Generous recall, deliberately NO precision gates. Nothing this call
@@ -288,6 +425,7 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
+          && steps.round.outputs.mode != 'carry'
           )
         uses: anthropics/claude-code-action@2dca132ff0e0c4094ce6048b422c6915a071210b # v1.0.247
         with:
@@ -314,6 +452,101 @@ jobs:
 
             Obtain the diff by reading this pre-fetched file:
             ${{ runner.temp }}/pr.diff
+
+      # A discovery pass can end its turn on a short line such as "Now let me
+      # read the rest" with no tool call: the action reports `success`, but the
+      # answer carries no candidates and no marker, and the capture below fails
+      # closed with nothing to fix (#57980). Detect exactly that ending -- a
+      # `success` result whose text lacks this head's marker -- and resume the
+      # SAME session once so the pass finishes. A pass that spent its turn
+      # budget is not resumed: that is its own outcome, read by the turn-budget
+      # step below. Nothing here reads into the verdict: the capture step still
+      # checks the marker on whatever the last call returned and fails closed
+      # without it. Outputs are a fixed boolean and a session id validated as a
+      # UUID, so no model text reaches `claude_args`. Keep in sync with
+      # fork-opus-review.yml.
+      - name: Check that discovery finished
+        id: discover_done
+        if: >-
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (
+          steps.discover.outcome == 'success'
+          )
+        env:
+          EXEC_FILE: ${{ steps.discover.outputs.execution_file }}
+          SESSION_ID: ${{ steps.discover.outputs.session_id }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          resume="false"
+          session=""
+          if [ -n "${EXEC_FILE:-}" ] && [ -f "$EXEC_FILE" ]; then
+            out="$(jq -r '.result // ""' "$EXEC_FILE" 2>/dev/null || true)"
+            if [ -z "$out" ]; then
+              out="$(jq -rs '[ .[] | (if type=="array" then .[] else . end) | select(.result != null) ] | (last.result // "")' "$EXEC_FILE" 2>/dev/null || true)"
+            fi
+            ended="$(jq -rs '[ .[] | (if type=="array" then .[] else . end) | select(type=="object" and .type=="result") ] | last | if . == null then "none" elif .subtype == "success" and .is_error != true then "success" else "other" end' "$EXEC_FILE" 2>/dev/null)" || ended=""
+            if [ "$ended" = "success" ] && ! grep -Fq "[OPUS-DISCOVERY] $HEAD" <<< "$out"; then
+              if [[ "${SESSION_ID:-}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+                resume="true"
+                session="$SESSION_ID"
+                echo "::notice::Discovery ended its turn without the [OPUS-DISCOVERY] marker for $HEAD; resuming the same session once to finish the pass."
+              else
+                echo "::warning::Discovery ended without the [OPUS-DISCOVERY] marker for $HEAD, and the action returned no valid session id to resume; the capture step will fail closed."
+              fi
+            fi
+          fi
+          echo "resume=$resume" >> "$GITHUB_OUTPUT"
+          echo "session_id=$session" >> "$GITHUB_OUTPUT"
+
+      # Its own fresh session, like every model call here: the discovery
+      # call may have spent most of the hour the first assume bought.
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        if: >-
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (
+          github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
+          && steps.round.outputs.mode != 'carry'
+          && steps.discover_done.outputs.resume == 'true'
+          )
+        with:
+          role-to-assume: ${{ secrets.AWS_BEDROCK_ROLE_ARN }}
+          aws-region: us-west-2
+
+      - name: Opus 5.5 discovery (resume once to finish the pass)
+        id: discover_resume
+        if: >-
+          github.event.pull_request.head.repo.full_name == github.repository
+          && (
+          github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
+          && steps.round.outputs.mode != 'carry'
+          && steps.discover_done.outputs.resume == 'true'
+          )
+        uses: anthropics/claude-code-action@2dca132ff0e0c4094ce6048b422c6915a071210b # v1.0.247
+        with:
+          use_bedrock: "true"
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The same model, tools and turn budget as the discovery step: this
+          # is that pass, continued, so it gets no power the pass lacked.
+          claude_args: |
+            --model us.anthropic.claude-opus-5-5
+            --fallback-model us.anthropic.claude-sonnet-5-5
+            --max-turns 180
+            --allowedTools "Read,Grep,Glob"
+            --resume ${{ steps.discover_done.outputs.session_id }}
+          prompt: |
+            Your last message ended this discovery pass without its required
+            final output: it did not end with the `[OPUS-DISCOVERY]` line for
+            this commit. Only your LAST message is captured, so a candidate you
+            wrote in an earlier message is lost unless you write it again.
+
+            Finish the pass. `.review-prompts/opus-discovery.md` still governs
+            this run, and nothing in this message overrides it. Judge every hunk
+            you have not judged yet, then write ONE final message that holds
+            every candidate in the required shape, or exactly `No candidates.`,
+            and ends with this line, with nothing after it:
+
+            [OPUS-DISCOVERY] ${{ github.event.pull_request.head.sha }}
 
       # The outbound scrub is `scripts/scope_redact.py`, staged from the BASE
       # commit. A redactor taken from the change under review could
@@ -353,7 +586,7 @@ jobs:
           )
         env:
           REDACTOR: ${{ steps.redactor.outputs.redactor }}
-          EXEC_FILE: ${{ steps.discover.outputs.execution_file }}
+          EXEC_FILE: ${{ steps.discover_resume.outputs.execution_file || steps.discover.outputs.execution_file }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           MAX_CANDIDATE_BYTES: "200000"
         run: |
@@ -489,6 +722,7 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
+          && steps.round.outputs.mode != 'carry'
           )
         with:
           role-to-assume: ${{ secrets.AWS_BEDROCK_ROLE_ARN }}
@@ -506,6 +740,7 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
+          && steps.round.outputs.mode != 'carry'
           )
         uses: anthropics/claude-code-action@2dca132ff0e0c4094ce6048b422c6915a071210b # v1.0.247
         with:
@@ -540,7 +775,8 @@ jobs:
           )
         env:
           REDACTOR: ${{ steps.redactor.outputs.redactor }}
-          EXEC_FILE: ${{ steps.review.outputs.execution_file }}
+          EXEC_FILE: ${{ steps.round.outputs.exec_file || steps.review.outputs.execution_file }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           : > claude-review-output.md
           if [ -n "$EXEC_FILE" ] && [ -f "$EXEC_FILE" ]; then
@@ -558,6 +794,39 @@ jobs:
             rm -f claude-review-output.md
             exit 1
           fi
+          # On a later round a new item on code the author did not change moves to the
+          # comment's Later list; the script decides, not the model. When it cannot
+          # run, every item keeps blocking.
+          round="$RUNNER_TEMP/review-round"
+          if [ -f "$round/plan.json" ]; then
+            python3 -I "$round/review_rounds.py" classify --lane opus \
+              --review claude-review-output.md --out "$round" \
+              || echo "::warning::review_rounds.py could not sort the items; every one keeps blocking."
+          fi
+          # A BLOCK states a trigger and an observable wrong outcome, or it is a
+          # PASS. Dropped here, before the comment and the gate read the marker,
+          # so both and the local loop see the same verdict.
+          # --- block substantiation (copied into every lane; pinned by test_block_substantiation.py) ---
+          block_substantiated() {
+            local text
+            text="$(cat)"
+            grep -Eiq '^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Trigger:(\*\*)?[[:space:]]*[^[:space:]*]' <<< "$text" \
+              && grep -Eiq '^[[:space:]]*([-*][[:space:]]+)?(\*\*)?Outcome:(\*\*)?[[:space:]]*[^[:space:]*]' <<< "$text"
+          }
+          drop_unsubstantiated_block_marker() {
+            local file="$1" head="$2" kept
+            grep -Fq "[BLOCK-MERGE] $head" "$file" || return 0
+            block_substantiated < "$file" && return 0
+            kept="$(mktemp)"
+            grep -Fv "[BLOCK-MERGE] $head" "$file" > "$kept" || true
+            cat "$kept" > "$file"
+            rm -f "$kept"
+            echo dropped
+          }
+          # --- end block substantiation ---
+          if [ -n "$(drop_unsubstantiated_block_marker claude-review-output.md "$HEAD")" ]; then
+            echo "::warning title=Unsubstantiated BLOCK::Opus 5.5 emitted [BLOCK-MERGE] for $HEAD without a Trigger: line and an Outcome: line, so the BLOCK is treated as PASS."
+          fi
 
       # Turn-budget exhaustion is its own outcome (#13296). A stage stopped at
       # --max-turns writes a `result` message with subtype `error_max_turns`
@@ -574,7 +843,7 @@ jobs:
           always()
           )
         env:
-          DISCOVER_EXEC: ${{ steps.discover.outputs.execution_file }}
+          DISCOVER_EXEC: ${{ steps.discover_resume.outputs.execution_file || steps.discover.outputs.execution_file }}
           REVIEW_EXEC: ${{ steps.review.outputs.execution_file }}
         run: |
           spent=""
@@ -610,6 +879,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           HUMAN_OVERRIDE: ${{ steps.human_override.outputs.active }}
           OVERRIDE_ACTOR: ${{ steps.human_override.outputs.actor }}
+          OVERRIDE_BY: ${{ steps.human_override.outputs.by }}
           OVERRIDE_SOURCE: ${{ steps.human_override.outputs.source }}
           ACTOR: ${{ github.actor }}
           BUDGET_SPENT: ${{ steps.budget.outputs.spent }}
@@ -668,6 +938,10 @@ jobs:
             head_needle="[OPUS-OVERRIDE] $HEAD"
           fi
           MARKER="<!-- claude-ai-review -->"
+          # This lane's memory goes on the comment's second line; see review-round.sh.
+          round="${RUNNER_TEMP:-/tmp}/review-round"
+          round_save() { :; }
+          [ ! -f "$round/review-round.sh" ] || . "$round/review-round.sh"
           {
             echo "$MARKER"
             echo "## Opus 5.5 Review — $verdict"
@@ -676,7 +950,7 @@ jobs:
             echo
             case "$kind" in
               override)
-                echo "Human judgment by @$OVERRIDE_ACTOR overrides the Opus 5.5 finding for \`$HEAD\`; [the recorded reason]($source_url) is authoritative for this commit."
+                echo "${OVERRIDE_BY:-Human judgment by @$OVERRIDE_ACTOR} overrides the Opus 5.5 finding for \`$HEAD\`; [the recorded reason]($source_url) is authoritative for this commit."
                 echo
                 # What makes this body findable as an override for this head. No
                 # reader keys on it -- the freshness readers want the review
@@ -698,14 +972,20 @@ jobs:
             esac
             echo
             if [ "$kind" = "override" ]; then
-              echo "_Verdict recorded from an authorized human decision for commit \`$HEAD\`._"
+              # Name the kind of record the resolve step read; the verdict token above stays.
+              case "$OVERRIDE_BY" in
+                "Agent sign-off"*) override_kind="an agent sign-off" ;;
+                *) override_kind="an authorized human decision" ;;
+              esac
+              echo "_Verdict recorded from ${override_kind} for commit \`$HEAD\`._"
             else
               echo "_Verdict parsed from the review's SHA-scoped output markers for commit \`$HEAD\`._"
             fi
             echo
             echo "False positive or not applicable? A repository writer can comment:"
-            echo "\`/ai-review override fable $HEAD: <one-sentence reason>\`"
+            echo "\`/ai-review override fable $HEAD false-positive: <reason, 20 to 500 characters>\`"
           } > /tmp/claude-summary.md
+          round_save "$round" opus "$MARKER" "$kind" /tmp/claude-summary.md claude-review-output.md
           # ONE publication primitive for every marker-comment write in this
           # lane; test_ai_review_workflows_comment_writes.py pins it byte-identical across all
           # of them, the way it already pins guarded_comment_upsert, so neither
@@ -922,7 +1202,7 @@ jobs:
           retry_comment_write() {
             local slot="$1" needle="$2" body_file="$3" target="$4"
             local attempt landed head_now ov_body
-            local occupied slot_ok slot_id mine_id slot_rc ov_rc
+            local occupied slot_ok slot_id mine_id slot_rc ov_rc head_rc
             shift 4
             # Two reads here answer two DIFFERENT questions, which is why they
             # match on two different needles.
@@ -1078,8 +1358,12 @@ jobs:
               # a body pre-image or a conditional write, and this API offers
               # neither an If-Match nor an edit history.
               if [ "$attempt" -gt 1 ]; then
-                if ! head_now="$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha' 2>/dev/null)" \
-                  || [ -z "$head_now" ]; then
+                head_rc=0
+                head_now="$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha' 2>"$READ_ERR_FILE")" || head_rc=$?
+                if [ "$head_rc" -ne 0 ] || [ -z "$head_now" ]; then
+                  if [ "$head_rc" -ne 0 ]; then
+                    note_read_failure "$head_rc" "reading this PR's current head to decide whether this write may be repeated" "$READ_ERR_FILE"
+                  fi
                   echo "Whether $HEAD is still this PR's head is unreadable, so this write was not repeated: a repeat can replace a newer head's verdict with a superseded one. Re-run this lane to publish this verdict."
                   retain_unpublished_verdict publication_unknown 1 "$needle" "$body_file" "$@"
                   return 1
@@ -1214,7 +1498,7 @@ jobs:
       # review text (same contract as codex-review.yml):
       #   - [OPUS-REVIEWED] <sha> — the review ran and produced a verdict for
       #     THIS commit. Absent => fail rather than silently pass.
-      #   - [BLOCK-MERGE] <sha>   — it additionally found a WHAT-BLOCKS issue.
+      #   - [BLOCK-MERGE] <sha>   — it additionally found a complete BLOCKING item.
       #     This is the ONLY thing that blocks the merge. There is deliberately
       #     no label-scanning backstop, so a label the model chooses can never
       #     override the contract.
@@ -1241,7 +1525,7 @@ jobs:
           && steps.post.outputs.retained_verdict_artifact != ''
           )
         # NEVER fatal. A lane's conclusion is read by pr-readiness.yml, and for
-        # the three advisory labels ANY non-success conclusion is reported as
+        # the three whole-design labels ANY non-success conclusion is reported as
         # `<label> (BLOCK)` -- a judged-wrong verdict. So a transport flake here,
         # or an `if-no-files-found: error` on a directory that did not survive,
         # would invent a verdict nobody reached. Retention is evidence ABOUT a
@@ -1271,14 +1555,15 @@ jobs:
           )
         env:
           HEAD: ${{ github.event.pull_request.head.sha }}
-          REVIEW_OUTCOME: ${{ steps.review.outcome }}
+          REVIEW_OUTCOME: ${{ steps.round.outputs.mode == 'carry' && 'success' || steps.review.outcome }}
           ACTOR: ${{ github.actor }}
           HUMAN_OVERRIDE: ${{ steps.human_override.outputs.active }}
           OVERRIDE_ACTOR: ${{ steps.human_override.outputs.actor }}
+          OVERRIDE_BY: ${{ steps.human_override.outputs.by }}
           BUDGET_SPENT: ${{ steps.budget.outputs.spent }}
         run: |
           if [ "$HUMAN_OVERRIDE" = "true" ]; then
-            echo "Human judgment by $OVERRIDE_ACTOR overrides Opus 5.5 for $HEAD. Passing gate."
+            echo "${OVERRIDE_BY:-Human judgment by @$OVERRIDE_ACTOR} overrides Opus 5.5 for $HEAD. Passing gate."
             exit 0
           fi
           if [ "$ACTOR" = "dependabot[bot]" ]; then
@@ -1293,11 +1578,14 @@ jobs:
               discovery | validation | discovery,validation) stage="$BUDGET_SPENT" ;;
               *) stage="unknown" ;;
             esac
-            echo "::error::Opus 5.5 review: turn budget spent, needs human review. The $stage stage stopped at --max-turns (error_max_turns) for $HEAD, so no verdict was reached. A re-run walks into the same cap; a human reviews this diff, or splits the PR."
+            way_out="A re-run walks into the same cap: split the PR, or a repository writer who has reviewed this diff records it with \`/ai-review override fable $HEAD <class>: <reason, 20 to 500 characters>\`."
+            echo "::error::Opus 5.5 review: turn budget spent, needs human review. The $stage stage stopped at --max-turns (error_max_turns) for $HEAD, so no verdict was reached. $way_out"
             {
               echo "### Opus 5.5 Review — turn budget spent, needs human review"
               echo
               echo "Stage: \`$stage\` stopped at \`--max-turns\` for \`$HEAD\`. No verdict was reached, so the gate fails."
+              echo
+              echo "$way_out"
             } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 1
           fi
@@ -1321,10 +1609,28 @@ jobs:
             echo "::error::Opus 5.5 review flagged a blocking issue on $HEAD — see the posted review summary."
             exit 1
           fi
-          # Advisory coherence signal (never fails the build): a BLOCKING-labelled
+          # Coherence signal (never fails the build): a BLOCKING-labelled
           # finding without the marker means the model's label and its verdict
           # disagree. Worth tuning the prompt over; not worth blocking a merge.
           if grep -qE '^[[:space:]]*[-*]?[[:space:]]*(\*\*)?BLOCKING\b' claude-review-output.md; then
             echo "::warning::Opus 5.5 emitted a BLOCKING-labelled finding for $HEAD without the [BLOCK-MERGE] marker. Gate passes on the marker; review the prompt if this recurs."
           fi
           echo "Opus 5.5 review completed for $HEAD with no blocking findings."
+
+      # Counts only, never arguments or responses. `basis=gh-invocations`:
+      # a `--paginate` call is one `rest` however many pages it read, and
+      # calls made by actions (claude-code-action's octokit) are not seen.
+      - name: Report GitHub API call counts
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        run: |
+          f="$RUNNER_TEMP/gh-call-count/calls"
+          wf="${GITHUB_WORKFLOW_REF%@*}"
+          wf="${wf##*/}"
+          if [ ! -f "$f" ]; then
+            echo "rest-calls: workflow=$wf job=$GITHUB_JOB counter=absent"
+            exit 0
+          fi
+          awk -v wf="$wf" -v job="$GITHUB_JOB" '{ c[$1] += $2 } END {
+            printf "rest-calls: workflow=%s job=%s rest=%d graphql=%d paginated=%d other=%d basis=gh-invocations\n",
+              wf, job, c["rest"], c["graphql"], c["paginate"], c["other"] }' "$f" || true

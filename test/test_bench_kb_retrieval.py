@@ -17,6 +17,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from stray_line_helpers import too_deep_to_decode
 
 from kiro_crew.cli_bench import bench_cmd
 from kiro_crew.eval.bench.kb_retrieval import (
@@ -905,7 +906,7 @@ class TestCli:
             )
         )
         assert rc == 1
-        assert "refusing to run" in capsys.readouterr().out
+        assert "refusing to run" in capsys.readouterr().err
 
     def test_real_embedder_refuses_when_warmup_times_out(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
@@ -930,7 +931,7 @@ class TestCli:
         )
         assert rc == 1
         assert timeouts == [120.0]
-        assert "did not become ready within 120 seconds" in capsys.readouterr().out
+        assert "did not become ready within 120 seconds" in capsys.readouterr().err
 
     def test_real_embedder_waits_and_reports_actual_model_identity(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
@@ -1065,7 +1066,7 @@ class TestRound7Fixes:
             )
         )
         assert rc == 1
-        out = capsys.readouterr().out
+        out = capsys.readouterr().err
         assert "refusing to run" in out
         assert "disk is full" in out
 
@@ -1091,7 +1092,7 @@ class TestRound7Fixes:
             )
         )
         assert rc == 1
-        assert "refusing to run" in capsys.readouterr().out
+        assert "refusing to run" in capsys.readouterr().err
 
     def test_all_abstention_golden_refuses(self, tmp_path: Path) -> None:
         """A golden set with only abstention queries must refuse, not report 0.0s.
@@ -1118,7 +1119,7 @@ class TestRound7Fixes:
     ) -> None:
         """A golden file of deeply nested JSON exits 1 with a refusal message.
 
-        Regression: ``json.loads`` raises ``RecursionError`` on ~10k nested
+        Regression: ``json.loads`` raises ``RecursionError`` on deeply nested
         arrays; it escaped ``from_json``'s JSONDecodeError conversion and the
         CLI's ``(KBGoldenSetError, UnicodeError)`` refusal handlers, printing
         an uncaught traceback. ``from_json`` now converts it at the source so
@@ -1126,7 +1127,7 @@ class TestRound7Fixes:
         provokes.
         """
         deep = tmp_path / "deep-golden.json"
-        deep.write_text("[" * 10000 + "]" * 10000)
+        deep.write_text(too_deep_to_decode())
         with pytest.raises(KBGoldenSetError, match="not valid JSON|too deeply nested"):
             KBGoldenSet.from_json(deep)
         rc = bench_cmd(
@@ -1139,7 +1140,7 @@ class TestRound7Fixes:
             )
         )
         assert rc == 1
-        assert "refusing to run" in capsys.readouterr().out
+        assert "refusing to run" in capsys.readouterr().err
 
     def test_nonregular_golden_refuses_without_reading(self) -> None:
         """A non-regular golden path (device/FIFO) refuses without consuming it.

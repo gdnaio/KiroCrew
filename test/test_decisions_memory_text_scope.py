@@ -1,24 +1,11 @@
 """The recalled-memory egress scope: what it records, what it refuses, what it preserves.
 
-``memory.recall`` sends a category neither ``skills.select`` nor ``tool.risk`` did --
-the TEXT of memories the agent wrote down in earlier conversations -- and an owner who
-consented before that point existed consented to a request carrying a message excerpt
-and candidate skill descriptions. A message excerpt is text they just typed and a
-skill description is text this build shipped; a recalled memory is neither. So consent
-to SEND is not consent to send this, and the keystone records the two separately.
+``memory.recall`` sends the text of stored memories, which general send consent does not
+cover, so the keystone records it separately. An install consented without this switch
+stays inert for the point (the reader's default and the gate's refusal).
 
-The claim these tests exist for is the one a reader cannot check by looking: an install
-that is already consented and has never seen the new switch must be INERT for the new
-point, not retroactively signed up. That is asserted from both ends -- the reader's
-default, and the gate's refusal on a real keystone.
-
-The second claim is that the two scopes are INDEPENDENT. An owner may want risky tool
-calls flagged without the contents of their memory store leaving the machine, so
-granting one must not grant the other, in either order.
-
-This suite is the ``tool_args`` one (``test_decisions_tool_args_scope.py``) adapted to
-the second scope, deliberately: the two scopes are the same mechanism, and asserting
-them in the same shape is what makes a divergence between them visible.
+The two scopes are independent: granting one never grants the other, in either order.
+Same shape as ``test_decisions_tool_args_scope.py`` so a divergence is visible.
 """
 
 from __future__ import annotations
@@ -32,6 +19,10 @@ import pytest
 from kiro_crew.decisions import consent, gate
 
 DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
+#: Where the scope is stored, which is not its name (``consent.STATE_KEY_MEMORY_TEXT``).
+STORED_KEY = consent.STATE_KEY_MEMORY_TEXT
+#: And the address it was granted for.
+FOR = "moved_scopes_endpoint"
 
 
 @pytest.fixture
@@ -66,14 +57,28 @@ class TestTheDefaultIsNarrowest:
     def test_only_a_literal_true_consents(self, keystone, value):
         """A truthy stand-in is not a deliberate yes about a new egress category."""
         keystone.write_text(
-            json.dumps({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "memory_text": value}),
+            json.dumps(
+                {
+                    "enabled": True,
+                    "endpoint": DEFAULT_ENDPOINT,
+                    FOR: DEFAULT_ENDPOINT,
+                    STORED_KEY: value,
+                }
+            ),
             encoding="utf-8",
         )
         assert consent.consented_memory_text() is False
 
     def test_a_literal_true_consents(self, keystone):
         keystone.write_text(
-            json.dumps({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "memory_text": True}),
+            json.dumps(
+                {
+                    "enabled": True,
+                    "endpoint": DEFAULT_ENDPOINT,
+                    FOR: DEFAULT_ENDPOINT,
+                    STORED_KEY: True,
+                }
+            ),
             encoding="utf-8",
         )
         assert consent.consented_memory_text() is True
@@ -93,7 +98,14 @@ class TestTheDefaultIsNarrowest:
 
     def test_this_scope_does_not_grant_the_tool_one(self, keystone):
         keystone.write_text(
-            json.dumps({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "memory_text": True}),
+            json.dumps(
+                {
+                    "enabled": True,
+                    "endpoint": DEFAULT_ENDPOINT,
+                    FOR: DEFAULT_ENDPOINT,
+                    STORED_KEY: True,
+                }
+            ),
             encoding="utf-8",
         )
         assert consent.consented_memory_text() is True
@@ -112,7 +124,10 @@ class TestEveryScopeReaderResolves:
         for name, (reader_name, category) in gate._POINT_SCOPES.items():
             reader = getattr(consent, reader_name, None)
             assert callable(reader), f"{name} names no consent reader: {reader_name}"
-            assert reader({}) is False, f"{reader_name} must read an empty state as no"
+            # ``browser`` is the one POINT scope on by default once consent stands.
+            default_on = gate.POINT_SCOPE_KEYS[name] == consent.STATE_KEY_BROWSER
+            assert reader({}) is default_on, f"{reader_name} reads an empty state wrongly"
+            assert reader({gate.POINT_SCOPE_KEYS[name]: False}) is False, reader_name
             assert category, name
 
 
@@ -122,15 +137,15 @@ class TestEveryScopeReaderResolves:
 class TestTheRoundTrip:
     def test_enabling_without_mentioning_it_grants_nothing(self, keystone):
         state = consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT)
-        assert state["memory_text"] is False
+        assert state[STORED_KEY] is False
         assert consent.consented_memory_text() is False
 
     def test_it_records_the_scope_it_was_given(self, keystone):
         state = consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT, memory_text=True)
-        assert state["memory_text"] is True
+        assert state[STORED_KEY] is True
         assert consent.consented_memory_text() is True
         # On the sealed record, not just in the returned dict.
-        assert json.loads(keystone.read_text())["memory_text"] is True
+        assert json.loads(keystone.read_text())[STORED_KEY] is True
 
     def test_the_keep_sentinel_preserves_a_recorded_scope(self, keystone):
         """An ordinary switch flip must not erase it by omission."""
@@ -203,7 +218,14 @@ class TestTheGateRefusesWithoutIt:
 
     def test_the_scope_admits_it(self, keystone):
         keystone.write_text(
-            json.dumps({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "memory_text": True}),
+            json.dumps(
+                {
+                    "enabled": True,
+                    "endpoint": DEFAULT_ENDPOINT,
+                    FOR: DEFAULT_ENDPOINT,
+                    STORED_KEY: True,
+                }
+            ),
             encoding="utf-8",
         )
         assert gate.is_enabled("memory.recall", config=_config()) is True
@@ -214,7 +236,7 @@ class TestTheGateRefusesWithoutIt:
             json.dumps({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "tool_args": True}),
             encoding="utf-8",
         )
-        assert gate.is_enabled("tool.risk", config=_config()) is True
+        assert consent.consented_tool_args() is True
         assert gate.is_enabled("memory.recall", config=_config()) is False
 
     def test_the_refusal_is_said_out_loud_once_and_names_the_category(self, keystone, caplog):
@@ -252,7 +274,7 @@ class TestTheGateRefusesWithoutIt:
                 asked.append(state)
                 raise AssertionError("nothing may be sent for an unscoped point")
 
-        monkeypatch.setattr("kiro_crew.decisions.impl_jev.JevOracle", _Oracle)
+        monkeypatch.setattr("kiro_crew.decisions.impl_systemone.SystemOneProvider", _Oracle)
         rows = [{"key": "mem-a", "snippet": "an episode"}]
         answers = await gate.decide(
             mr.POINT, mr.build_state("hi", rows), mr.build_questions(rows), config=_config()
@@ -263,11 +285,8 @@ class TestTheGateRefusesWithoutIt:
     def test_the_point_keeps_the_similarity_topk_without_the_scope(self, keystone, monkeypatch):
         """End to end through the point: the block is the one similarity chose.
 
-        And NO row is written. The scope refusal arrives as one of the gate's three
-        cheap refusals, which touch no disk by design -- the property that makes "no
-        consent leaves the log directory empty" checkable. A row here would trade
-        that for a diagnostic the application log already carries as the
-        once-per-point warning above.
+        No row is written: the gate's cheap refusals touch no disk, so "no consent leaves
+        the log directory empty" stays checkable.
         """
         import threading
 
@@ -362,7 +381,9 @@ class TestTheRoute:
         from kiro_crew.dashboard.handlers.decisions import api_decisions_consent_put
 
         resp = await api_decisions_consent_put(
-            _request({"enabled": True, "endpoint": DEFAULT_ENDPOINT, "memory_text": True})
+            _request(
+                {"enabled": True, "endpoint": DEFAULT_ENDPOINT, consent.STATE_KEY_MEMORY_TEXT: True}
+            )
         )
         assert resp.status == 200
         assert json.loads(resp.text)["memory_text"] is True
@@ -446,7 +467,9 @@ class TestTheRoute:
         assert consent.is_enabled() is False
 
         # The scope write lands AFTER the disable, carrying no `enabled`.
-        resp = await api_decisions_consent_put(_request({"memory_text": True}))
+        resp = await api_decisions_consent_put(
+            _request({STORED_KEY: True, "endpoint": DEFAULT_ENDPOINT})
+        )
         assert resp.status == 200
         assert consent.is_enabled() is False, "a scope write must not re-commit consent"
         assert json.loads(resp.text)["enabled"] is False
@@ -458,7 +481,9 @@ class TestTheRoute:
         from kiro_crew.dashboard.handlers.decisions import api_decisions_consent_put
 
         consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT)
-        resp = await api_decisions_consent_put(_request({"memory_text": True}))
+        resp = await api_decisions_consent_put(
+            _request({STORED_KEY: True, "endpoint": DEFAULT_ENDPOINT})
+        )
         assert resp.status == 200
         body = json.loads(resp.text)
         assert body["enabled"] is True
@@ -467,15 +492,18 @@ class TestTheRoute:
         assert consent.consented_memory_text() is True
 
     @pytest.mark.asyncio
-    async def test_a_scope_only_put_needs_no_endpoint_echo(self, keystone, quiet_route):
-        """The echo is what an ENABLING write owes, because it is consenting to an
-        address. A scope write is not, so demanding one would make the switch unusable."""
+    async def test_a_scope_only_put_names_the_address_it_was_shown_for(self, keystone, quiet_route):
+        """Not a review of the address: it is held to the recorded one and moves nothing."""
         from kiro_crew.dashboard.handlers.decisions import api_decisions_consent_put
 
         consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT)
-        resp = await api_decisions_consent_put(_request({"tool_args": True}))
+        assert (await api_decisions_consent_put(_request({"tool_args": True}))).status == 409
+        resp = await api_decisions_consent_put(
+            _request({"tool_args": True, "endpoint": DEFAULT_ENDPOINT})
+        )
         assert resp.status == 200
         assert consent.consented_tool_args() is True
+        assert consent.consented_endpoint() == DEFAULT_ENDPOINT
 
     @pytest.mark.asyncio
     async def test_a_malformed_body_is_still_a_400(self, keystone, quiet_route):
@@ -500,7 +528,9 @@ class TestTheRoute:
         monkeypatch.setattr(
             "kiro_crew.decisions.capability.is_decisions_denied", lambda *_a, **_kw: True
         )
-        resp = await api_decisions_consent_put(_request({"memory_text": True}))
+        resp = await api_decisions_consent_put(
+            _request({STORED_KEY: True, "endpoint": DEFAULT_ENDPOINT})
+        )
         assert resp.status == 403
         assert consent.consented_memory_text() is False
 
@@ -543,6 +573,7 @@ class TestTheRoute:
             compaction=False,
             memory_text=False,
             nudge_evidence=False,
+            **browser_scopes,
         ):
             seen.append(memory_text)
             return real(
@@ -553,6 +584,7 @@ class TestTheRoute:
                 compaction=compaction,
                 memory_text=memory_text,
                 nudge_evidence=nudge_evidence,
+                **browser_scopes,
             )
 
         monkeypatch.setattr(consent, "save_enabled", _spy)
@@ -586,7 +618,9 @@ class TestTheAuditVerbNamesWhatTheWriteAsserted:
         from kiro_crew.dashboard.handlers.decisions import api_decisions_consent_put
 
         consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT, memory_text=False)
-        resp = await api_decisions_consent_put(_request({"memory_text": True}))
+        resp = await api_decisions_consent_put(
+            _request({STORED_KEY: True, "endpoint": DEFAULT_ENDPOINT})
+        )
 
         assert resp.status == 200
         assert [r["outcome"] for r in audited] == ["granted"]
@@ -633,7 +667,9 @@ class TestTheAuditVerbNamesWhatTheWriteAsserted:
 
         consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT, history_budget_chars=100)
         resp = await api_decisions_consent_put(
-            _request({"memory_text": False, "history_budget_chars": 5_000})
+            _request(
+                {"memory_text": False, "history_budget_chars": 5_000, "endpoint": DEFAULT_ENDPOINT}
+            )
         )
 
         assert resp.status == 200
@@ -674,7 +710,7 @@ class TestTheAuditVerbNamesWhatTheWriteAsserted:
 
         consent.save_enabled(True, endpoint=DEFAULT_ENDPOINT, memory_text=True, tool_args=False)
         resp = await api_decisions_consent_put(
-            _request({"memory_text": False, "tool_args": True}),
+            _request({"memory_text": False, "tool_args": True, "endpoint": DEFAULT_ENDPOINT}),
         )
 
         assert resp.status == 200

@@ -23,7 +23,6 @@ export interface Entity {
   name: string
   entity_type: string
   description?: string
-  mention_count?: number
 }
 
 export interface Relation {
@@ -41,6 +40,12 @@ export interface SourceLocation {
   source_id: string
   section_title?: string
   chunk_range?: string
+  /** The source's display name. */
+  source_name?: string | null
+  /** The cited file within a folder or vault source. */
+  file_path?: string
+  /** The cited artifact's display name, shown as is: it may hold a slash. */
+  artifact_name?: string
 }
 
 /**
@@ -68,7 +73,9 @@ export interface SourceSpend {
   files_skipped: number
   files_pending: number
   chunks_embedded: number
-  estimated_llm_calls_remaining: number
+  /** `null` when the size stats could not run: the source's folder sits on a
+   * mount whose probes are stuck, so the list answers without an estimate. */
+  estimated_llm_calls_remaining: number | null
 }
 
 export interface Source {
@@ -80,16 +87,47 @@ export interface Source {
   last_synced?: string
   item_count?: number
   properties?: string | Record<string, unknown>
+  /** bedrock_kb rows only: whether a search would query this row now. False
+   *  when its registration was made under an account the current grant no
+   *  longer confirms; absent on every other type. */
+  searchable?: boolean
+  /** bedrock_kb rows only, when `searchable` is false: `other_account` when the
+   *  gateway's own registration of this row names another AWS account than
+   *  the current grant (remove and add again fixes it); `unknown` otherwise. */
+  searchable_reason?: 'other_account' | 'unknown'
+  /** bedrock_kb rows only, while `searchable`: the outcome of the last search
+   *  that reached this row since the gateway started. `refused` means the
+   *  consent check turned it away before any request (an account it could
+   *  not confirm, as with expired credentials); `error` means a request or
+   *  the client setup failed. */
+  last_search?: { outcome: 'ok' | 'refused' | 'error'; at: string }
   summary_topic?: string
   summary_themes?: string
   spend?: SourceSpend
+  /** Set when it holds documents whose end did not fit in the library. The line
+   *  figures come only for a source of one document. */
+  partial?: { documents: number } & PartialLines | null
   /** False when the gateway refuses Sync (409 source_not_syncable), e.g. the Auto-added source. */
   syncable?: boolean
+  /** True while a folder scan of this source runs. sync_status reads 'synced'
+   *  once the scan's first file lands, so this is what says the counts still move. */
+  scanning?: boolean
+  /** Who reads it: null or absent is Global (every bot); else the one bot's member id. */
+  audience?: string | null
+  /** The name of the bot in `audience`, or null when it is Global or that bot is gone. */
+  audience_bot?: string | null
 }
 
-export interface SourceFileInfo {
+/** How far a partly indexed document is stored. `indexed_lines` is 0 when the cut
+ *  falls inside its first line. */
+export interface PartialLines {
+  indexed_lines?: number
+  document_lines?: number
+}
+
+export interface SourceFileInfo extends PartialLines {
   file_path: string
-  status: 'pending' | 'scanning' | 'done' | 'failed' | 'skipped'
+  status: 'pending' | 'scanning' | 'done' | 'deduped' | 'failed' | 'skipped'
   error_message?: string | null
   mtime: number
   item_count: number
@@ -115,5 +153,9 @@ export interface NamespaceInfo {
 
 export interface IngestionJob {
   name: string
-  status: string
+  status: 'uploading' | 'done' | 'error'
+  /** Audience to restore for a retry; undefined means Global. */
+  bot?: string
+  /** The failure message, when the upload failed with one. */
+  error?: string
 }

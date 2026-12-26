@@ -30,6 +30,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from chat_test_helpers import _make_state
 from dashboard_owner_helpers import as_owner
 
+from conftest import requires_symlinks
 from kiro_crew.config.loader import KiroCrewAgentConfig, KiroCrewConfig
 from kiro_crew.dashboard import chat_folders, chat_handlers, session_folders
 from kiro_crew.dashboard.session_folders import (
@@ -43,6 +44,20 @@ _NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-[0-9a-f]{6}$")
 
 def _real(path: Any) -> str:
     return os.path.realpath(str(path))
+
+
+def _refuse_only(resolved: str):
+    """A canonical-path gate that matches exactly one resolved path and clears the rest.
+
+    The folder validator hands the gate the realpath it already computed through
+    ``canonical_path_refusal`` (served by the ``chat_folders`` facade), so that is
+    the name a test patches to make one directory read as sensitive.
+    """
+
+    def _gate(p: str) -> str | None:
+        return f"Blocked: access to sensitive path: {p}" if p == resolved else None
+
+    return _gate
 
 
 # ── The folder itself ──
@@ -116,7 +131,7 @@ def test_a_folder_that_cannot_be_made_private_is_removed(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges")
+@requires_symlinks
 def test_a_folder_swapped_for_a_link_is_refused(tmp_path, monkeypatch):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -156,7 +171,7 @@ def test_missing_root_is_refused(tmp_path):
 def test_sensitive_root_is_refused_and_nothing_is_created(tmp_path, monkeypatch):
     root = tmp_path / "secrets"
     root.mkdir()
-    monkeypatch.setattr(chat_folders, "is_sensitive_path", lambda p: p == _real(root))
+    monkeypatch.setattr(chat_folders, "canonical_path_refusal", _refuse_only(_real(root)))
 
     resolved, err = validate_session_folder_root(str(root))
     assert resolved == ""
@@ -179,10 +194,28 @@ def test_unc_root_is_refused_before_resolution(monkeypatch):
     def must_not_resolve(_raw):
         raise AssertionError("a share path must not be resolved")
 
+    monkeypatch.setattr(session_folders, "os", SimpleNamespace(name="nt", path=os.path))
     monkeypatch.setattr(chat_folders, "_validate_project_dir", must_not_resolve)
     resolved, err = validate_session_folder_root("\\\\server\\share\\sessions")
     assert resolved == ""
     assert err and "local directory" in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a doubled leading slash names a host on Windows")
+def test_a_local_root_spelled_with_a_doubled_leading_slash_is_accepted(tmp_path):
+    """Off Windows ``//home/x`` is the local ``/home/x`` and names no host."""
+    assert validate_session_folder_root("/" + str(tmp_path)) == (str(tmp_path.resolve()), None)
+
+
+def test_a_root_that_resolves_to_a_share_is_refused(monkeypatch):
+    # Windows realpath turns a mapped network drive into its share path.
+    monkeypatch.setattr(
+        chat_folders, "_validate_project_dir", lambda _raw: ("\\\\server\\share\\work", None)
+    )
+    assert validate_session_folder_root("Z:\\work") == (
+        "",
+        "Session folder root must be a local directory",
+    )
 
 
 def test_data_home_overlap_is_refused(tmp_path, monkeypatch):
@@ -324,7 +357,7 @@ async def test_a_refused_root_falls_back_with_a_notice(
     tmp_path, owner_cfg, folder_root, monkeypatch
 ):
     owner_cfg.dashboard.session_folder_root = str(folder_root)
-    monkeypatch.setattr(chat_folders, "is_sensitive_path", lambda p: p == _real(folder_root))
+    monkeypatch.setattr(chat_folders, "canonical_path_refusal", _refuse_only(_real(folder_root)))
     state = _make_state(tmp_path)
 
     status, data = await _create(state, {})
@@ -421,7 +454,9 @@ async def test_put_refuses_a_root_that_is_not_a_usable_project_dir(
         "too-long": "/" + "a" * session_folders.SESSION_FOLDER_ROOT_MAX_CHARS,
     }[kind]
     if kind == "sensitive":
-        monkeypatch.setattr(chat_folders, "is_sensitive_path", lambda p: p == _real(folder_root))
+        monkeypatch.setattr(
+            chat_folders, "canonical_path_refusal", _refuse_only(_real(folder_root))
+        )
     async with TestClient(TestServer(config_app)) as client:
         resp = await client.put("/api/dashboard/config", json={"session_folder_root": value})
         assert resp.status == 400

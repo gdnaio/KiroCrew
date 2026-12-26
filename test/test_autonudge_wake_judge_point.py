@@ -10,24 +10,67 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import pathlib
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from autonudge_wake_judge_helpers import _restore_judge_process_globals  # noqa: F401 - fixture
 from autonudge_wake_judge_helpers import answers
+from credential_cut_cases import CUT_CORPUS, spans_of
+from redaction_structured_cases import PEM_BEGIN_PLAIN, jwt, session_token
 
 from kiro_crew import autonudge_judge as judge
+from kiro_crew import irq
 from kiro_crew.autonudge import AutoNudgeService, NudgeLoop
+from kiro_crew.decisions import gate
 from kiro_crew.decisions.points import nudge_wake as point
 from kiro_crew.irq import Outcome
+from kiro_crew.probes import gh_pr
+from kiro_crew.testing.synthetic_credentials import github_classic
+
+
+def _observation(**fields: Any) -> gh_pr.PrObservation:
+    base: dict[str, Any] = {
+        "repo": "acme/widgets",
+        "pr": 42,
+        "host": "github.com",
+        "status": gh_pr.STATUS_OK,
+        "observed_at": 1_800_000_000.0,
+        "state": "OPEN",
+        "head": "a" * 40,
+    }
+    return gh_pr.PrObservation(**{**base, **fields})
+
+
+def _pr_rows(*bodies: str, first_seen: bool = True) -> list[dict[str, Any]]:
+    """The evidence one tick reads from a pull request with these comments, newest first,
+    through the fetcher's own remarks and the judge's own rendering."""
+    clock = 1_800_000_000.0
+    comments = [
+        {
+            "id": f"c{n}",
+            "createdAt": datetime.fromtimestamp(clock - 60 * (n + 1), timezone.utc).isoformat(),
+            "author": {"login": "a-reviewer"},
+            "body": body,
+        }
+        for n, body in enumerate(bodies)
+    ]
+    remarks, total = gh_pr._remarks({"comments": comments}, clock)
+    observation = _observation(remarks=remarks, remarks_total=total)
+    facts = observation.as_facts()
+    for row in facts["remarks"]:
+        row["first_seen_this_tick"] = first_seen
+    payload = judge.with_remark_bodies(facts, observation.bodies())
+    return judge.pr_evidence(payload, "acme/widgets#42", now_ts=clock)
 
 
 def _refused_row(first_seen: bool | None) -> dict[str, object]:
     """One evidence row whose text the per-item scrub refuses.
 
-    A JWT-shaped literal, which is a thing a third-party commenter pastes into a pull
+    A signed JWT, which is a thing a third-party commenter pastes into a pull
     request without meaning anything by it -- the point being that the trigger is
     ordinary, not exotic.
     """
@@ -35,7 +78,7 @@ def _refused_row(first_seen: bool | None) -> dict[str, object]:
         "source": "pr:owner/repo#1 by someone",
         "kind": "pr_comment",
         "age_s": 1.0,
-        "text": "eyJhbGciOiJIUzI1NiJ9." + "A" * 60 + "." + "B" * 43,
+        "text": jwt(),
     }
     if first_seen is not None:
         row["first_seen_this_tick"] = first_seen
@@ -89,27 +132,14 @@ class TestMappingTable:
     def test_quiet_is_exactly_the_two_rules_that_produce_it(self) -> None:
         """Which answers are silent, as an if-and-only-if over the WHOLE answer space.
 
-        This replaces an earlier sweep that asserted one direction only -- no outcome
-        outside :data:`QUIET_OUTCOMES` may be silent -- and it is deliberately STRONGER
-        than what it replaces, in three ways. It sweeps both ``needs_owner`` answers and
-        both probabilities independently rather than the outcome's alone; it asserts
-        equality rather than non-membership, so an answer that SHOULD be silent and
-        wakes fails here too; and it carries no allowlist, exception or skip, so a
-        future rule that quietly widens what may be suppressed cannot slip through as
-        one more admitted case.
-
-        The predicate below is the mapping's quiet condition written out. Two rules
-        produce silence and nothing else may:
+        It asserts equality, so an answer that should be silent and wakes fails too, and
+        it carries no allowlist, so a rule that widens suppression cannot slip through.
+        Two rules produce silence and nothing else may:
 
         * a :data:`QUIET_OUTCOMES` outcome at or above :data:`OUTCOME_MIN_P`;
         * an :data:`ACTION_OUTCOMES` outcome under :data:`ACTION_OVERRIDE_MIN_P` whose
           ``needs_owner`` answered ``quiet``, cleared :data:`NEEDS_OWNER_MIN_P`, AND was
-          the more confident of the two -- the owner's own criterion outranking a
-          question that carries no criterion.
-
-        So ``finished`` and ``broken`` are silent at no confidence and under no
-        ``needs_owner`` answer, an unsure outcome always wakes, an unsure quiet never
-        suppresses an action outcome, and neither does a quiet the outcome outranks.
+          the more confident of the two.
         """
 
         def expect_quiet(owner: str, owner_p: float, value: str, outcome_p: float) -> bool:
@@ -154,13 +184,10 @@ class TestMappingTable:
         assert seen_quiet > 0
 
     def test_a_confident_owner_quiet_survives_a_barely_confident_action_outcome(self) -> None:
-        """The defect this bar exists for, at the numbers it was measured at.
+        """A confident owner ``quiet`` beats a ``needs_action`` barely over the floor.
 
-        Eleven wakes in one logged window came only from the ``ACTION_OUTCOMES``
-        clause, every one of them over a ``needs_owner`` that answered ``quiet``, and
-        eight of those had ``outcome`` under 0.52 -- barely over the shared floor of
-        0.40. A red pull request under repair answers ``needs_action`` every tick, so
-        the veto fired for the whole repair.
+        A red pull request under repair answers ``needs_action`` every tick, mostly
+        under 0.52, so without the bar the veto fired for the whole repair.
         """
         verdict = point.map_answers(
             answers(
@@ -188,12 +215,7 @@ class TestMappingTable:
         assert verdict.outcome is Outcome.WAKE
 
     def test_an_unsure_outcome_still_wakes_under_a_confident_owner_quiet(self) -> None:
-        """Rule 2 is untouched: below the shared floor the call goes to the session.
-
-        The new bar narrows one backstop. It must not reach underneath
-        :data:`OUTCOME_MIN_P`, where an unsure judge has always handed the tick to the
-        main session rather than guessing quiet.
-        """
+        """Below :data:`OUTCOME_MIN_P` the tick goes to the session, whatever the owner says."""
         verdict = point.map_answers(
             answers(
                 owner=point.NEEDS_OWNER_QUIET,
@@ -208,9 +230,8 @@ class TestMappingTable:
     def test_a_below_bar_owner_wake_is_not_a_quiet_answer(self) -> None:
         """Only ``needs_owner``'s VALUE being ``quiet`` may withhold the backstop.
 
-        A ``wake`` answer that missed :data:`NEEDS_OWNER_MIN_P` fires no rule of its
-        own, but nobody asserted the owner can be left alone either, so the
-        unconditional action backstop still applies to it.
+        A ``wake`` that missed :data:`NEEDS_OWNER_MIN_P` fires no rule, but it does not
+        say the owner can be left alone either.
         """
         verdict = point.map_answers(
             answers(
@@ -229,11 +250,8 @@ class TestMappingTable:
     def test_the_override_bar_covers_the_measured_range_at_literal_numbers(self) -> None:
         """The bar's VALUE, pinned at literal probabilities rather than through itself.
 
-        Every other assertion here spells the threshold as ``ACTION_OVERRIDE_MIN_P``, so
-        all of them stay green if the constant is lowered -- and a drop to 0.5 would let
-        back exactly the 0.50-0.59 band the logged verdicts were found in. These
-        numbers are literal so that a change to the constant has to be made here too,
-        in the open.
+        Every other test spells it ``ACTION_OVERRIDE_MIN_P`` and stays green if it drops;
+        0.5 would let back the 0.50-0.59 band the logged verdicts sat in.
         """
         assert point.ACTION_OVERRIDE_MIN_P == 0.6
         confident_quiet = {"owner": point.NEEDS_OWNER_QUIET, "owner_p": 0.94}
@@ -255,11 +273,8 @@ class TestMappingTable:
     def test_the_quiet_answer_must_be_the_more_confident_of_the_two(self) -> None:
         """The veto is a RANKING, not just two independent floors.
 
-        :data:`NEEDS_OWNER_MIN_P` cannot carry this rule on its own: with two options
-        the chosen answer is the argmax, so it clears 0.5 by construction. Without the
-        comparison a ``quiet`` at 0.51 would silence a ``needs_action`` at 0.59 -- the
-        exact inversion this exception exists to prevent, since its justification is
-        that a barely-confident answer must not beat a confident one.
+        With two options the chosen answer clears 0.5 by construction, so without the
+        comparison a ``quiet`` at 0.51 would silence a ``needs_action`` at 0.59.
         """
         loses = point.map_answers(
             answers(
@@ -282,12 +297,7 @@ class TestMappingTable:
         assert "0.62" in wins.body and "0.55" in wins.body
 
     def test_an_equal_confidence_tie_wakes(self) -> None:
-        """Strictly more confident, so a tie does not buy silence.
-
-        The comparison is the owner's answer OUTRANKING what it overrides; equal
-        readings rank neither, and the direction this whole point fails in is toward
-        spending the turn.
-        """
+        """Strictly more confident, so a tie does not buy silence; ties fail toward a turn."""
         verdict = point.map_answers(
             answers(
                 owner=point.NEEDS_OWNER_QUIET,
@@ -301,11 +311,8 @@ class TestMappingTable:
     def test_an_unsure_owner_quiet_cannot_suppress_an_action_outcome(self) -> None:
         """The quiet answer must clear its OWN bar before it withholds a wake.
 
-        ``NEEDS_OWNER_MIN_P`` is enforced literally rather than assumed from a
-        two-option argmax, precisely because a provider may return a non-argmax choice.
-        Such a ``quiet`` answer asserts nothing anyone was sure of, so it must not buy
-        silence about a ``needs_human`` tick -- the owner would otherwise hear nothing
-        until the quiet-streak floor.
+        A provider may return a non-argmax choice, so ``NEEDS_OWNER_MIN_P`` is enforced
+        literally rather than assumed from a two-option argmax.
         """
         verdict = point.map_answers(
             answers(
@@ -318,22 +325,14 @@ class TestMappingTable:
         assert verdict.outcome is Outcome.WAKE
 
     def test_terminal_bar_is_above_the_confidence_floor(self) -> None:
-        """Ordering still matters, for the wording rather than for the outcome.
-
-        Below :data:`OUTCOME_MIN_P` every answer takes the unsure branch, so a
-        terminal bar underneath that floor would make the confident wording
-        unreachable for part of its own range.
-        """
+        """A terminal bar under :data:`OUTCOME_MIN_P` makes the confident wording unreachable."""
         assert point.TERMINAL_MIN_P > point.OUTCOME_MIN_P
 
     def test_the_judge_can_never_end_a_loop(self) -> None:
         """No answer, at any confidence, may produce TERMINAL.
 
-        The judge reads prose. If prose could end a watch, one hostile or mistaken
-        comment in a watched transcript would buy permanent silence, so ending a loop
-        stays with the typed probe layer. Swept across the whole answer space rather
-        than asserted on the two obvious outcomes, because the guarantee is about
-        every reachable answer and not about the cases someone remembered.
+        If prose could end a watch, one hostile comment would buy permanent silence, so
+        ending a loop stays with the typed probe layer.
         """
         for outcome in point.OUTCOME_OPTIONS:
             for owner in point.NEEDS_OWNER_OPTIONS:
@@ -381,11 +380,8 @@ class TestQuestions:
     def test_the_untrusted_content_caution_rides_on_every_request(self) -> None:
         """It cannot live in the default brief's ``quiet_when``, so it lives here.
 
-        A loop carrying only the owner's ``wake_when`` has a criterion, so the shipped
-        default is never merged into it -- and the evidence it sends the judge still
-        includes comment and review bodies a third party wrote. The caution is ours and
-        unconditional, and it is stated for BOTH directions: prose can argue a watch
-        into a wake nobody needs as easily as into a silence.
+        A loop with only ``wake_when`` never gets the default merged in, yet its evidence
+        still holds third-party prose, which can argue for a wake as easily as a silence.
         """
         for wake, quiet in (
             ("", ""),
@@ -416,17 +412,8 @@ class TestStateBounds:
     def test_one_stuck_notice_does_not_pin_every_loop_forever(self) -> None:
         """A notice nobody ever takes must not make the whole gateway fire forever.
 
-        The forgotten state is spent when the pending notices drain, on the reasoning
-        that the unknown ones belong to the same rotation as the known ones. A loop
-        removed while it still owns a notice breaks that: nothing ever takes its notice,
-        the store never empties, and every OTHER loop's take keeps reporting a loss --
-        so every gated pull-request watch fires every interval, permanently. Removal
-        forgets a loop's own notice, but a loop that merely stops publishing -- paused,
-        or retargeted away from a pull request -- keeps its notice and nothing ever
-        takes it, so the stuck notice is reachable rather than theoretical.
-
-        A rotation's worth of takes is the bound: past it, the unknown notices cannot
-        still belong to the rotation the reasoning appeals to.
+        A paused or retargeted loop keeps its notice and nothing takes it, so the store
+        never drains. A rotation's worth of takes bounds the forgotten state instead.
         """
         judge._PR_BODIES.clear()
         judge._PR_BODIES_DROPPED.clear()
@@ -459,10 +446,8 @@ class TestStateBounds:
     def test_a_publish_with_no_bodies_also_spends_the_loss_notice(self) -> None:
         """Being heard from at all spends the notice, prose or no prose.
 
-        A loop whose stash was evicted keeps its marker until it publishes again. If the
-        empty-bodies path skipped the clearing, every later tick whose remarks carry no
-        prose would claim a loss that did not happen -- a fabricated "not whole" reading,
-        which the default brief turns into a delivered turn on evidence of nothing.
+        Otherwise every later tick with no prose would claim a loss that did not happen,
+        and the default brief turns that into a delivered turn.
         """
         judge._PR_BODIES.clear()
         judge._PR_BODIES_DROPPED.clear()
@@ -486,10 +471,8 @@ class TestStateBounds:
     def test_a_dropped_stash_withholds_the_payload_from_the_judge(self) -> None:
         """The caller's wholeness guard already ran, against the reading as FETCHED.
 
-        A payload that only becomes short at the merge would sail past that gate, and a
-        QUIET drawn from it suppresses a wake that was owed. The decision lives in this
-        module rather than at the call site because the call site is a closure inside
-        the gateway's wiring that no test can reach.
+        A payload that turns short at the merge would pass that gate. The decision lives
+        here because the call site is a gateway closure no test can reach.
         """
         observation = {"observation_status": "ok", "remarks": [{"id": "review:R1"}]}
 
@@ -506,11 +489,8 @@ class TestStateBounds:
     def test_a_notice_the_store_could_not_keep_still_reports_a_loss(self) -> None:
         """The notice store is bounded too, and its overflow discards a loss record.
 
-        A forgotten record would let its loop read missing prose as a whole reading,
-        which is the one thing the record exists to prevent. The owner is unknown once
-        the record is gone, so every take reports a loss until the pending notices
-        drain: the identity is lost, the fact is not, and firing is the only direction
-        that cannot withhold a wake from whoever it was.
+        With the owner unknown, every take reports a loss until the pending notices drain:
+        firing is the only direction that cannot withhold a wake from whoever it was.
         """
         judge._PR_BODIES.clear()
         judge._PR_BODIES_DROPPED.clear()
@@ -550,14 +530,8 @@ class TestStateBounds:
     def test_the_body_stash_evicts_by_publish_recency_not_by_first_sight(self) -> None:
         """A dict keeps a key's original position, so assigning would pick one victim forever.
 
-        The loop this process saw first would sit at the front of the queue for the
-        life of the gateway and lose its stash to every eviction, however recently it
-        published -- while the genuinely abandoned stashes the cap exists to reclaim
-        sat behind it untouched.
-
-        The republish has to happen while the key is STILL PRESENT. Re-adding a key
-        that was already evicted lands it at the back either way, so a sequence that
-        evicts first cannot tell the two behaviours apart.
+        The republish has to happen while the key is STILL PRESENT: re-adding an evicted
+        key lands it at the back either way, so that sequence cannot tell the two apart.
         """
         judge._PR_BODIES.clear()
         judge._PR_BODIES_DROPPED.clear()
@@ -586,10 +560,8 @@ class TestStateBounds:
     def test_a_dropped_stash_is_counted_and_makes_the_next_tick_read_unwhole(self) -> None:
         """Prose the judge never saw must not reach it as a remark with nothing in it.
 
-        A silent eviction is indistinguishable from a review that carried no body, so
-        the loop that lost its stash would be screened quiet on evidence it never got.
-        The loss is expressed as a reading that is not whole, which already forces a
-        fire, and it is counted so the overflow is a number rather than an inference.
+        A silent eviction looks like a review with no body. The loss is a reading that is
+        not whole, which forces a fire, and it is counted.
         """
         judge._PR_BODIES.clear()
         judge._PR_BODIES_DROPPED.clear()
@@ -661,12 +633,8 @@ class TestStateBounds:
     def test_forgetting_a_loop_drops_its_stash_and_notice_and_nothing_else(self) -> None:
         """The remover knows the owner, so it clears exactly that owner's two entries.
 
-        A removed loop never takes again, so its stash would sit in the queue until the
-        cap evicted it and its notice would count as pending until the store rotated
-        past it -- the dropped total overstating real losses along the way. Neither
-        the forgotten state nor its take counter may move: both exist for a notice
-        whose owner is unknown, and a forget that names the loop is the one case that
-        has no use for them.
+        The forgotten state and its take counter must not move: both exist for a notice
+        whose owner is unknown, and a forget names its owner.
         """
         total = self._two_loops_with_judge_state("loop-a", "loop-b")
 
@@ -845,14 +813,14 @@ class TestStateBounds:
                     "source": "s",
                     "kind": point.KIND_TRANSCRIPT_TAIL,
                     "age_s": 1.0,
-                    "text": "y" * 9_000,
+                    "text": "y " * 4_500,
                 }
             ],
         )
         assert len(state["since_last_tick"][0]["text"]) == point.MAX_ITEM_CHARS
 
     def test_instruction_is_clipped(self) -> None:
-        state = point.build_state("i" * 9_000)
+        state = point.build_state("i " * 4_500)
         assert len(state["loop"]["instruction"]) == point.MAX_INSTRUCTION_CHARS
 
     def test_last_verdict_is_carried(self) -> None:
@@ -949,13 +917,10 @@ class TestStateBounds:
         assert refusals.get("scrubbed_fresh") == 1, "and it counts as a fresh loss"
 
     def test_a_repeated_scrub_refusal_is_not_counted_as_fresh(self) -> None:
-        """The defect this closes: the same refused body must not fire for hours.
+        """The same refused body must not fire for hours.
 
-        A remark stays inside the horizon for the full remark window, and the scrub
-        refuses its body on every tick it is read. The pinned board and state rows keep
-        the delta non-empty, so the refusal branch is reached every tick. Counting a
-        repeated refusal as fresh made one commenter's long URL spend the caller's whole
-        budget re-reporting a loss the loop had already fired for.
+        The scrub refuses it on every tick the remark stays in the horizon, and pinned
+        rows keep the delta non-empty, so the refusal branch is reached every tick.
         """
         refusals: dict[str, int] = {}
         point.screen_evidence([_refused_row(first_seen=False)], refusals)
@@ -995,13 +960,10 @@ class TestStateBounds:
         )
 
     def test_a_pinned_summary_outlives_a_comment_body(self) -> None:
-        """The order the char budget gives items up in, and why it is not age.
+        """The char budget sheds prose before the pinned summaries, whatever their age.
 
-        A check tally is observed on the tick that sends it, so by age it is always the
-        newest item present; a comment body is as old as the comment. Shedding by age
-        alone would keep the tally and drop the reviewer's words. The two summaries are
-        also what the built-in criteria are asked against -- a failing check, a reading
-        that is not whole -- so they are pinned and the prose is what goes.
+        The built-in criteria are asked against the summaries (a failing check, a
+        reading that is not whole), so they are pinned.
         """
         items = [
             {
@@ -1103,7 +1065,7 @@ class TestStateBounds:
                 "pr:o/r#1 by a-reviewer",
                 point.KIND_PR_COMMENT,
                 10.0,
-                "use ghp_" + "A" * 36 + " to reproduce",
+                f"use {github_classic(seed=32)} to reproduce",
             )
             is None
         )
@@ -1116,7 +1078,7 @@ class TestStateBounds:
 
     def test_a_body_longer_than_the_item_bound_is_clipped(self) -> None:
         item = point.evidence_item(
-            "pr:o/r#1 by a-reviewer", point.KIND_PR_COMMENT, 10.0, "x" * 5_000
+            "pr:o/r#1 by a-reviewer", point.KIND_PR_COMMENT, 10.0, "x " * 2_500
         )
         assert item is not None
         assert len(item["text"]) == point.MAX_ITEM_CHARS
@@ -1125,11 +1087,8 @@ class TestStateBounds:
 class TestEmptyDelta:
     """An empty delta is QUIET only when every target was READ and had nothing new.
 
-    The three causes of an empty delta are not one fact. A target that could not be
-    read leaves the tick blind, and evidence the scrub shed leaves it unable to send
-    what it found; answering either as calm would suppress a turn nobody established
-    was unwanted. Each branch is told apart by its body, not only by its outcome, so
-    a test cannot pass by reaching the right verdict for the wrong reason.
+    An unread target or scrub-shed evidence is not calm. Each branch is told apart by
+    its body, so a test cannot reach the right verdict for the wrong reason.
     """
 
     def test_every_target_read_and_nothing_new_is_quiet(self) -> None:
@@ -1140,11 +1099,8 @@ class TestEmptyDelta:
     def test_targets_past_the_cap_count_as_dropped(self) -> None:
         """A bound that silently shrinks the reading must not make it look complete.
 
-        The cap limits how many authorizations and reads one tick performs, which is
-        its job. What it must not do is leave ``dropped`` at zero, because a confident
-        quiet about the targets that FIT would then suppress a turn the omitted one
-        might have needed -- the same fault as an unreadable target, arriving through a
-        bound instead of a failure.
+        With ``dropped`` at zero, a quiet about the targets that fit would suppress a turn
+        the omitted one might have needed.
         """
         over = [f"chat-{n}-{n}" for n in range(judge.MAX_TARGETS + 2)]
 
@@ -1156,6 +1112,28 @@ class TestEmptyDelta:
         )
         assert dropped >= 2, "both targets past the cap are counted"
 
+    def test_a_message_naming_more_sessions_than_the_cap_is_not_quiet(self) -> None:
+        """The cap's drop count must survive the real path: parse, collect, judge.
+
+        With no ``targets`` list the sessions come from the loop's message. If parsing
+        cuts that list at the cap, the collector never sees the overflow, reports zero
+        dropped, and a calm reading of the first sessions suppresses the turn the last
+        one asked for.
+        """
+        sessions = [f"chat-w{n}-1" for n in range(judge.MAX_TARGETS + 1)]
+        message = "Patrol these workers and wake me on BLOCKED: " + " ".join(sessions)
+        targets = judge.parse_targets({}, message)
+
+        async def read_session(target: str, since: int) -> tuple[list[dict], int, int | None]:
+            return [], since, since
+
+        _, dropped = asyncio.run(
+            judge.collect_evidence(targets, cursors={}, read_session=read_session, read_pr=None)
+        )
+        assert dropped == 1, f"targets={targets!r} dropped={dropped}: the last session was lost"
+        verdict = asyncio.run(point.judge_tick(message, evidence=[], dropped=dropped))
+        assert verdict.outcome is Outcome.FALLBACK
+
     def test_a_dropped_target_is_fallback_not_quiet(self) -> None:
         verdict = asyncio.run(point.judge_tick("watch", evidence=[], dropped=1))
         assert verdict.outcome is Outcome.FALLBACK
@@ -1164,10 +1142,8 @@ class TestEmptyDelta:
     def test_a_dropped_target_fires_even_when_another_target_yielded_rows(self) -> None:
         """One unread target is enough, whatever the readable ones produced.
 
-        The blind-tick check has to sit ABOVE the empty-delta branch: a tick with one
-        refused target and one talkative one has a NONEMPTY delta, so a branch reached
-        only on an empty one never sees the drop, and a confident quiet about the
-        target that WAS read would suppress the turn the unread one might have needed.
+        The blind-tick check has to sit ABOVE the empty-delta branch: a talkative target
+        makes the delta non-empty, so that branch never sees the drop.
         """
         rows = [
             {
@@ -1200,16 +1176,81 @@ class TestEmptyDelta:
         assert verdict.outcome is Outcome.FALLBACK
         assert "could not send every evidence item" in verdict.body
 
+    @pytest.mark.parametrize("kind", ["private-key-block", "vendor-key"])
+    def test_a_fresh_remark_whose_cut_crosses_a_key_fires_the_tick(self, kind: str) -> None:
+        """A key starts inside a remark's cap and runs past it. The cut leaves it out, and the
+        scrub finds nothing in the words before it, so the loss itself is counted."""
+        body = "Please rotate this:\n" + PEM_BEGIN_PLAIN + "\n" + ("QUJD" * 16 + "\n") * 20
+        if kind == "vendor-key":
+            body = "w " * 335 + "sk-" + "a1B2c3D4e5" * 3 + " in the log"
+        verdict = asyncio.run(point.judge_tick("watch", evidence=_pr_rows(body), dropped=0))
+        assert verdict.outcome is Outcome.FALLBACK
+        assert "could not send every evidence item" in verdict.body
+
+    @pytest.mark.parametrize("first_seen", [True, False])
+    def test_a_key_the_total_budget_leaves_out_is_counted_once_while_new(self, first_seen) -> None:
+        """The second cut, against all bodies together, and the tick after the remark was seen."""
+        key = "sk-" + "a1B2c3D4e5" * 3
+        bodies = [("w " * 700)[:699] + "w"] * 3 + [("w " * 700)[:399] + "w"]
+        last = "w " * 140 + key + " and more words after it"
+        trace: dict[str, Any] = {}
+        point.build_state("w", evidence=_pr_rows(*bodies, last, first_seen=first_seen), trace=trace)
+        assert trace["scrubbed"] == 1 and trace["scrubbed_fresh"] == int(first_seen)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "the key is ghp_\x1b[0m" + github_classic()[4:],
+            "+AWS_SESSION_TOKEN=" + session_token() + "\nis in the diff",
+        ],
+        ids=["control-code-in-the-key", "key-read-at-a-line-start"],
+    )
+    def test_a_remark_whose_key_the_rendering_hides_is_a_refusal(self, body: str) -> None:
+        trace: dict[str, Any] = {}
+        assert gate.scrub_reason("", [], unclipped=body) is not None
+        state = point.build_state("watch", evidence=_pr_rows(body), trace=trace)
+        assert trace["scrubbed_fresh"] == 1
+        assert point.KIND_PR_COMMENT not in [row["kind"] for row in state["since_last_tick"]]
+
+    def test_text_the_cut_keeps_nothing_of_is_a_refusal(self) -> None:
+        """One run with no space past the cap: the item would say nothing but the mark."""
+        run = "https://example.com/" + "a" * point.MAX_ITEM_CHARS
+        refusals: dict[str, int] = {}
+        assert point.evidence_item("s", point.KIND_TRANSCRIPT_TAIL, 1.0, run, refusals) is None
+        assert refusals == {"scrubbed": 1, "scrubbed_fresh": 1}
+        assert point.evidence_item("s", point.KIND_TRANSCRIPT_TAIL, 1.0, f"see {run}", refusals)
+        verdict = asyncio.run(point.judge_tick("watch", evidence=_pr_rows(run), dropped=0))
+        assert verdict.outcome is Outcome.FALLBACK
+        assert "could not send every evidence item" in verdict.body
+
+    def test_a_remark_the_budget_leaves_no_room_for_is_not_a_refusal(self) -> None:
+        """Three characters are left for it: its length is why it goes, not a key."""
+        bodies = [("w " * 700)[:699] + "w"] * 3 + [("w " * 700)[:696] + "w"]
+        trace: dict[str, Any] = {}
+        rows = _pr_rows(*bodies, "Please rename this field")
+        point.build_state("watch", evidence=rows, trace=trace)
+        assert trace["scrubbed"] == 0
+        assert rows[-1]["text"].endswith("(body clipped), no body text")
+
+    def test_an_ordinary_long_remark_is_not_counted_as_a_refusal(self) -> None:
+        trace: dict[str, Any] = {}
+        rows = _pr_rows("It is needed. " * 100)
+        assert any("(body clipped)" in row["text"] for row in rows)
+        point.build_state("watch", evidence=rows, trace=trace)
+        assert trace["scrubbed"] == 0 and trace["scrubbed_fresh"] == 0
+
+    def test_an_item_whose_own_cut_leaves_a_key_out_is_a_refusal(self) -> None:
+        key = "sk-" + "a1B2c3D4e5" * 3
+        text = ("w " * point.MAX_ITEM_CHARS)[: point.MAX_ITEM_CHARS - 20] + key + " tail"
+        refusals: dict[str, int] = {}
+        assert point.evidence_item("s", point.KIND_TRANSCRIPT_TAIL, 1.0, text, refusals) is None
+        assert refusals == {"scrubbed": 1, "scrubbed_fresh": 1}
+
     def test_a_repeated_scrub_refusal_does_not_fire_the_tick(self) -> None:
-        """The defect this closes, pinned at the verdict rather than at the counter.
+        """A repeated refusal does not fire, pinned at the verdict rather than the counter.
 
-        The refused body is prose the judge was already asked about on an earlier tick.
-        The pinned state row keeps the delta non-empty every tick, so gating this branch
-        on the TOTAL refusal count fires every cadence interval for as long as the remark
-        stays in the horizon -- one commenter's long URL draining the caller's whole
-        budget re-reporting a loss it already fired for.
-
-        Dropping the freshness gate makes this test fail, which is the point of it.
+        The pinned state row keeps the delta non-empty, so gating on the TOTAL refusal
+        count would fire every interval while the remark stays in the horizon.
         """
         rows = [
             _refused_row(first_seen=False),
@@ -1334,6 +1375,91 @@ class TestNothingNewIsLostAndJudgedCalm:
         rows.append(_session_row(1.0, "WORKING"))
         verdict = asyncio.run(point.judge_tick("watch", evidence=rows, dropped=0))
         assert "could not send every evidence item" not in verdict.body
+
+
+#: Where a check run's name can hold a key, as ``(workflow name, check name)``: at its
+#: start, after words, and across each cap the name meets on its way to the judge.
+_NAME_PLACES = {
+    "start": lambda key: ("CI", key),
+    "after-words": lambda key: ("CI", f"deploy (linux) | {key}"),
+    "across-the-name-cap": lambda key: ("CI", "w " * 50 + key),
+    "across-the-lane-cap": lambda key: ("build " * 19, "w " * 45 + key),
+    "workflow": lambda key: (f"run {key}", "test"),
+}
+
+
+def _asked_about(*items: dict[str, Any]) -> str:
+    """The judge's request for a board of *items*, from the forge's rows to the wire."""
+    asked: list[str] = []
+
+    async def spy(_point: str, state: Any, questions: Any, **_kwargs: Any) -> None:
+        asked.append(json.dumps([state, [q.prompt for q in questions]], ensure_ascii=False))
+
+    checks, _seen, _chosen = gh_pr._collapse(list(items))
+    facts = _observation(checks=checks, checks_complete=True).as_facts()
+    rows = judge.pr_evidence(facts, "acme/widgets#42", now_ts=1_800_000_000.0)
+    with patch("kiro_crew.decisions.decide", spy):
+        asyncio.run(point.judge_tick("watch", evidence=rows, dropped=0))
+    assert len(asked) == 1, "the board alone is asked about"
+    return asked[0]
+
+
+@pytest.mark.parametrize("place", _NAME_PLACES)
+def test_no_request_holds_part_of_a_key_from_a_check_run(place: str) -> None:
+    """A label's fold rewrites quotes, "=", "&", "@" and line breaks, which most keys are
+    read by, so the gate finds nothing in the folded name. Every key the detector knows."""
+    fold = irq._SAFE_LABEL_RE
+    held, tried = [], 0
+    for case, text in CUT_CORPUS:
+        workflow, name = _NAME_PLACES[place](text)
+        item = {"name": name, "workflowName": workflow, "conclusion": "FAILURE"}
+        raw = workflow + "\n" + name
+        spans = spans_of(raw)
+        if not spans:
+            continue  # words before it leave nothing the detector reads
+        tried += 1
+        outside, at = "", 0
+        for start, end in spans:
+            outside, at = outside + raw[at:start] + "\n", end
+        outside = fold.sub("_", outside + raw[at:])
+        request = _asked_about(item)
+        for start, end in spans:
+            value = fold.sub("_", raw[start:end])
+            parts = {value[i : i + 6] for i in range(max(1, len(value) - 5))}
+            if [part for part in parts if part in request and part not in outside]:
+                held.append(case)
+    assert tried > 150
+    assert held == [], f"{len(held)} of {tried} requests hold part of a key: {held[:5]}"
+
+
+def test_check_names_that_differ_only_in_a_key_stay_two_lanes() -> None:
+    def run(key: str, conclusion: str, started: str) -> dict[str, Any]:
+        name = f"deploy --password '{key}' to staging"
+        return {"name": name, "conclusion": conclusion, "startedAt": started}
+
+    one, two = "correct horse battery1", "correct horse battery2"
+    board = [
+        run(one, "FAILURE", "2026-01-01T00:00:00Z"),
+        run(two, "SUCCESS", "2026-01-02T00:00:00Z"),
+    ]
+    checks, _seen, _chosen = gh_pr._collapse(board)
+    assert sorted(row.bucket for row in checks) == ["failing", "passing"]
+    assert len({row.name for row in checks}) == 1, "the label itself says nothing of the key"
+    # A re-run of one of them is still that lane.
+    again, _seen, _chosen = gh_pr._collapse([*board, run(one, "SUCCESS", "2026-01-03T00:00:00Z")])
+    assert [row.bucket for row in again] == ["passing", "passing"]
+
+
+def test_the_digest_of_a_long_label_does_not_depend_on_its_key() -> None:
+    """So no guess at a short key can be checked against it, while the rest of the name can
+    still tell two lanes apart."""
+
+    def label(key: str, tail: str) -> str:
+        return irq.sanitize_label(f"deploy password={key} " + "step " * 30 + tail)
+
+    assert label("hunter2222", "linux") == label("Zq8Lm3Xv7R", "linux")
+    assert label("hunter2222", "linux") != label("hunter2222", "windows")
+    assert label("hunter2222", "linux")[-9] == "#"
 
 
 class TestJudgeTickFallsOpen:

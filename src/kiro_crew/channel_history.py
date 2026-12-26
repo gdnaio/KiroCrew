@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 # Defaults
 _DEFAULT_MAX_ENTRIES = 50  # per channel
-_DEFAULT_TTL_SECS = 300  # 5 minutes
+_DEFAULT_TTL_SECS = 5 * 60
 
 # Observe-mode channels get a deeper buffer
 OBSERVE_MAX_ENTRIES = 200
@@ -87,7 +87,6 @@ class ChannelHistory:
             new_buf: deque[HistoryEntry] = deque(buf, maxlen=self._observe_max_entries)
             self._channels[channel_id] = new_buf
 
-        # Load persisted history from disk
         self._load_observe(channel_id)
 
     def unset_observe(self, channel_id: str) -> None:
@@ -106,7 +105,14 @@ class ChannelHistory:
             except OSError:
                 logger.warning("Failed to remove history file %s", path, exc_info=True)
 
-    def push(self, channel_id: str, user: str, text: str, thread_ts: str | None = None, msg_ts: str | None = None) -> None:
+    def push(
+        self,
+        channel_id: str,
+        user: str,
+        text: str,
+        thread_ts: str | None = None,
+        msg_ts: str | None = None,
+    ) -> None:
         """Record a message in the channel buffer.
 
         Called on every message event in the gateway, not just @mentions.
@@ -128,10 +134,11 @@ class ChannelHistory:
 
         # Build entry — observe channels use wall clock for persistence
         wall_ts = time.time() if is_observe else None
-        entry = HistoryEntry(user=user, text=text, thread_ts=thread_ts, msg_ts=msg_ts, wall_ts=wall_ts)
+        entry = HistoryEntry(
+            user=user, text=text, thread_ts=thread_ts, msg_ts=msg_ts, wall_ts=wall_ts
+        )
         buf.append(entry)
 
-        # Persist to disk for observe channels
         if is_observe:
             self._append_to_disk(channel_id, entry)
 
@@ -227,6 +234,7 @@ class ChannelHistory:
         path = self._observe_path(channel_id)
         if path is None:
             return
+        from kiro_crew.atomic_write import append_line
         from kiro_crew.owner_only_files import ensure_directory, owner_only_opener_for
 
         try:
@@ -244,8 +252,18 @@ class ChannelHistory:
             # Channel messages: 0600 from creation inside the data home (an
             # existing file keeps its mode; the startup sweep tightens one an
             # older version left). A history_dir outside the home is unchanged.
-            with open(path, "a", encoding="utf-8", opener=owner_only_opener_for(path)) as f:
-                f.write(line + "\n")
+            # append_line takes back a failed write and starts the row on a fresh
+            # line after a torn tail; the gateway's one event loop is the only
+            # writer, which the take-back needs.
+            try:
+                append_line(path, line, opener=owner_only_opener_for(path))
+            except PermissionError:
+                # A file someone made write-only refuses the read-write open, so
+                # append write-only. A leading newline keeps a torn tail off the
+                # row; the reader skips the blank line it can leave.
+                lead = "\n" if path.stat().st_size else ""
+                with open(path, "a", encoding="utf-8", opener=owner_only_opener_for(path)) as f:
+                    f.write(lead + line + "\n")
         except OSError:
             logger.warning("Failed to append to history file %s", path, exc_info=True)
 
@@ -264,7 +282,10 @@ class ChannelHistory:
         had_expired = False
 
         try:
-            with path.open("r", encoding="utf-8") as f:
+            # ``replace``: a crash mid-append can leave a partial UTF-8 sequence,
+            # which would otherwise abort the whole load. The damaged line then
+            # fails to parse and is skipped like any other corrupt line.
+            with path.open("r", encoding="utf-8", errors="replace") as f:
                 for line_no, raw in enumerate(f, 1):
                     raw = raw.strip()
                     if not raw:
@@ -274,8 +295,11 @@ class ChannelHistory:
                     except json.JSONDecodeError:
                         logger.warning("Corrupt JSONL line %d in %s — skipping", line_no, path)
                         continue
+                    if not isinstance(data, dict):
+                        logger.warning("Non-object JSONL line %d in %s — skipping", line_no, path)
+                        continue
                     wall_ts = data.get("ts")
-                    if wall_ts is None:
+                    if isinstance(wall_ts, bool) or not isinstance(wall_ts, (int, float)):
                         continue
                     if wall_ts < cutoff:
                         had_expired = True

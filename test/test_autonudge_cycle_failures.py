@@ -194,6 +194,80 @@ async def test_five_failures_stand_the_loop_down(svc, _nosleep):
 
 
 @pytest.mark.asyncio
+async def test_one_spent_usage_limit_stands_the_loop_down_before_its_next_cycle(svc, _nosleep):
+    """A spent usage limit fails every cycle until it resets, so ONE such fault
+    charges the whole streak: the next tick stands the loop down with the
+    user-visible ``expired`` event and spends no turn, where five plain faults
+    were needed before."""
+    fired: list[NudgeLoop] = []
+
+    async def on_fire(loop, *_args, **_kwargs):
+        fired.append(loop)
+        return True
+
+    events: list[tuple[str, str]] = []
+    svc.subscribe(lambda ev, lp: events.append((ev, lp.id if lp else "")))
+    loop = await _armed(svc)
+    svc._on_fire = on_fire
+
+    await svc.notify_cycle_failed(
+        loop.slot_key,
+        loop_id=loop.id,
+        expected_generation=svc._loops[loop.id].config_generation,
+        spent_limit=True,
+    )
+
+    # Recorded, not decided: the stand-down stays with ``_timer``.
+    assert svc._loops[loop.id].consecutive_failed_cycles == 5
+    assert svc._loops[loop.id].active is True
+
+    svc._cancel_timer(loop.id)
+    await svc._timer(svc._loops[loop.id])
+
+    refreshed = svc._loops[loop.id]
+    assert refreshed.active is False
+    assert refreshed.stopped_reason == CONSECUTIVE_FAILURE_REASON
+    assert ("expired", loop.id) in events, f"the stop must be user-visible; got {events}"
+    assert fired == [], "a spent limit must not buy one more cycle"
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_spent_usage_limit_never_lowers_a_longer_streak(svc, _nosleep):
+    """The charge raises the count to the threshold; it never pulls a streak that
+    is already past it back down."""
+    loop = await _armed(svc)
+    svc._loops[loop.id].consecutive_failed_cycles = 7
+
+    await svc.notify_cycle_failed(
+        loop.slot_key,
+        loop_id=loop.id,
+        expected_generation=svc._loops[loop.id].config_generation,
+        spent_limit=True,
+    )
+
+    assert svc._loops[loop.id].consecutive_failed_cycles == 8
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_spent_usage_limit_on_a_stale_generation_charges_nothing(svc, _nosleep):
+    """The (id, generation) fence holds for the spent-limit charge too: a stale
+    completion of a since-revised loop must not stand the live one down."""
+    loop = await _armed(svc)
+    stale_gen = svc._loops[loop.id].config_generation
+    svc._loops[loop.id].config_generation = stale_gen + 1
+
+    await svc.notify_cycle_failed(
+        SLOT, loop_id=loop.id, expected_generation=stale_gen, spent_limit=True
+    )
+
+    assert svc._loops[loop.id].consecutive_failed_cycles == 0
+    assert svc._loops[loop.id].active is True
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
 async def test_the_cycle_cap_still_wins(svc, _nosleep):
     """The failure bound must not relabel an existing terminal outcome."""
     loop = await _armed(svc, max_cycles=1)
@@ -256,11 +330,11 @@ async def test_the_hook_ignores_an_inactive_loop(svc, _nosleep):
 
 @pytest.mark.asyncio
 async def test_the_hook_is_silent_for_an_unknown_slot(svc, _nosleep):
-    await _armed(svc)
+    loop = await _armed(svc)
 
-    # Unknown loop id -> no match, must not raise.
     await svc.notify_cycle_failed("chat-9-nobody", loop_id="nope", expected_generation=0)
 
+    assert svc._loops[loop.id].consecutive_failed_cycles == 0
     await _stop_and_drain(svc)
 
 
@@ -285,11 +359,8 @@ async def test_a_matching_generation_charges_the_streak(svc, _nosleep):
 async def test_a_stale_generation_does_not_charge_the_revised_loop(svc, _nosleep):
     """A fault from a now-superseded generation must not stand the loop down.
 
-    If the loop was revised (A->B->A) between a cycle firing and dying, the fault
-    describes the OLD instruction. Charging it would let a stale completion spend
-    the revised loop's stand-down budget -- the exact scope the fired generation
-    is passed to prevent. The hook is scoped to ``(id, generation)`` just as the
-    structural-terminal verdict is, so a stale generation is ignored.
+    A revise (A->B->A) between fire and failure means the fault describes the OLD
+    instruction, so the hook is scoped to ``(id, generation)``.
     """
     loop = await _armed(svc)
     stale_gen = svc._loops[loop.id].config_generation
@@ -306,14 +377,10 @@ async def test_a_stale_generation_does_not_charge_the_revised_loop(svc, _nosleep
 
 @pytest.mark.asyncio
 async def test_a_charge_for_a_different_loop_id_does_not_touch_the_live_loop(svc, _nosleep):
-    """F1: the charge is scoped by loop id, not slot+generation alone.
+    """The charge is scoped by loop id, not slot+generation alone.
 
-    A completion carrying a loop id other than the one live on the slot is a
-    stale fault of a predecessor that occupied this slot (same slot, and both
-    start at generation 0, so a generation-only match would charge the current
-    loop). Requiring the id to match too drops it: the live loop's streak stays
-    clean, so a replaced-on-the-same-slot loop never inherits its predecessor's
-    failure.
+    A predecessor on the same slot also starts at generation 0, so only the id tells
+    its stale fault apart from the live loop's.
     """
     loop = await _armed(svc)
     live_gen = svc._loops[loop.id].config_generation
@@ -375,7 +442,7 @@ async def test_a_malformed_persisted_streak_is_normalised_at_load(svc, store_dir
         await _stop_and_drain(reloaded)
 
 
-# --- The chat_runner-side GATE -----------------------------------------------
+# The chat_runner-side GATE
 # The tests above pin the SERVICE (the streak, the stand-down, the clearing).
 # These pin the GATE in chat_runner that decides WHICH terminal turns reach the
 # service at all -- the part with the regression risk, called from both terminal
@@ -394,11 +461,18 @@ class _RecordingSvc:
 
     def __init__(self) -> None:
         self.charged: list[tuple[str, str, int]] = []
+        self.spent_limits: list[bool] = []
 
     async def notify_cycle_failed(
-        self, slot_key: str, *, loop_id: str, expected_generation: int
+        self,
+        slot_key: str,
+        *,
+        loop_id: str,
+        expected_generation: int,
+        spent_limit: bool = False,
     ) -> None:
         self.charged.append((slot_key, loop_id, expected_generation))
+        self.spent_limits.append(spent_limit)
 
     def stop(self) -> None:
         return None
@@ -423,6 +497,45 @@ async def test_the_gate_charges_a_self_wake_dispatched_death(monkeypatch):
     )
 
     assert svc.charged == [(SLOT, LOOP_ID, 4)]
+    assert svc.spent_limits == [False], "a plain death is not a spent usage limit"
+
+
+@pytest.mark.asyncio
+async def test_the_gate_marks_a_spent_usage_limit(monkeypatch):
+    """A self-wake cycle that died on a spent usage limit is charged with
+    ``spent_limit``, read from the error's own ``usage_limit`` tag, so the
+    service stands the loop down before its next cycle."""
+    from kiro_crew.dashboard import chat_runner
+
+    svc = _RecordingSvc()
+    monkeypatch.setattr(_an, "_INSTANCE", svc, raising=False)
+
+    exc = RuntimeError("The monthly usage limit has been reached.")
+    exc.usage_limit = True  # type: ignore[attr-defined]
+    await chat_runner._note_cycle_failure(
+        SLOT, exc, self_wake=True, loop_id=LOOP_ID, expected_generation=2
+    )
+
+    assert svc.charged == [(SLOT, LOOP_ID, 2)]
+    assert svc.spent_limits == [True]
+
+
+@pytest.mark.asyncio
+async def test_the_gate_ignores_a_human_turn_on_a_spent_usage_limit(monkeypatch):
+    """The self-wake guard holds for a spent limit too: a person's own turn that
+    met the limit on a slot with a loop must not stand that loop down."""
+    from kiro_crew.dashboard import chat_runner
+
+    svc = _RecordingSvc()
+    monkeypatch.setattr(_an, "_INSTANCE", svc, raising=False)
+
+    exc = RuntimeError("The monthly usage limit has been reached.")
+    exc.usage_limit = True  # type: ignore[attr-defined]
+    await chat_runner._note_cycle_failure(
+        SLOT, exc, self_wake=False, loop_id=LOOP_ID, expected_generation=2
+    )
+
+    assert svc.charged == []
 
 
 @pytest.mark.asyncio
@@ -580,7 +693,6 @@ async def test_the_gate_is_silent_when_no_service_is_published(monkeypatch):
 
     monkeypatch.setattr(_an, "_INSTANCE", None, raising=False)
 
-    # Must not raise.
     await chat_runner._note_cycle_failure(
         SLOT, RuntimeError("boom"), self_wake=True, loop_id=LOOP_ID, expected_generation=1
     )
@@ -631,7 +743,7 @@ async def test_a_failed_durable_write_rolls_the_increment_back(svc, _nosleep):
     class _WriteBoom(RuntimeError):
         pass
 
-    async def _boom(payload=None):
+    async def _boom(payload=None, **_kwargs):
         raise _WriteBoom
 
     svc._write_monitor_snapshot_locked = _boom  # type: ignore[method-assign]
@@ -649,19 +761,15 @@ async def test_a_failed_durable_write_rolls_the_increment_back(svc, _nosleep):
 async def test_a_cancel_during_the_committed_write_keeps_the_increment(svc, _nosleep):
     """A cancellation whose write already landed must NOT erase the charge.
 
-    ``_write_monitor_snapshot_locked`` shields its executor write and re-raises
-    ``CancelledError`` only AFTER the future has settled, so a ``CancelledError``
-    reaching the hook means the durable write DID complete. Rolling the increment
-    back there would erase a failure the store already accepted and leave the
-    live count one short of the durable one -- so the committed increment must
-    stand even as the cancellation propagates. (Contrast the real-write-error
-    path, which rolls back because nothing landed.)
+    ``_write_monitor_snapshot_locked`` re-raises ``CancelledError`` only after its
+    write settled, so the increment is durable and must stand. A real write error
+    rolls back because nothing landed.
     """
     loop = await _armed(svc)
     await _fail(svc, loop)
     assert svc._loops[loop.id].consecutive_failed_cycles == 1
 
-    async def _write_then_cancel(payload=None):
+    async def _write_then_cancel(payload=None, **_kwargs):
         # Mirror the real writer's post-settle re-raise: the write is observed
         # as complete, THEN the cancellation surfaces.
         raise asyncio.CancelledError
@@ -674,4 +782,193 @@ async def test_a_cancel_during_the_committed_write_keeps_the_increment(svc, _nos
     # The committed increment stands at 2 -- the cancel did not undo it.
     assert svc._loops[loop.id].consecutive_failed_cycles == 2
     assert svc._loops[loop.id].active is True
+    await _stop_and_drain(svc)
+
+
+async def _charge_spent_limit(svc: AutoNudgeService, loop: NudgeLoop) -> None:
+    await svc.notify_cycle_failed(
+        loop.slot_key,
+        loop_id=loop.id,
+        expected_generation=svc._loops[loop.id].config_generation,
+        spent_limit=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_charge_is_written_before_the_live_loop_carries_it(svc, _nosleep):
+    """While the write is in flight, the live count is still the old one and the
+    payload already holds the charge: a tick reading the loop without the lock
+    cannot see a charge the store has not taken."""
+    loop = await _armed(svc)
+    live = svc._loops[loop.id]
+    seen: list[tuple[int, int]] = []
+    real = svc._write_monitor_snapshot_locked
+
+    async def _watching(payload=None, **kwargs):
+        row = next(r for r in payload["loops"] if r["id"] == loop.id)
+        seen.append((live.consecutive_failed_cycles, row["consecutive_failed_cycles"]))
+        await real(payload, **kwargs)
+
+    svc._write_monitor_snapshot_locked = _watching  # type: ignore[method-assign]
+
+    await _charge_spent_limit(svc, loop)
+
+    assert seen == [(0, 5)], "live count 0 while the store write carries the charge"
+    assert live.consecutive_failed_cycles == 5
+    stored = json.loads((svc._base_dir / "autonudge.json").read_text())
+    row = next(r for r in stored["loops"] if r["id"] == loop.id)
+    assert row["consecutive_failed_cycles"] == 5
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_spent_limit_charge_never_stands_the_loop_down(svc, _nosleep):
+    """The store refused the charge, so the loop never stops on it: the live count
+    stays where the store has it, the next tick fires, and no ``expired`` goes out."""
+    fired: list[NudgeLoop] = []
+
+    async def on_fire(loop, *_args, **_kwargs):
+        fired.append(loop)
+        return True
+
+    events: list[tuple[str, str]] = []
+    svc.subscribe(lambda ev, lp: events.append((ev, lp.id if lp else "")))
+    loop = await _armed(svc)
+    svc._on_fire = on_fire
+
+    class _WriteBoom(RuntimeError):
+        pass
+
+    real = svc._write_monitor_snapshot_locked
+
+    async def _boom(payload=None, **_kwargs):
+        raise _WriteBoom
+
+    svc._write_monitor_snapshot_locked = _boom  # type: ignore[method-assign]
+    with pytest.raises(_WriteBoom):
+        await _charge_spent_limit(svc, loop)
+    svc._write_monitor_snapshot_locked = real  # type: ignore[method-assign]
+
+    assert svc._loops[loop.id].consecutive_failed_cycles == 0
+    svc._cancel_timer(loop.id)
+    await svc._timer(svc._loops[loop.id])
+
+    assert len(fired) == 1, "the loop keeps firing on a charge the store refused"
+    assert svc._loops[loop.id].active is True
+    assert ("expired", loop.id) not in events
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_streak_cleared_during_the_charge_write_stays_cleared(svc, _nosleep):
+    """``notify_cycle_landed`` takes no lock, so it can clear the streak while the
+    charge is being written; the landed turn is newer evidence, so the charge
+    does not overwrite the clear when it publishes."""
+    loop = await _armed(svc)
+    await _fail(svc, loop)
+    live = svc._loops[loop.id]
+    assert live.consecutive_failed_cycles == 1
+    real = svc._write_monitor_snapshot_locked
+
+    async def _turn_lands_mid_write(payload=None, **kwargs):
+        await real(payload, **kwargs)
+        svc.notify_cycle_landed(SLOT)
+
+    svc._write_monitor_snapshot_locked = _turn_lands_mid_write  # type: ignore[method-assign]
+
+    await _charge_spent_limit(svc, loop)
+
+    assert live.consecutive_failed_cycles == 0
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_the_stop_rechecks_the_streak_under_the_lock(svc, _nosleep):
+    """The tick reads the streak without the lock. When it has fallen below the
+    threshold by the time the stop takes the lock, the stop is not applied, no
+    ``expired`` goes out, and the cycle fires as it would have on a later read."""
+    fired: list[NudgeLoop] = []
+
+    async def on_fire(loop, *_args, **_kwargs):
+        fired.append(loop)
+        return True
+
+    events: list[tuple[str, str]] = []
+    svc.subscribe(lambda ev, lp: events.append((ev, lp.id if lp else "")))
+    loop = await _armed(svc)
+    svc._on_fire = on_fire
+    live = svc._loops[loop.id]
+    live.consecutive_failed_cycles = 5
+    real_update = svc.update
+
+    async def _landed_first(loop_id, **changes):
+        # What a turn landing between the tick's read and the stop's lock does.
+        svc.notify_cycle_landed(SLOT)
+        return await real_update(loop_id, **changes)
+
+    svc.update = _landed_first  # type: ignore[method-assign]
+    svc._cancel_timer(loop.id)
+    await svc._timer(live)
+    svc.update = real_update  # type: ignore[method-assign]
+
+    assert live.active is True
+    assert live.stopped_reason == ""
+    assert ("expired", loop.id) not in events
+    assert len(fired) == 1
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_maintenance_refused_ends_the_tick_without_a_notice(svc, _nosleep):
+    """A maintenance quiesce refuses the stop's mutation, so no stop committed: the
+    tick ends with no ``expired`` (which the notifier would word as a cycle cap the
+    loop never reached) and fires no turn, and the loop is left as it was."""
+    fired: list[NudgeLoop] = []
+
+    async def on_fire(loop, *_args, **_kwargs):
+        fired.append(loop)
+        return True
+
+    events: list[tuple[str, str]] = []
+    svc.subscribe(lambda ev, lp: events.append((ev, lp.id if lp else "")))
+    loop = await _armed(svc)
+    svc._on_fire = on_fire
+    live = svc._loops[loop.id]
+    live.consecutive_failed_cycles = 5
+    svc._maintenance_quiescing.add(loop.id)
+    try:
+        svc._cancel_timer(loop.id)
+        await svc._timer(live)
+    finally:
+        svc._maintenance_quiescing.discard(loop.id)
+
+    assert ("expired", loop.id) not in events, "a refused stop is not announced"
+    assert fired == [], "a refused stop does not buy a cycle"
+    assert live.active is True
+    assert live.stopped_reason == ""
+    await _stop_and_drain(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_a_pause_beat_to_the_lock_sends_no_notice(svc, _nosleep):
+    """A pause that lands between the tick's read and the stop's lock keeps its own
+    reason; the failure stop is not committed, so it sends no ``expired``."""
+    events: list[tuple[str, str]] = []
+    svc.subscribe(lambda ev, lp: events.append((ev, lp.id if lp else "")))
+    loop = await _armed(svc)
+    live = svc._loops[loop.id]
+    live.consecutive_failed_cycles = 5
+    real_update = svc.update
+
+    async def _paused_first(loop_id, **changes):
+        await real_update(loop_id, active=False)
+        return await real_update(loop_id, **changes)
+
+    svc.update = _paused_first  # type: ignore[method-assign]
+    svc._cancel_timer(loop.id)
+    await svc._timer(live)
+    svc.update = real_update  # type: ignore[method-assign]
+
+    assert (live.active, live.stopped_reason) == (False, "manual")
+    assert ("expired", loop.id) not in events
     await _stop_and_drain(svc)

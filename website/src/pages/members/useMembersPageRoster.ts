@@ -16,6 +16,7 @@ import { api, type MemberRosterRow } from '../../api/client'
 import { membersRosterQuery } from '../../api/membersQuery'
 import { AUTONUDGE_LOOPS_QUERY_KEY } from '../../components/autoNudgeLoop'
 import { useQuery } from '@tanstack/react-query'
+import { shallowEqual } from 'react-redux'
 import { useAppSelector } from '../../store'
 import { selectAutomationForSlot } from '../../store/chatSlice'
 import {
@@ -28,10 +29,19 @@ import { countByFilter, hasNoCrewmates, narrowRoster, queryNarrows, type MemberS
 import { useMemberRosterViews } from '../../state/useMemberProjection'
 import type { RosterView } from '../../state/memberProjectionTypes'
 import { type MembersPageRosterView } from './MembersPageRoster'
+import { queryReadFailed } from '../../utils/queryReadFailed'
+import { useBotHomeUnreads } from './botMessaging/useBotMessaging'
 
 /** Stable empty roster for the not-yet-answered read, so the memos keyed on
  *  `members` do not recompute on every render while the first fetch is out. */
 const EMPTY_ROSTER: readonly MemberRosterRow[] = []
+
+/** The last merge of each server row, with the pushed view it was merged with.
+ *  A merge is a pure function of the two objects, so while both are the same
+ *  objects the row keeps its merged object, and one member's `roster` frame
+ *  leaves every other row's `m` untouched for the memoized `MemberRow`. Keyed
+ *  on the row object, so an entry goes when React Query drops that row. */
+const MERGED_ROWS = new WeakMap<MemberRosterRow, { view: RosterView; merged: MemberRosterRow }>()
 
 /** The roster read, merged with each member's pushed projection. */
 export function useMembersPageRoster() {
@@ -52,8 +62,11 @@ export function useMembersPageRoster() {
     () => rows.flatMap((r) => (r.display_name ? [r.name, r.display_name] : [r.name])),
     [rows],
   )
-  const loaded = rosterQuery.data !== undefined || rosterQuery.isError
-  const loadError = rosterQuery.data === undefined && rosterQuery.isError
+  // queryReadFailed, not `isError`: a retry with nothing cached clears `error`,
+  // which would unmount the failure notice and its Retry under the reader's focus.
+  const readFailed = queryReadFailed(rosterQuery)
+  const loaded = rosterQuery.data !== undefined || readFailed
+  const loadError = rosterQuery.data === undefined && readFailed
   // ONE source of truth for the roster fields the page derives from (starred
   // count, the Starred filter, search, sort, source chips): the react-query
   // rows merged with each member's pushed `roster` projection, projection
@@ -90,6 +103,8 @@ export function useMembersPageRoster() {
         if (collidingSlugs.has(r.slug)) return r
         const v = rosterViews.get(r.slug)
         if (!v) return r
+        const held = MERGED_ROWS.get(r)
+        if (held?.view === v) return held.merged
         // Field-by-field, like MemberRow: a value the projection OMITS
         // (undefined) must not clobber the row's own field, so spreading the
         // whole view is wrong — only defined projection fields win.
@@ -135,6 +150,7 @@ export function useMembersPageRoster() {
           const pv = v[key]
           if (pv !== undefined) (merged as Record<string, unknown>)[key] = pv
         }
+        MERGED_ROWS.set(r, { view: v, merged })
         return merged
       }),
     [rows, rosterViews, collidingSlugs],
@@ -146,6 +162,24 @@ export function useMembersPageRoster() {
 }
 
 export type MembersPageRosterRead = ReturnType<typeof useMembersPageRoster>
+
+/** The records *automations* holds for *slotKeys*, under the keys the store
+ *  uses, so `selectAutomationForSlot` answers the same over either map. The
+ *  page selects this, compared with `shallowEqual`, in place of the whole
+ *  map: every loop or monitor frame of any session gives the whole map a new
+ *  identity, and a frame about a session that is not on the roster must not
+ *  render the page and every row again. */
+function automationsOfSlots(
+  automations: Record<string, AutomationRecord>,
+  slotKeys: readonly string[],
+): Record<string, AutomationRecord> {
+  const picked: Record<string, AutomationRecord> = {}
+  for (const key of slotKeys) {
+    const record = selectAutomationForSlot({ chat: { automations } }, key)
+    if (record) picked[key] = record
+  }
+  return picked
+}
 
 interface MembersPageRosterSignalsOptions {
   rosterRead: MembersPageRosterRead
@@ -179,8 +213,19 @@ export function useMembersPageRosterSignals({ rosterRead, rosterView, slotKeyOf 
     queryFn: () => api.autonudgeList(),
     refetchOnReconnect: true,
   })
-  const patrol = useMemo(() => ({ failed: patrolQuery.isError }), [patrolQuery.isError])
-  const liveAutomations = useAppSelector((s) => s.chat.automations)
+  // queryReadFailed for the same reason as the roster's: a re-read with nothing
+  // cached clears `error`, and the notice would blink out above the DM.
+  const patrolFailed = queryReadFailed(patrolQuery)
+  const patrol = useMemo(() => ({ failed: patrolFailed }), [patrolFailed])
+  // Only the records of the roster's own slots: a frame about any other
+  // session's loop or monitor leaves this selection, and the page, as it was.
+  // Keyed by `slotKeyOf`, so a thread slot confirmed later under a new key
+  // rebuilds the selection for it.
+  const rosterSlotKeys = useMemo(() => members.map((m) => slotKeyOf(m)).filter(Boolean), [members, slotKeyOf])
+  const liveAutomations = useAppSelector(
+    (s) => automationsOfSlots(s.chat.automations, rosterSlotKeys),
+    shallowEqual,
+  )
   const legacyAutomations = useMemo(() => {
     const records: Record<string, AutomationRecord> = {}
     if (patrolQuery.data === undefined || patrolQuery.isError) return records
@@ -201,23 +246,37 @@ export function useMembersPageRosterSignals({ rosterRead, rosterView, slotKeyOf 
     },
     [slotKeyOf, liveAutomations, legacyAutomations],
   )
+  // On watch: the member will act again without being asked. Two sources, one
+  // reading -- an active monitor loop on its slot (live automation frames, the
+  // legacy registry as the cold-start fallback) or its heartbeat on (the roster
+  // row's `heartbeat_on`, off the member's goal record). The row's badge, the
+  // avatar ring and the status filter all read this one predicate.
   const isLoopOn = useCallback(
-    (m: MemberRosterRow) => isAutomationActive(automationOf(m)),
+    (m: MemberRosterRow) => isAutomationActive(automationOf(m)) || !!m.heartbeat_on,
     [automationOf],
   )
   // The live facts the status filters read, resolved per row from the same
   // automation record as its avatar and Profile details.
+  // Bot messaging on: a Bot's messages are in its home channel, so its unread
+  // (the row's badge and the Unread filter) is that channel's.
+  const homeUnreads = useBotHomeUnreads()
   const signalsOf = useCallback(
     (m: MemberRosterRow): MemberSignals => {
       const key = slotKeyOf(m)
+      // Own keys only: a slug such as `constructor` must not read Object's.
+      const homeUnread = homeUnreads && Object.hasOwn(homeUnreads, m.slug ?? '') ? homeUnreads[m.slug ?? ''] : undefined
       return {
         running: !!isRunning(m),
         needsYou: !!key && !!liveNeedsYou[key],
-        unread: isUnread(m),
+        // Either says unread: the home channel's count, or the Bot's own chat
+        // (a failed turn the home stream does not draw stays unread there).
+        unread: (homeUnread ?? 0) > 0 || !!isUnread(m),
         patrolling: isLoopOn(m),
+        goal: !!m.has_goal,
+        ...(homeUnread !== undefined ? { homeUnread } : {}),
       }
     },
-    [slotKeyOf, isRunning, liveNeedsYou, isUnread, isLoopOn],
+    [slotKeyOf, isRunning, liveNeedsYou, isUnread, isLoopOn, homeUnreads],
   )
   // The roster row's needs-you cue reads the SAME resolver, so the full roster,
   // the folded switcher and the status filter can never disagree about a crewmate

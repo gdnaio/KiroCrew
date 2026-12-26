@@ -10,7 +10,7 @@ const {
   parseTokenFromStdout,
 } = require("../../remote-token");
 const { defaultedPort } = require("../../gateway-auth-hint");
-const { mintLocalToken: mintTokenFromHome } = require("../../local-token");
+const { mintLocalToken: mintTokenFromHome, dialTarget } = require("../../local-token");
 const { resolveHome } = require("../../home-dir");
 
 /**
@@ -25,6 +25,9 @@ const { resolveHome } = require("../../home-dir");
  * path and then to the token prompt.
  *
  * @param {object} deps
+ * @param {(port: number) => Promise<number[]|null>} deps.mintPortPids  the
+ *        kernel's listener pids for a port; null or a rejection is "could not
+ *        establish".
  * @param {() => object|null} deps.getGatewayProcess  the supervisor's current
  *        child, re-read at every site because it changes across awaits.
  * @param {(pid: number) => Promise<string>} deps.psPpid  the raw
@@ -45,11 +48,25 @@ function createTokenSources({
   isWindows,
   log: glog,
   sendStatus,
-  snapshotGatewayPortPids,
+  mintPortPids,
   getGatewayProcess,
   psPpid,
   holdsHomeGatewayLock,
 }) {
+  // The Crew Companion asks for a token every few seconds, so a refusal that
+  // holds (a remote crew on the port, no gateway of ours) would otherwise
+  // write the same line on every tick. Each refusal is logged when it first
+  // appears and again only after the reason changes or a mint goes ahead.
+  // This shapes the log only: every refusal still returns "".
+  let lastRefusal = null;
+  function refuse(message) {
+    if (message !== lastRefusal) {
+      glog(message);
+      lastRefusal = message;
+    }
+    return "";
+  }
+
   function fetchRemoteToken(tokenPort) {
     const config = getRemoteHostConfig(store, tokenPort || PORT);
     if (!config || !config.host) return Promise.resolve({ token: "", error: null });
@@ -85,7 +102,7 @@ function createTokenSources({
       execFile(
         sshBin,
         sshArgs,
-        { timeout: timeoutMs },
+        { timeout: timeoutMs, windowsHide: true },
         (error, stdout, stderr) => {
           if (error) {
             console.error("SSH token fetch failed:", error.message);
@@ -147,8 +164,7 @@ function createTokenSources({
     // Crew writes a crew for this very port, so the store can name one after the
     // spawn. That port's holder is then a tunnel by construction.
     if (getRemoteHostConfig(store, mintPort)?.host) {
-      glog(`not minting a local token for :${mintPort}: a remote crew is configured there`);
-      return "";
+      return refuse(`not minting a local token for :${mintPort}: a remote crew is configured there`);
     }
     // The gateway must be this process's child AND still running. The child is
     // the supervisor's `gatewayProcess`; its `gatewayOwnership` is NOT, and
@@ -163,19 +179,18 @@ function createTokenSources({
     // Liveness is the same test `stopGatewayGracefully` uses on the same field.
     const liveChild = getGatewayProcess() && getGatewayProcess().exitCode === null;
     if (!liveChild || targetBackendUrl !== BACKEND_URL) {
-      glog(`not minting a local token for :${mintPort}: no live gateway of this process on that port`);
-      return "";
+      return refuse(`not minting a local token for :${mintPort}: no live gateway of this process on that port`);
     }
     // Liveness says our child is RUNNING; it does not say our child is what
     // ANSWERED. The pre-spawn probe established the port was free then, and our
     // child binds only after its interpreter has imported -- seconds on a cold
     // bundled tree -- so anything may bind inside that window. An `ssh -L`
-    // reconnect answers `/api/status` exactly as the gateway would, `waitForBackend`
+    // reconnect answers `/api/live` exactly as the gateway would, `waitForBackend`
     // accepts it, and the secret would go to the far end of the tunnel.
     //
     // The kernel's own pid-to-port mapping settles it, and that is the whole
     // reason to use it here: a pid cannot be presented the way a command line can,
-    // so this is not the argv0 judgement #13826 is about -- `snapshotGatewayPortPids`
+    // so this is not the argv0 judgement #13826 is about -- `mintPortPids`
     // returns raw pids and `isKirocrewCommand` is not involved. The gateway binds
     // in its own process (`web.TCPSite` in the dashboard server, no fork), so the
     // kernel reports our child, or -- when our child is a launcher that runs the
@@ -187,17 +202,23 @@ function createTokenSources({
     //
     // A null snapshot is "could not establish", whether the probe cannot run or
     // nothing is listening, and both refuse: the port is confirmed ours or the
-    // secret stays put.
+    // secret stays put. A Windows probe that failed every attempt rejects, and
+    // the refusal says how, so the log can tell it from a foreign listener.
     const child = getGatewayProcess();
-    const holders = await snapshotGatewayPortPids(mintPort);
+    let holders;
+    try {
+      holders = await mintPortPids(mintPort);
+    } catch (error) {
+      return refuse(`not minting a local token for :${mintPort}: its listener could not be read (${error.message})`);
+    }
     const owned = holders && await ownedListener(holders, child.pid);
     // The awaits above give the supervisor time to lose or replace its child, and
     // a parent pid is only meaningful while that parent is alive: once it exits,
     // its children re-parent and its pid may be reused.
     if (!owned || getGatewayProcess() !== child || child.exitCode !== null) {
-      glog(`not minting a local token for :${mintPort}: the kernel does not name our gateway (pid ${child.pid}), or a direct child of it holding this home's gateway.lock, as its listener`);
-      return "";
+      return refuse(`not minting a local token for :${mintPort}: the kernel does not name our gateway (pid ${child.pid}), or a direct child of it holding this home's gateway.lock, as its listener`);
     }
+    lastRefusal = null;
     // Re-resolve the home at call time so a KIROCREW_HOME change after Electron
     // starts is honored. The mint dials the configured loopback origin exactly
     // as written; `mintTokenFromHome` never rewrites it to a literal address.
@@ -227,6 +248,59 @@ function createTokenSources({
    * probe has no parent-pid lookup here, so a launcher there still falls
    * through to the token prompt.
    */
+  /**
+   * Does the kernel name this process's own live gateway child (or a direct child of
+   * it holding this home's gateway.lock) as the listener on the launch port? The
+   * proof `mintLocalToken` demands before it sends a secret, as a question. Anything
+   * unproven (no child, a configured remote crew, an unreadable snapshot, Windows
+   * where none can be taken, a gateway that reports another process on its other
+   * loopback family) is false.
+   */
+  async function ownsLocalListener() {
+    const child = getGatewayProcess();
+    if (!child || child.exitCode !== null) return false;
+    if (getRemoteHostConfig(store, PORT)?.host) return false;
+    if (loopbackNameUncovered(BACKEND_URL)) return false;
+    const holders = await mintPortPids(PORT).catch(() => null);
+    const owned = holders && await ownedListener(holders, child.pid);
+    // The record is asked again: a listener can be lost while the pids are read.
+    return Boolean(owned) && getGatewayProcess() === child && child.exitCode === null
+      && !loopbackNameUncovered(BACKEND_URL);
+  }
+
+  /**
+   * Whether `url` names both loopback families (`localhost`) while the gateway
+   * on its port reported that it does not hold one of them.
+   *
+   * When the gateway cannot bind the second loopback family because something
+   * else holds that address, it records the literal it does hold in
+   * `run/gateway-<port>.login-host` and its own login links name that literal.
+   * A `localhost` dial can then land on the other holder, which the kernel's
+   * pid list may not even show (another account's socket is invisible to an
+   * unprivileged `lsof`). So a `localhost` origin on that port is not this
+   * gateway's alone, and nothing that trusts the origin may treat it as ours.
+   *
+   * No record means the gateway holds every family the host has, which is the
+   * ordinary case and changes nothing. A record that cannot be read counts as
+   * shared. A literal URL dials one family, so the record does not apply to it.
+   */
+  function loopbackNameUncovered(url) {
+    const target = dialTarget(url);
+    if (!target || target.families.length < 2) return false;
+    let held = "";
+    try {
+      held = fs
+        .readFileSync(path.join(resolveHome(), "run", `gateway-${target.port}.login-host`), "utf8")
+        .trim();
+    } catch (error) {
+      // Absent: the gateway recorded no unheld family. Any other failure
+      // (a denied read, a Windows sharing violation while the record is being
+      // replaced) leaves the answer unknown, and unknown is not ours.
+      return !(error && error.code === "ENOENT");
+    }
+    return held === "127.0.0.1" || held === "::1";
+  }
+
   async function ownedListener(holders, ownPid) {
     if (holders.includes(ownPid)) return true;
     if (isWindows) return false;
@@ -238,7 +312,7 @@ function createTokenSources({
     return false;
   }
 
-  return { fetchRemoteToken, mintLocalToken };
+  return { fetchRemoteToken, mintLocalToken, ownsLocalListener, loopbackNameUncovered };
 }
 
 module.exports = { createTokenSources };

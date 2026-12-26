@@ -11,9 +11,10 @@ The context-assembly integration lives in test_decisions_integration.py.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
+import math
 import threading
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -21,9 +22,13 @@ import pytest
 
 from kiro_crew import credential_patterns as _cred
 from kiro_crew import decisions as core
+from kiro_crew.config.sections import DECISION_PROVIDER_ENDPOINT_DEFAULT
+from kiro_crew.decisions import local_models
 from kiro_crew.decisions.points import MAX_KEY_CHARS, as_text
 from kiro_crew.decisions.points import skills_select as sel
 from kiro_crew.decisions.types import Answer
+from kiro_crew.testing.clock import ManualClock
+from kiro_crew.testing.wait import wait_until
 
 
 class _FakeLoader:
@@ -38,7 +43,7 @@ class _FakeLoader:
         self.sized = []
         self.seen_project = "unset"
 
-    def load_skill(self, name, project_dir=None):
+    def load_visible_skill(self, name, project_dir=None):
         self.sized.append(name)
         return self._bodies.get(name)
 
@@ -120,6 +125,20 @@ def test_a_skill_the_turn_cannot_use_is_neither_offered_nor_in_the_baseline():
     )
     assert [row["key"] for row in rows] == ["matcher"]
     assert baseline == ["matcher"]
+
+
+def test_a_worker_list_limits_both_the_menu_and_baseline():
+    loader = _loader(
+        ("alpha", {"triggers": "zebra", "description": "first"}),
+        ("beta", {"triggers": "zebra", "description": "second"}),
+        ("quiet", {"triggers": "unrelated", "description": "third"}),
+    )
+    baseline: list[str] = []
+
+    rows = sel.candidates_from_loader(loader, "zebra", None, baseline_out=baseline, only=("beta",))
+
+    assert rows == [{"key": "beta", "description": "second"}]
+    assert baseline == ["beta"]
 
 
 def test_a_repo_scope_the_loader_accepts_is_offered():
@@ -244,9 +263,23 @@ def test_the_menu_is_capped_and_ordered_deterministically():
 
 
 def test_the_state_bounds_the_prose_it_sends():
-    state = sel.build_state("x" * 5000, [{"key": "build", "description": "d" * 500}])
+    rows = sel.screen_candidates([{"key": "build", "description": "d " * 250}])
+    state = sel.build_state("x " * 2500, rows)
     assert len(state["message"]) == sel.MAX_MESSAGE_CHARS
-    assert state["candidates"] == [{"key": "build", "description": "d" * sel.MAX_DESCRIPTION_CHARS}]
+    cut = ("d " * 250)[: sel.MAX_DESCRIPTION_CHARS - 1] + "\u2026"
+    assert state["candidates"] == [{"key": "build"}]
+    (question,) = sel.build_questions(rows)
+    assert question.criteria == {"build": cut, sel.NONE_OPTION: sel.NONE_CRITERION}
+
+
+def test_the_menu_hands_each_description_whole_to_the_screen_that_cuts_it():
+    """The screen cuts where no key is halved, so the key the cap would halve is not sent."""
+    description = "w " * 95 + "sk-" + "a" * 32
+    rows = sel.candidates_from_loader(
+        _loader(("k", {"triggers": "zebra", "description": description})), "zebra", None
+    )
+    assert rows == [{"key": "k", "description": description}]
+    assert sel.screen_candidates(rows) == [{"key": "k", "description": "w " * 95 + "\u2026"}]
 
 
 def test_the_menu_against_the_real_skills_loader(tmp_path):
@@ -347,7 +380,7 @@ def test_message_chars_counts_what_was_sent_and_not_what_was_typed(typed, expect
     value into the node id, and a multi-kB id is exported as an environment
     variable on Windows.
     """
-    text = "x" * typed
+    text = ("x " * typed)[:typed]
     assert sel.message_chars(text) == expected
     assert len(sel.message_excerpt(text)) == expected
 
@@ -364,7 +397,7 @@ def test_the_excerpt_the_request_carries_is_the_one_message_chars_measures():
     second cap written beside this one could drift, and the reader of the strip
     would be told more characters left than actually did.
     """
-    text = "y" * (sel.MAX_MESSAGE_CHARS + 500)
+    text = "y " * (sel.MAX_MESSAGE_CHARS // 2 + 250)
     state = sel.build_state_rows(text, [{"key": "k", "description": "d"}], [])
     assert len(state["message"]) == sel.message_chars(text) == sel.MAX_MESSAGE_CHARS
 
@@ -420,6 +453,87 @@ def test_the_oracle_is_never_offered_a_skill_the_turn_cannot_use(bg_loop, enable
     assert picked == []
     _point, _state, questions = spy.await_args.args
     assert questions[0].options == ["matcher", sel.NONE_OPTION]
+
+
+def _answers_at(value, p):
+    return {"pick": Answer(id="pick", value=value, p=p, confidence=None)}
+
+
+@pytest.mark.parametrize(
+    "p, expected",
+    [
+        (0.05, None),
+        (0.57, None),
+        ("just-below-floor", None),
+        ("floor", ["review"]),
+        (0.85, ["review"]),
+    ],
+)
+def test_a_pick_over_an_empty_baseline_needs_the_floor(bg_loop, enabled, monkeypatch, p, expected):
+    """Word overlap matched nothing, so a pick adds a skill the message never asked
+    for: below the floor it is dropped and the turn keeps the empty match."""
+    if p == "floor":
+        p = sel.EMPTY_BASELINE_MIN_P
+    elif p == "just-below-floor":
+        p = math.nextafter(sel.EMPTY_BASELINE_MIN_P, 0.0)
+    monkeypatch.setattr(core, "decide", AsyncMock(return_value=_answers_at("review", p)))
+    loader = _loader(("review", {"triggers": "code review"}))
+    baseline = []
+    sel.candidates_from_loader(loader, "take over all three PRs", baseline_out=baseline)
+    assert baseline == []
+    picked = sel.selected_skills(
+        loader, "take over all three PRs", None, session_key="s", loop=bg_loop
+    )
+    assert picked == expected
+
+
+#: A description whose 200-character cut lands ten characters into a vendor key.
+_KEY_AT_THE_CUT = "w " * 95 + "sk-" + "a" * 32
+
+
+def test_a_baseline_skill_whose_description_the_cut_would_halve_stays_on_the_menu(
+    bg_loop, enabled, monkeypatch
+):
+    """The description is cut before the key, so the skill is offered and can be picked."""
+    spy = AsyncMock(return_value=_answers("review"))
+    monkeypatch.setattr(core, "decide", spy)
+    loader = _loader(
+        ("review", {"triggers": "code review", "description": _KEY_AT_THE_CUT}),
+        ("build", {"triggers": "compile", "description": "d"}),
+    )
+    picked = sel.selected_skills(loader, "review this code", None, session_key="s", loop=bg_loop)
+    assert picked == ["review"]
+    _point, state, questions = spy.await_args.args
+    assert "sk-" not in str(state) and questions[0].options[0] == "review"
+
+
+def test_a_low_pick_over_a_matched_baseline_is_still_used(bg_loop, enabled, monkeypatch):
+    monkeypatch.setattr(core, "decide", AsyncMock(return_value=_answers_at("build", 0.05)))
+    loader = _loader(("review", {"triggers": "code review"}), ("build", {"triggers": "compile"}))
+    picked = sel.selected_skills(loader, "review this code", None, session_key="s", loop=bg_loop)
+    assert picked == ["build"]
+
+
+def test_a_held_pick_writes_its_own_row_and_publishes_nothing(
+    bg_loop, enabled, log_home, monkeypatch
+):
+    import sys
+    import types
+
+    seen = []
+    module = types.ModuleType(sel.OUTCOMES_MODULE)
+    module.publish = lambda session_key, outcome: seen.append(outcome)
+    monkeypatch.setitem(sys.modules, sel.OUTCOMES_MODULE, module)
+    monkeypatch.setattr(core, "decide", AsyncMock(return_value=_answers_at("review", 0.57)))
+    loader = _loader(("review", {"triggers": "code review"}))
+    picked = sel.selected_skills(
+        loader, "take over all three PRs", None, session_key="s", loop=bg_loop
+    )
+    assert picked is None
+    rows = _rows_in(log_home)
+    assert [(r["error"], r["p"]) for r in rows] == [(sel.ERROR_BELOW_FLOOR, 0.57)]
+    assert rows[0]["turn_id"] and "baseline" not in rows[0]
+    assert seen == []
 
 
 def test_a_refusal_to_pick_is_a_real_empty_selection(bg_loop, enabled, monkeypatch):
@@ -483,6 +597,49 @@ def test_a_raising_transport_keeps_the_baseline(bg_loop, enabled, monkeypatch):
     assert sel.selected_skills(loader, "review this", None, session_key="s", loop=bg_loop) is None
 
 
+def _record_select_waits(monkeypatch, started, budget=None):
+    """Record every timeout ``selected_skills`` hands the wait on its oracle future.
+
+    The point's start deadline reads a ``ManualClock`` installed on
+    ``skills_select``, which moves only by the recorded wait, so a loop that runs
+    the coroutine late on a loaded host still finds it inside its deadline. Only
+    the future of the ``select_skills`` coroutine is instrumented; every other
+    submission passes through. Before the wait proceeds, *started* must hold
+    (bounded by ``wait_until``'s lost-run fallback), so the abandoned call has
+    begun on the loop. A wait above *budget* (the fixture's 0.5s floor by
+    default), or one with no timeout, is recorded and answered as an expiry at
+    once, so that regression fails by name on the recorded value instead of
+    being sat out.
+    """
+    limit = sel.MIN_WAIT_SECS if budget is None else budget
+    clock = ManualClock()
+    clock.install(monkeypatch, sel)
+    waits: list[float | None] = []
+    real_submit = asyncio.run_coroutine_threadsafe
+
+    def submit(coro, loop):
+        future = real_submit(coro, loop)
+        if getattr(getattr(coro, "cr_code", None), "co_name", "") != "select_skills":
+            return future
+        real_result = future.result
+
+        def result(timeout=None):
+            waits.append(timeout)
+            wait_until(started, describe=lambda: "the oracle call never started on the loop")
+            if timeout is None or timeout > limit + 1e-6:
+                raise concurrent.futures.TimeoutError
+            try:
+                return real_result(timeout)
+            finally:
+                clock.advance(timeout)
+
+        future.result = result
+        return future
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+    return waits
+
+
 def test_an_expired_budget_cancels_the_call_and_keeps_the_baseline(bg_loop, enabled, monkeypatch):
     """The bounded wait discards late answers and propagates cancellation."""
     observed: dict[str, bool] = {}
@@ -497,15 +654,13 @@ def test_an_expired_budget_cancels_the_call_and_keeps_the_baseline(bg_loop, enab
         return _answers("review")  # pragma: no cover - the sleep is cancelled
 
     monkeypatch.setattr(core, "decide", _slow)
+    waits = _record_select_waits(monkeypatch, lambda: observed.get("started"))
     loader = _loader(("review", {"triggers": "code review"}))
-    started = time.monotonic()
     picked = sel.selected_skills(loader, "review this", None, session_key="s", loop=bg_loop)
-    waited = time.monotonic() - started
     assert picked is None
-    assert waited < 10, "the caller must not wait past its own budget"
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and not observed.get("cancelled"):
-        time.sleep(0.02)
+    # The fixture's budget is the 0.5s floor, and the caller waits for it exactly once.
+    assert waits == [sel.MIN_WAIT_SECS], f"the caller waited {waits}, not its own budget once"
+    wait_until(lambda: observed.get("cancelled"), describe=lambda: observed)
     assert observed == {"started": True, "cancelled": True}, "no detached call may survive"
 
 
@@ -597,9 +752,7 @@ def test_an_unreadable_provider_budget_falls_back_to_the_floor(monkeypatch):
     assert sel._wait_budget() == sel.MIN_WAIT_SECS
 
 
-# ---------------------------------------------------------------------------
 # Prior turns: what the budget buys, and what it refuses to carry
-# ---------------------------------------------------------------------------
 
 
 def _menu(count, *, description="d" * 8):
@@ -628,13 +781,26 @@ def test_prior_turns_are_sent_newest_first():
 def test_the_budget_stops_the_walk_and_clips_the_last_turn_admitted():
     trace = {}
     rows = sel.build_history(
-        _turns(("user", "a" * 50), ("assistant", "b" * 50), ("user", "c" * 50)),
+        _turns(("user", "a " * 25), ("assistant", "b " * 25), ("user", "c " * 25)),
         "now",
         history_budget_chars=60,
         trace=trace,
     )
-    assert [row["text"] for row in rows] == ["c" * 50, "b" * 10]
+    assert [row["text"] for row in rows] == ["c " * 25, "b b b b b\u2026"]
     assert trace == {"history_chars": 60, "truncated": 1}, "one clip, and the budget spent exactly"
+
+
+def test_a_cut_that_ends_short_of_the_budget_still_stops_the_walk():
+    """The cut ends before a key, so budget is left, and no older turn is cut as well."""
+    trace = {}
+    rows = sel.build_history(
+        _turns(("user", "older " * 10), ("assistant", "b " * 5 + "x" * 80)),
+        "now",
+        history_budget_chars=60,
+        trace=trace,
+    )
+    assert [row["text"] for row in rows] == ["b " * 5 + "\u2026"]
+    assert trace == {"history_chars": 11, "truncated": 1}
 
 
 def test_an_install_with_no_consented_ceiling_sends_no_prior_turns(monkeypatch):
@@ -746,7 +912,7 @@ def test_the_history_reaches_the_state_the_oracle_is_sent():
     assert state == {
         "message": "now",
         "history": [{"role": "user", "text": "prior turn"}],
-        "candidates": [{"key": "review", "description": "d"}],
+        "candidates": [{"key": "review"}],
     }
 
 
@@ -817,7 +983,8 @@ def test_the_history_source_is_not_called_for_an_unsampled_turn(bg_loop, monkeyp
 # the repo's own secret scanners, correctly, since neither they nor Semgrep can
 # tell a test vector from a real leak.
 _AWS_KEY = _cred.AWS_KEY_ID_PREFIXES.split("|")[0] + "A2B3C4D5E6F7G8H9"
-_EXFIL_URL = "https://collector.example.invalid/x?sess" + "ion=" + "b" * 40
+# ``x`` and not a hex letter: a 40-run of hex is a git object name and is kept.
+_EXFIL_URL = "https://collector.example.invalid/x?sess" + "ion=" + "x" * 40
 
 
 def _state_with_prior_turn(text):
@@ -851,16 +1018,14 @@ def test_a_clean_prior_turn_is_sent():
     assert gate.scrub_reason(_state_with_prior_turn("we were talking about invoices"), []) is None
 
 
-# ---------------------------------------------------------------------------
 # One question, whatever the menu size
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_the_whole_menu_is_one_question(monkeypatch):
     """The menu has a ceiling of its own, so there is nothing for a split to do.
 
-    ``MAX_CANDIDATES`` x (``MAX_KEY_CHARS`` + ``MAX_DESCRIPTION_CHARS``) is 32,000
+    ``MAX_CANDIDATES`` x (``MAX_KEY_CHARS`` + ``MAX_DESCRIPTION_CHARS``) is 31,680
     characters; a request cannot grow past it however large the skill tree is.
     """
     spy = AsyncMock(return_value=_answers("s0"))
@@ -872,10 +1037,99 @@ async def test_the_whole_menu_is_one_question(monkeypatch):
     assert spy.await_count == 1, "one menu, one question, one answer to reconcile"
 
 
+@pytest.mark.asyncio
+async def test_the_largest_menu_is_a_choice_laya_accepts(monkeypatch):
+    """Laya's server refuses a Choice of more than 100 options, so the fullest menu
+    plus "none" must stay at 100 or every turn on a large skill tree is a provider
+    error there. The fullest menu goes to an endpoint not counted as on this
+    machine, which includes a Laya server reached by a name such as ``localhost``."""
+    spy = AsyncMock(return_value=_answers("s0"))
+    monkeypatch.setattr(core, "decide", spy)
+    await sel.select_skills(
+        "review this", _menu(sel.MAX_CANDIDATES * 3), session_key="s", history_budget_chars=0
+    )
+    (question,) = spy.await_args.args[2]
+    assert len(question.options) == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "offered"),
+    [
+        (local_models.endpoint_for(8102), 10),
+        (DECISION_PROVIDER_ENDPOINT_DEFAULT, sel.MAX_CANDIDATES),
+    ],
+    ids=["on-this-machine", "hosted"],
+)
+async def test_an_endpoint_on_this_machine_is_offered_the_ten_best_skills(
+    monkeypatch, endpoint, offered
+):
+    """A 4B model on the owner's CPU takes longer for every option it reads, so a
+    full menu outlasts the wait on every turn there. The menu is sorted best-scoring
+    first, so the cut keeps its head; a hosted endpoint keeps the whole menu."""
+    from kiro_crew.decisions import gate
+
+    spy = AsyncMock(return_value=_answers("s0"))
+    monkeypatch.setattr(core, "decide", spy)
+    monkeypatch.setattr(gate, "configured_endpoint", lambda config=None: endpoint)
+    await sel.select_skills(
+        "review this", _menu(sel.MAX_CANDIDATES * 3), session_key="s", history_budget_chars=0
+    )
+    (question,) = spy.await_args.args[2]
+    assert question.options == [f"s{index}" for index in range(offered)] + [sel.NONE_OPTION]
+    assert spy.await_args.kwargs["extra"]["candidates"] == offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint", "count"),
+    [
+        (local_models.endpoint_for(8102), 1),
+        (local_models.endpoint_for(8102), sel.LOCAL_MAX_CANDIDATES),
+        (DECISION_PROVIDER_ENDPOINT_DEFAULT, sel.MAX_CANDIDATES),
+    ],
+    ids=["one-skill-on-this-machine", "full-menu-on-this-machine", "hosted"],
+)
+async def test_each_description_is_its_options_rubric_and_the_state_names_keys_alone(
+    monkeypatch, endpoint, count
+):
+    from kiro_crew.decisions import gate
+    from kiro_crew.decisions.impl_systemone import _to_wire
+
+    spy = AsyncMock(return_value=_answers("s0"))
+    monkeypatch.setattr(core, "decide", spy)
+    monkeypatch.setattr(gate, "configured_endpoint", lambda config=None: endpoint)
+    menu = [{"key": f"s{index}", "description": f"skill {index} does"} for index in range(count)]
+    picked = await sel.select_skills("review this", menu, session_key="s", history_budget_chars=0)
+    assert picked == ["s0"]
+    _point, state, questions = spy.await_args.args
+    wire = _to_wire(state, "m", questions)
+    assert wire["state"]["candidates"] == [{"key": row["key"]} for row in menu]
+    assert "does" not in json.dumps(wire["state"])
+    assert wire["questions"]["pick"]["criteria"] == {
+        **{row["key"]: row["description"] for row in menu},
+        sel.NONE_OPTION: sel.NONE_CRITERION,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description", ["", "   "], ids=["empty", "blank"])
+async def test_a_skill_with_no_description_is_sent_with_no_rubric(monkeypatch, description):
+    from kiro_crew.decisions.impl_systemone import _to_wire
+
+    spy = AsyncMock(return_value=_answers("bare"))
+    monkeypatch.setattr(core, "decide", spy)
+    menu = [{"key": "bare", "description": description}, {"key": "told", "description": "t"}]
+    assert await sel.select_skills("hi", menu, session_key="s") == ["bare"]
+    _point, state, questions = spy.await_args.args
+    criteria = _to_wire(state, "m", questions)["questions"]["pick"]["criteria"]
+    assert criteria == {"bare": None, "told": "t", sel.NONE_OPTION: sel.NONE_CRITERION}
+
+
 def test_the_menu_ceiling_is_a_bound_in_its_own_right():
     """The number that makes a per-request budget unnecessary, pinned as arithmetic."""
     ceiling = sel.MAX_CANDIDATES * (MAX_KEY_CHARS + sel.MAX_DESCRIPTION_CHARS)
-    assert ceiling == 32_000
+    assert ceiling == 31_680
     rows = sel.screen_candidates(
         [
             {"key": "k" * MAX_KEY_CHARS, "description": "d" * sel.MAX_DESCRIPTION_CHARS}
@@ -893,9 +1147,7 @@ def test_the_split_menu_vocabulary_is_gone():
     assert not hasattr(core, "state_budget_chars")
 
 
-# ---------------------------------------------------------------------------
 # Both arms: what word overlap would have injected, beside what Jev picked
-# ---------------------------------------------------------------------------
 
 
 def test_the_baseline_arm_is_the_matchers_own_result(tmp_path):
@@ -959,7 +1211,7 @@ def test_tokens_saved_is_negative_when_the_pick_costs_more():
 
 def test_an_unreadable_body_measures_as_nothing():
     class _NoBody(_FakeLoader):
-        def load_skill(self, name, project_dir=None):
+        def load_visible_skill(self, name, project_dir=None):
             raise OSError("gone")
 
     loader = _NoBody(rows=[], meta={})
@@ -1050,9 +1302,7 @@ def test_a_refused_turn_writes_no_outcome_row(bg_loop, enabled, log_home, monkey
     assert [row for row in _rows_in(log_home) if "baseline" in row] == []
 
 
-# ---------------------------------------------------------------------------
 # The outcome publish hook, which this module only ever reads
-# ---------------------------------------------------------------------------
 
 
 def test_the_outcome_is_published_when_the_module_is_importable(monkeypatch):
@@ -1071,12 +1321,9 @@ def test_the_outcome_is_published_when_the_module_is_importable(monkeypatch):
 def test_a_build_without_the_outcomes_module_publishes_nothing(monkeypatch):
     """A ``None`` entry in ``sys.modules`` is what an unimportable module raises as.
 
-    Patching ``builtins.__import__`` would NOT simulate this: ``import_module``
-    resolves through ``sys.modules`` and the import machinery, not through that
-    hook, so such a test passes only while the module happens not to exist and
-    goes vacuous the moment it does. The ``pytest.raises`` below is the guard
-    against that: the mechanism has to still produce an ``ImportError`` for the
-    assertion under it to mean anything.
+    Patching ``builtins.__import__`` would not simulate this, since ``import_module``
+    bypasses that hook. The ``pytest.raises`` below proves the setup still raises
+    ``ImportError``.
     """
     import importlib
     import sys

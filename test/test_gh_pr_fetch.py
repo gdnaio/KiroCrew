@@ -20,6 +20,7 @@ module goes through. Faking above it would leave a real subprocess in the path.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import types
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from kiro_crew import irq
+from kiro_crew.decisions import gate
 from kiro_crew.monitoring import models
 from kiro_crew.probes import gh_pr
 
@@ -110,7 +112,7 @@ class _Forge:
         self.timeouts: list[float] = []
 
     def install(self, monkeypatch) -> "_Forge":
-        monkeypatch.setattr(gh_pr, "resolve_gh", lambda: "/usr/bin/gh")
+        monkeypatch.setattr(gh_pr, "resolve_monitor_gh", lambda: "/usr/bin/gh")
         monkeypatch.setattr(gh_pr, "run_gh", self._run)
         monkeypatch.setattr(
             gh_pr._Transport, "_sleep", lambda _self, seconds: self.slept.append(seconds)
@@ -252,7 +254,7 @@ class TestTheTransport:
             seen.append(kwargs.get("pin_host", ""))
             return _reply(_core())
 
-        monkeypatch.setattr(gh_pr, "resolve_gh", lambda: "/usr/bin/gh")
+        monkeypatch.setattr(gh_pr, "resolve_monitor_gh", lambda: "/usr/bin/gh")
         monkeypatch.setattr(gh_pr, "run_gh", _fake)
         gh_pr.fetch(_msg())
         assert seen and set(seen) == {"github.com"}
@@ -270,7 +272,7 @@ class TestTheTransport:
             seen.append(kwargs.get("pin_host", ""))
             return _reply(_core())
 
-        monkeypatch.setattr(gh_pr, "resolve_gh", lambda: "/usr/bin/gh")
+        monkeypatch.setattr(gh_pr, "resolve_monitor_gh", lambda: "/usr/bin/gh")
         monkeypatch.setattr(gh_pr, "run_gh", _fake)
         gh_pr.fetch(json.dumps({"repo": "acme/widgets", "pr": 42}))
         assert seen and set(seen) == {""}
@@ -609,6 +611,36 @@ class TestTheCheckBoardIsReadWhole:
         assert observation.bucket("failing") == ("Tests",)
         assert observation.checks_read == 4, "the fold is reported, so the tally is not a guess"
 
+    def test_the_check_runs_read_asks_for_history_not_just_the_latest_attempt(
+        self, monkeypatch
+    ) -> None:
+        """The recency fold is only correct if the API returns BOTH attempts.
+
+        ``commits/{ref}/check-runs`` defaults to ``filter=latest`` -- one row per
+        name. ``_collapse`` is built on seeing the stale attempt AND the fresh one so
+        recency can pick the current verdict in either direction; under the default
+        the stale row is dropped server-side before the fold runs, and a re-run that
+        flipped a lane's verdict is read as whatever row the server happened to keep.
+        A fake cannot reproduce that server-side drop, so the guarantee is pinned at
+        the request itself: every check-runs read this fetcher makes must carry
+        ``filter=all``. Drop the parameter and this fails while the fold tests, which
+        hand the fake both rows regardless of the query, keep passing -- which is
+        exactly why the collapse defect was invisible for six sites.
+        """
+        rows = [_check(f"Lane {n}") for n in range(150)]  # forces a second page too
+        forge = _Forge().install(monkeypatch).paginate(rows)
+        gh_pr.fetch(_msg())
+        check_calls = [argv[-1] for argv in forge.argv if "check-runs" in argv[-1]]
+        assert check_calls, "the board must actually be read"
+        assert all(
+            "filter=all" in target for target in check_calls
+        ), f"a check-runs read without filter=all cannot see a superseded attempt: {check_calls}"
+        # The pagination pair must still compose onto the query it already carries,
+        # not clobber it: a '?' is present, so per_page/page join with '&'.
+        assert any(
+            "per_page=" in target and "page=2" in target for target in check_calls
+        ), "the second page is still requested, and its params join the existing query"
+
     def test_undated_duplicates_keep_the_conservative_row(self, monkeypatch) -> None:
         """When recency cannot arbitrate, the choice is declared rather than hidden.
 
@@ -627,6 +659,46 @@ class TestTheCheckBoardIsReadWhole:
         rows = [row for row in observation.checks if row.bare == "Lint"]
         assert len(rows) == 1
         assert rows[0].bucket == "pending"
+        assert observation.status == gh_pr.STATUS_PARTIAL
+        assert any(
+            "conservative" in note and "Lint" in note for note in observation.incomplete
+        ), observation.incomplete
+        assert observation.checks_complete, "every row was read; only the order is short"
+
+    def test_one_undated_row_is_enough_to_declare_the_choice(self, monkeypatch) -> None:
+        """A dated row and an undated one cannot be ordered either."""
+        _Forge().install(monkeypatch).paginate(
+            [
+                _check("Lint", "SUCCESS", started_at="2026-10-01T10:00:00Z"),
+                _check("Lint", conclusion=None, status="QUEUED"),
+            ]
+        )
+        observation = gh_pr.fetch(_msg())
+        rows = [row for row in observation.checks if row.bare == "Lint"]
+        assert [row.bucket for row in rows] == ["pending"]
+        assert observation.status == gh_pr.STATUS_PARTIAL
+        assert any("Lint" in note for note in observation.incomplete), observation.incomplete
+
+    def test_undated_duplicates_that_agree_add_no_note(self, monkeypatch) -> None:
+        """Nothing was chosen, so the reading stays whole."""
+        _Forge().install(monkeypatch).paginate(
+            [_check("Lint", "SUCCESS"), _check("Lint", "SUCCESS")]
+        )
+        observation = gh_pr.fetch(_msg())
+        assert observation.status == gh_pr.STATUS_OK
+        assert observation.incomplete == ()
+
+    def test_dated_duplicates_add_no_note(self, monkeypatch) -> None:
+        """Recency decided, so there is no choice to declare."""
+        _Forge().install(monkeypatch).paginate(
+            [
+                _check("Lint", "FAILURE", started_at="2026-10-01T10:00:00Z"),
+                _check("Lint", "SUCCESS", started_at="2026-10-01T11:00:00Z"),
+            ]
+        )
+        observation = gh_pr.fetch(_msg())
+        assert [row.bucket for row in observation.checks if row.bare == "Lint"] == ["passing"]
+        assert observation.status == gh_pr.STATUS_OK
 
     def test_the_same_check_name_from_two_workflows_stays_two_rows(self, monkeypatch) -> None:
         """Collapsing them lets one workflow's green swallow the other's red.
@@ -648,6 +720,41 @@ class TestTheCheckBoardIsReadWhole:
         assert observation.bucket("failing") == (".github/workflows/frontend.yml / Tests",)
         assert observation.bucket("passing") == (".github/workflows/backend.yml / Tests",)
         assert observation.checks_complete is True
+
+    def test_two_workflows_that_differ_only_in_a_key_stay_two_rows(self, monkeypatch) -> None:
+        """Their labels read the same once the key is replaced; the lanes are told apart
+        by what the forge sent."""
+        forge = _Forge().install(monkeypatch)
+        keys = ["sk-" + "a1B2c3D4e5" * 3, "sk-" + "f6G7h8J9k0" * 3]
+        forge.runs = {"11": f"ci {keys[0]}", "12": f"ci {keys[1]}"}
+        for named in (False, True):
+            rows = [
+                _check("Tests", "SUCCESS", run="11", started_at="2026-09-25T02:00:00Z"),
+                _check("Tests", "FAILURE", run="12", started_at="2026-09-25T01:00:00Z"),
+            ]
+            if named:
+                rows = [{**row, "workflowName": f"ci {key}"} for row, key in zip(rows, keys)]
+            forge.paginate(rows)
+            observation = gh_pr.fetch(_msg())
+            assert [row.bucket for row in observation.checks] == ["passing", "failing"], named
+            assert not any(key[:8] in row.name for key in keys for row in observation.checks)
+
+    def test_two_long_workflow_paths_stay_two_rows_and_are_kept_short(self, monkeypatch) -> None:
+        """What outlives the tick is a label and a digest, whatever length the forge sent."""
+        forge = _Forge().install(monkeypatch)
+        long = "deploy " * 5_000
+        forge.runs = {"11": long + "eu", "12": long + "us"}
+        rows = [
+            _check("Tests", "SUCCESS", run="11", started_at="2026-09-25T02:00:00Z"),
+            _check("Tests", "FAILURE", run="12", started_at="2026-09-25T01:00:00Z"),
+        ]
+        for _tick in range(2):  # the second one reads what the first kept
+            forge.paginate(rows)
+            observation = gh_pr.fetch(_msg())
+            assert [row.bucket for row in observation.checks] == ["passing", "failing"]
+            assert len({row.name for row in observation.checks}) == 2
+        kept = [part for value in gh_pr._RUN_WORKFLOWS.values() for part in value]
+        assert len(kept) == 4 and max(map(len, kept)) <= irq.LABEL_MAX_CHARS
 
     def test_two_runs_of_one_workflow_still_collapse_by_recency(self, monkeypatch) -> None:
         """Separating workflows must not stop a re-run superseding its own stale row.
@@ -729,6 +836,69 @@ class TestTheCheckBoardIsReadWhole:
         observation = gh_pr.fetch(_msg())
         assert observation.bucket("passing") == ("CI / Tests",)
         assert [argv for argv in forge.argv if "/actions/runs/" in argv[-1]] == []
+
+    @staticmethod
+    def _shared_name_board(forge: "_Forge") -> list[dict]:
+        rows = [
+            _check("Tests", run="11"),
+            _check("Tests", "FAILURE", run="12"),
+            _check("Docs Lint", run="13"),
+        ]
+        forge.paginate(rows)
+        return rows
+
+    def test_a_quiet_tick_asks_about_no_resolved_run_again(self, monkeypatch) -> None:
+        """A run belongs to one workflow for life, so the first answer is the answer."""
+        forge = _Forge().install(monkeypatch)
+        forge.runs = {"11": "backend", "12": "frontend"}
+        self._shared_name_board(forge)
+        lookups, readings = [], []
+        for _tick in range(3):
+            forge.argv.clear()
+            readings.append(dataclasses.replace(gh_pr.fetch(_msg()), observed_at=0.0))
+            lookups.append([argv for argv in forge.argv if "/actions/runs/" in argv[-1]])
+        assert len(lookups[0]) == len(forge.runs)
+        assert lookups[1:] == [[], []], "a quiet tick re-asked which workflow a run is in"
+        assert readings[0] == readings[1] == readings[2]
+        assert readings[0].checks_complete is True
+
+    def test_an_unreadable_run_is_asked_about_until_it_answers(self, monkeypatch) -> None:
+        """Only an answer is remembered, so the reading stays partial until one comes."""
+        forge = _Forge().install(monkeypatch)
+        forge.runs = {}
+        shared = gh_pr._ambiguous_runs(self._shared_name_board(forge))
+        for _tick in range(2):
+            forge.argv.clear()
+            observation = gh_pr.fetch(_msg())
+            looked_up = [argv for argv in forge.argv if "/actions/runs/" in argv[-1]]
+            assert len(looked_up) == len(shared), "an unreadable run must be asked about again"
+            assert observation.checks_complete is False
+        forge.runs = {"11": "backend", "12": "frontend"}
+        observation = gh_pr.fetch(_msg())
+        assert observation.checks_complete is True
+        assert observation.bucket("failing") == (".github/workflows/frontend.yml / Tests",)
+
+    def test_one_run_id_in_another_repo_is_its_own_question(self, monkeypatch) -> None:
+        """A run id is unique to its repository, so another repo's answer is not reused."""
+        forge = _Forge().install(monkeypatch)
+        forge.runs = {"11": "backend", "12": "frontend"}
+        self._shared_name_board(forge)
+        gh_pr.fetch(_msg())
+        forge.runs = {"11": "frontend", "12": "backend"}
+        forge.argv.clear()
+        observation = gh_pr.fetch(_msg(repo="acme/gadgets"))
+        looked_up = [argv[-1] for argv in forge.argv if "/actions/runs/" in argv[-1]]
+        assert looked_up and all("repos/acme/gadgets/" in target for target in looked_up)
+        assert observation.bucket("failing") == (".github/workflows/backend.yml / Tests",)
+
+    def test_the_remembered_answers_stay_within_their_cap(self, monkeypatch) -> None:
+        """The memo lives as long as the gateway, so its size is bounded."""
+        forge = _Forge().install(monkeypatch)
+        forge.runs = {"11": "backend", "12": "frontend"}
+        self._shared_name_board(forge)
+        monkeypatch.setattr(gh_pr, "_RUN_WORKFLOWS_MAX", 1)
+        assert gh_pr.fetch(_msg()).checks_complete is True
+        assert len(gh_pr._RUN_WORKFLOWS) == gh_pr._RUN_WORKFLOWS_MAX
 
     def test_two_external_apps_posting_one_name_stay_two_rows(self, monkeypatch) -> None:
         """A workflow-less row is discriminated by its details URL prefix.
@@ -950,10 +1120,10 @@ class TestWhatPeopleSaidIsCarried:
         A terminal escape sequence in it is stripped where the prose enters the
         process rather than at each of those three readers.
         """
-        assert "\x1b" not in gh_pr._sanitize_body("before\x1b[31mafter\x00end")
-        assert gh_pr._sanitize_body("a\n\n\n\n\nb") == "a\n\nb"
-        assert gh_pr._sanitize_body(None) == ""
-        assert gh_pr._sanitize_body(12) == ""
+        assert "\x1b" not in gh_pr._clipped_body("before\x1b[31mafter\x00end")[0]
+        assert gh_pr._clipped_body("a\n\n\n\n\nb")[0] == "a\n\nb"
+        assert gh_pr._clipped_body(None)[0] == ""
+        assert gh_pr._clipped_body(12)[0] == ""
 
     def test_the_retained_buckets_are_bounded_like_the_canonical_record(self) -> None:
         """These identities are third-party and they are KEPT, so they need a bound.
@@ -981,8 +1151,42 @@ class TestWhatPeopleSaidIsCarried:
         pending = checks["pending"]
         assert len(pending) == 2
         assert len(set(pending)) == 2, "a clip must not collapse two lanes into one"
-        assert all(name[chars - 17] == "#" for name in pending), "each keeps a digest suffix"
+        assert all(name[-17] == "#" for name in pending), "each keeps a digest suffix"
         assert "checks:incomplete" in checks["unknown"], "truncation is said out loud"
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("sk-" + "a1B2c3D4e5" * 3, "sk-" + "a1B2c3D4e5" * 3),
+            ('--password "correct horse battery staple9"', "correct horse battery staple9"),
+        ],
+        ids=["bare", "quoted"],
+    )
+    def test_no_check_name_keeps_part_of_a_key_its_cap_crosses(self, key: str, value: str) -> None:
+        """A job names itself, and the board goes to the judge. Two caps: one name's own,
+        and the longer one of a name with its workflow."""
+        assert gate.scrub_reason("", [], unclipped=f"w w {key} end") is not None
+        held = [value[i : i + 6] for i in range(len(value) - 5)]
+        for place in range(1, len(key)):
+            lead = ("w " * 60)[: 119 - place] + " "
+            name, _bucket = gh_pr._bucket({"name": lead + key + " end", "conclusion": "FAILURE"})
+            assert name.startswith("w w ") and len(name) <= 120
+            identity = gh_pr._bounded_check_identity(
+                ("w " * 100)[: 199 - place] + " " + key + " end"
+            )
+            assert len(identity) <= gh_pr.MAX_MONITOR_CHECK_IDENTITY_CHARS
+            for sent in (name, identity):
+                assert not [part for part in held if part in sent], (place, sent)
+
+    def test_two_long_check_names_stay_two_lanes(self) -> None:
+        """The digest of the whole name tells apart what the cut leaves the same."""
+        names = {
+            gh_pr._bucket({"name": lead + tail, "conclusion": "FAILURE"})[0]
+            for lead in ("build " * 25, "x" * 200)
+            for tail in ("linux", "windows")
+        }
+        assert len(names) == 4
+        assert gh_pr._bucket({"name": "b" * 120, "state": "success"})[0] == "b" * 120
 
     def test_a_whole_small_board_is_left_alone(self) -> None:
         """The bound may not invent a truncation marker on a board that fits."""
@@ -1071,18 +1275,18 @@ class TestWhatPeopleSaidIsCarried:
             "   padded on both sides   ",
             "plain",
         ):
-            text, clipped, digest = gh_pr._sanitized_body_with_clip(whole)
+            text, clipped, digest, _cut = gh_pr._clipped_body(whole)
             assert text, whole
             assert clipped is False, whole
             assert digest, whole
 
-        over = "x" * (gh_pr._MAX_BODY_CHARS + 10)
-        text, clipped, _ = gh_pr._sanitized_body_with_clip(over)
+        over = "x " * (gh_pr._MAX_BODY_CHARS // 2 + 5)
+        text, clipped, _, _cut = gh_pr._clipped_body(over)
         assert clipped is True, "a body past the limit is genuinely cut"
         assert len(text) == gh_pr._MAX_BODY_CHARS
 
         exact = "y" * gh_pr._MAX_BODY_CHARS
-        _text, clipped, _digest = gh_pr._sanitized_body_with_clip(exact)
+        _text, clipped, _digest, _cut = gh_pr._clipped_body(exact)
         assert clipped is False, "a body exactly at the limit is not cut"
 
     def test_the_digest_describes_the_whole_body_not_the_kept_prefix(self) -> None:
@@ -1094,10 +1298,10 @@ class TestWhatPeopleSaidIsCarried:
         edit is asking for.
         """
         head = "please look at this" + "x" * gh_pr._MAX_BODY_CHARS
-        before_text, before_clipped, before_digest = gh_pr._sanitized_body_with_clip(
+        before_text, before_clipped, before_digest, _cut = gh_pr._clipped_body(
             head + " and the original tail"
         )
-        after_text, after_clipped, after_digest = gh_pr._sanitized_body_with_clip(
+        after_text, after_clipped, after_digest, _cut = gh_pr._clipped_body(
             head + " and now it asks for a change"
         )
 
@@ -1113,7 +1317,7 @@ class TestWhatPeopleSaidIsCarried:
         head = "please look" + "y" * gh_pr._MAX_BODY_CHARS
 
         def digest_for(body: str) -> str:
-            text, clipped, digest = gh_pr._sanitized_body_with_clip(body)
+            text, clipped, digest, _cut = gh_pr._clipped_body(body)
             remark = gh_pr.Remark(
                 kind="comment",
                 ident="comment:1",

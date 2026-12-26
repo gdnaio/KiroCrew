@@ -1,23 +1,22 @@
 /**
- * Settings -> Security -> Auto-approve and Flagged-file delivery: the two owner
- * grants that relax a default for a bounded time, the ad-hoc auto-approve
- * duration and the flagged-file delivery consent. One of the sections
- * `SecurityPanel.tsx` composes.
+ * Settings -> Security -> YOLO (the rail's Danger zone): the switch, where YOLO
+ * applies (per chat or the whole gateway), and how long it stays on. One of the
+ * sections `SecurityPanel.tsx` composes.
  */
 import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Lock, CheckCircle2, Circle, Clock, Copy, Check } from 'lucide-react'
+import { Lock, CheckCircle2, Circle, Clock, Rocket, ShieldCheck } from 'lucide-react'
 import { useAppDispatch, useAppSelector } from '../../store'
-import { setYoloDuration } from '../../store/dashboardSlice'
-import { Badge, Btn } from '../../components/ui'
+import { setYoloDuration, sseStatus } from '../../store/dashboardSlice'
+import { YoloConfirmationText, YoloUnlockedDenyRulesNote } from '../../components/yoloConfirmation'
 import { SettingsCard } from '../../components/settings'
-import {
-  api, type ArmedFileDeliveryConsent, type FileDeliveryConsentStatus,
-} from '../../api/client'
+import { Btn } from '../../components/ui'
+import { api } from '../../api/client'
+import { ApiError } from '../../api/apiError'
 import { i18nT } from '../../i18n/t'
-import { fmtDateTime, fmtDuration, fmtTimeNumeric } from '../../i18n/format'
+import { fmtTimeNumeric } from '../../i18n/format'
 import ErrorNotice from '../../components/ErrorNotice'
-import { copyToClipboard } from '../../utils/clipboard'
+import InfoTip from '../../components/InfoTip'
 
 /* ── Ad-hoc auto-approve duration ── */
 
@@ -26,14 +25,69 @@ export interface KirocrewCfgShape { agent?: { yolo_duration?: string; apps_allow
 const YOLO_DURATION_KEYS = ['30m', '1h', '6h', '12h', '24h', 'until_shutdown'] as const
 type YoloDurationKey = (typeof YOLO_DURATION_KEYS)[number]
 
-/** How long auto-approve lasts when it is turned on AD HOC — from the dashboard
- *  picker, Slack, or the API. All of those share this one value; the separate
- *  per-surface timers are gone. `until_shutdown` is disabled + lock-badged when
- *  an enterprise policy forbids it (status.yolo_until_shutdown_permitted ===
- *  false), the same ceiling the backend clamps at the source.
+/** Where YOLO applies once on. Per chat first: the narrower one is the default. */
+const YOLO_SCOPES = ['chat', 'gateway'] as const
+type YoloOnScope = (typeof YOLO_SCOPES)[number]
+
+/** The word the YOLO confirmation asks for, the same in every language. */
+const YOLO_WORD = 'YOLO'
+
+/** The scope radio: per chat or the whole gateway. */
+function YoloScopeRadio({ value, onChange, disabled }: { value: YoloOnScope; onChange: (v: YoloOnScope) => void; disabled?: boolean }) {
+  const title = i18nT('pages.settings.securityPanel.yolo_scope_title')
+  return (
+    <div className="mt-2">
+      <div className="text-[12px] font-medium text-text mb-1">{title}</div>
+      <div className="flex flex-col gap-1.5" role="radiogroup" aria-label={title}>
+        {YOLO_SCOPES.map(k => {
+          const selected = value === k
+          return (
+            <Btn
+              key={k}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled}
+              data-testid={`yolo-scope-${k}`}
+              onClick={() => { if (!selected) onChange(k) }}
+              className={`flex items-start gap-2.5 text-left px-3 py-2 active:scale-100 disabled:opacity-60 ${selected ? 'border-danger bg-danger/10 hover:bg-danger/10' : ''}`}
+            >
+              <span className="shrink-0 mt-px">
+                {selected ? <CheckCircle2 size={14} className="text-danger" /> : <Circle size={14} className="text-muted" />}
+              </span>
+              <span className="flex flex-col min-w-0 flex-1">
+                <span className="text-[12px] text-text font-medium">
+                  {k === 'chat' ? i18nT('pages.settings.securityPanel.yolo_scope_chat') : i18nT('pages.settings.securityPanel.yolo_scope_gateway')}
+                </span>
+                <span className="text-[11px] text-muted">
+                  {k === 'chat' ? i18nT('pages.settings.securityPanel.yolo_scope_chat_desc') : i18nT('pages.settings.securityPanel.yolo_scope_gateway_desc')}
+                </span>
+              </span>
+            </Btn>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+/** The YOLO card. Off by default. Turn on asks the YOLO confirmation (the word
+ *  YOLO typed every time), with the scope radio preselected on Per
+ *  chat, then posts `POST /api/chat/yolo-scope`; it is disabled while the
+ *  `approval_modes` policy forbids YOLO. While on, the radio moves YOLO from the
+ *  whole gateway to per chat at once, and from per chat to the whole gateway
+ *  only through the same typed confirmation; Turn off posts scope `off` and
+ *  leaves each chat's own mode.
+ *
+ *  The duration is how long YOLO lasts once on: from the dashboard, Slack, or
+ *  the API, and per chat each chat keeps its own timer. `until_shutdown` is
+ *  disabled + lock-badged when an enterprise policy forbids it
+ *  (status.yolo_until_shutdown_permitted === false), the same ceiling the
+ *  backend clamps at the source.
  *
  *  Deliberately does NOT expose the never-expiring DECLARED grant
- *  (agent.dangerouslySkipPermissions) — that stays config-file-only. */
+ *  (agent.dangerouslySkipPermissions) — that stays config-file-only; Turn off
+ *  ends one until the next start, as a Normal pick does. */
 export function YoloDurationCard() {
   const qc = useQueryClient()
   const dispatch = useAppDispatch()
@@ -54,6 +108,50 @@ export function YoloDurationCard() {
       dispatch(setYoloDuration(saved))
     },
   })
+
+  // An older gateway sends no scope: its `yolo` is the whole-gateway grant.
+  const scope = status?.yolo_scope ?? (status?.yolo ? 'gateway' : 'off')
+  const yoloOn = scope !== 'off'
+  const yoloLocked = (status?.disabled_approval_modes ?? []).includes('yolo')
+  const [confirming, setConfirming] = useState(false)
+  // The confirmation's typed word: Enable takes only the exact word YOLO.
+  const [typed, setTyped] = useState('')
+  const [pendingScope, setPendingScope] = useState<YoloOnScope>('chat')
+  const [switching, setSwitching] = useState(false)
+  const [toggleError, setToggleError] = useState('')
+  // YOLO turned on elsewhere (the chat picker, another tab) answers an open
+  // confirmation: close it, or it would show again by itself once YOLO ends.
+  useEffect(() => {
+    if (yoloOn) { setConfirming(false); setTyped(''); setPendingScope('chat') }
+  }, [yoloOn])
+  // The status the card, the chat picker and the header read, stored the way
+  // the shell's own status read stores it, so they all change at once rather
+  // than on the next status frame.
+  const refreshStatus = () => api.status().then(s => { dispatch(sseStatus(s)) }).catch(() => {})
+  /** Post `next` as YOLO's scope; `failed` names the change if it is refused. */
+  const setScope = async (next: 'off' | YoloOnScope, failed: string) => {
+    setToggleError('')
+    setSwitching(true)
+    try {
+      await api.chatYoloScope(next)
+      setConfirming(false)
+      setTyped('')
+      await refreshStatus()
+    } catch (e) {
+      let code = ''
+      try { code = JSON.parse((e instanceof ApiError ? e.body : '') || '{}')?.code ?? '' } catch { /* not JSON */ }
+      setToggleError(code === 'mode_disabled_by_policy' ? i18nT('components.approvalModePicker.mode_disabled_by_policy')
+        : code === 'chats_loading' ? i18nT('components.approvalModePicker.chats_loading') : failed)
+    }
+    setSwitching(false)
+  }
+  const turnOn = (next: YoloOnScope) => setScope(next, i18nT('pages.settings.securityPanel.yolo_turn_on_failed'))
+  // YOLO approves nearly everything, so it is confirmed by typing its name every time.
+  const pressTurnOn = () => {
+    setToggleError('')
+    setConfirming(true)
+  }
+  const pressTurnOff = () => setScope('off', i18nT('pages.settings.securityPanel.yolo_turn_off_failed'))
 
   // Live "when does this end" line, so a no-expiry grant is never mistaken for
   // a bounded one.
@@ -81,12 +179,122 @@ export function YoloDurationCard() {
 
   return (
     <SettingsCard>
-      <div className="text-[13px] font-semibold text-text">{i18nT('pages.settings.securityPanel.yolo_duration_title')}</div>
-      <div className="text-[12px] text-muted mt-0.5 mb-2 leading-relaxed">{i18nT('pages.settings.securityPanel.yolo_duration_desc')}</div>
-      {activeNote && (
-        <div className="text-[12px] text-accent mb-2 flex items-center gap-1">
-          <Clock size={12} className="shrink-0" />{activeNote}
+      {/* One card row: the switch, its confirmation and its notices. */}
+      <div>
+        <div className="flex items-start gap-3">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-danger">
+              <Rocket size={13} className="shrink-0" />
+              {i18nT('components.approvalModePicker.yolo_label')}
+            </div>
+            <div className="text-[12px] text-text mt-1">{i18nT('components.approvalModePicker.yolo_approves_everything')}</div>
+            {activeNote && (
+              <div className="text-[12px] text-accent flex items-center gap-1">
+                <Clock size={12} className="shrink-0" />{activeNote}
+              </div>
+            )}
+          </div>
+          {/* Only the short button sits beside the note; its sentences go on
+              full-width lines below, so the row wraps at 320px in every locale. */}
+          {yoloOn ? (
+            <Btn
+              type="button"
+              busy={switching}
+              onClick={() => { void pressTurnOff() }}
+              className="shrink-0 text-[12px] focus-visible:outline-2 focus-visible:outline-accent/50"
+            >
+              <ShieldCheck size={12} className="shrink-0" />
+              {i18nT('pages.settings.securityPanel.yolo_turn_off')}
+            </Btn>
+          ) : (
+            <Btn
+              type="button"
+              disabled={yoloLocked}
+              busy={switching}
+              onClick={pressTurnOn}
+              className="shrink-0 text-[12px] text-danger font-medium disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-accent/50"
+            >
+              {yoloLocked ? <Lock size={12} className="shrink-0" /> : <Rocket size={12} className="shrink-0" />}
+              {i18nT('pages.settings.securityPanel.yolo_turn_on')}
+            </Btn>
+          )}
         </div>
+        {yoloOn && (
+          <div className="text-[11px] text-muted text-right mt-1">{i18nT('pages.settings.securityPanel.yolo_turn_off_keeps_modes')}</div>
+        )}
+        {yoloOn && (
+          <YoloScopeRadio
+            value={scope === 'gateway' ? 'gateway' : 'chat'}
+            disabled={switching}
+            onChange={v => {
+              // Per chat to Whole gateway widens what YOLO reaches: it asks the
+              // typed YOLO confirmation, as turning it on does. Narrowing is direct.
+              if (v === 'gateway' && scope !== 'gateway') {
+                setToggleError('')
+                setPendingScope('gateway')
+                setConfirming(true)
+                return
+              }
+              void setScope(v, i18nT('pages.settings.securityPanel.yolo_scope_failed'))
+            }}
+          />
+        )}
+        {/* The confirmation below carries the same line while it is open. */}
+        {!confirming && <YoloUnlockedDenyRulesNote className="text-[12px] mt-1" />}
+        {!yoloOn && yoloLocked && (
+          <div className="text-[11px] text-muted flex items-center justify-end gap-1 mt-1">
+            <Lock size={11} className="shrink-0" />
+            {i18nT('pages.settings.securityPanel.yolo_duration_locked')}
+          </div>
+        )}
+        {confirming && (
+          <div className="rounded-md border border-border px-3 py-2 mt-2 text-[12px]">
+            <YoloConfirmationText duration={status?.yolo_duration} />
+            <YoloScopeRadio value={pendingScope} onChange={setPendingScope} disabled={switching} />
+            <label className="block mt-1.5 text-[11px] text-muted">
+              {i18nT('pages.settings.securityPanel.yolo_type_to_confirm')}
+              <input
+                type="text"
+                autoFocus
+                autoComplete="off"
+                spellCheck={false}
+                data-testid="yolo-type-confirm"
+                aria-label={i18nT('pages.settings.securityPanel.yolo_type_to_confirm')}
+                className="block mt-1 w-32 rounded-md border border-border bg-card px-2 py-1 text-[12px] text-text"
+                value={typed}
+                onChange={e => setTyped(e.target.value)}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2 mt-1.5">
+              <Btn
+                type="button"
+                busy={switching}
+                disabled={typed !== YOLO_WORD}
+                className="text-[12px] bg-card text-danger font-medium disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-accent/50"
+                onClick={() => { if (typed === YOLO_WORD) void turnOn(pendingScope) }}
+              >
+                {i18nT('components.approvalModePicker.enable')}
+              </Btn>
+              <Btn
+                type="button"
+                className="text-[12px] text-muted hover:text-text border-none focus-visible:outline-2 focus-visible:outline-accent/50"
+                onClick={() => { setConfirming(false); setTyped('') }}
+              >
+                {i18nT('components.approvalModePicker.cancel')}
+              </Btn>
+            </div>
+          </div>
+        )}
+        {toggleError && (
+          <ErrorNotice variant="inline" className="mt-2" message={toggleError} askAgent />
+        )}
+      </div>
+      <div className="flex items-center gap-1.5 mt-3 mb-1">
+        <div className="text-[12px] font-medium text-text">{i18nT('pages.settings.securityPanel.yolo_duration_title')}</div>
+        <InfoTip text={i18nT('pages.settings.securityPanel.yolo_duration_desc')} placement="top" />
+      </div>
+      {scope === 'chat' && (
+        <div className="text-[11px] text-muted mb-1.5">{i18nT('pages.settings.securityPanel.yolo_timer_per_chat')}</div>
       )}
       {/* data-setting-label: deep-link anchor for the manual registry entry
           (settingsManual.ts) — the highlight hook queries the rendered label. */}
@@ -118,7 +326,11 @@ export function YoloDurationCard() {
           )
         })}
       </div>
-      <div className="text-[11px] text-muted mt-2">{i18nT('pages.settings.securityPanel.yolo_duration_next_activation_note')}</div>
+      {/* A pick never shortens or extends a grant already running, which only
+          matters while one is. */}
+      {activeNote && (
+        <div className="text-[11px] text-muted mt-2">{i18nT('pages.settings.securityPanel.yolo_duration_next_activation_note')}</div>
+      )}
       {/* Picker-only card, nothing to lose on either: the read failure means the
           highlighted option is the '6h' default rather than what is stored; the
           save failure means the click did not persist. */}
@@ -127,293 +339,6 @@ export function YoloDurationCard() {
       )}
       {save.isError && (
         <ErrorNotice variant="inline" className="mt-1.5" message={i18nT('pages.settings.securityPanel.failed_to_save_yolo_duration')} askAgent />
-      )}
-    </SettingsCard>
-  )
-}
-
-/* ── Flagged-file delivery consent ──────────────────────────────────────────
- *
- * A VIEW over the grant the `/api/file-delivery/consent` endpoints already own.
- * It introduces no consent scope of its own and writes nothing directly: the
- * record sits on the sandbox-sealed keystone floor and the owner-gated handler
- * is its only writer, so this card can ask for exactly the two transitions the
- * endpoints already expose (record, withdraw) and earns the same refusal any
- * other caller would if it is not the owner. Routing through the endpoints
- * rather than writing settings is the point: duplicated authorization logic is
- * how two copies drift until one of them is the permissive one.
- *
- * WHY THE CACHED READ IS NOT THE AUTHORITY. An external dashboard app can reach
- * the host QueryClient and rewrite any key (#8394), so a cached "confirmed" is
- * not evidence that delivery is confirmed. Nothing is decided here — every
- * delivery gate re-reads the store server-side — and after a write this card
- * INVALIDATES rather than asserting the new state into the cache, so what it
- * shows always came from a fresh owner-gated GET rather than from something it
- * told itself.
- *
- * The rows and the excluded legs are both rendered FROM the response, never from
- * a local list, so this card cannot offer a class the backend would refuse. The
- * exclusion is STATED rather than omitted: an absent control reads as an
- * oversight, while a named one reads as the decision it is.
- */
-export function FileDeliveryConsentCard() {
-  const qc = useQueryClient()
-  const { data, isLoading, isError } = useQuery<FileDeliveryConsentStatus>({
-    queryKey: ['file-delivery-consent'],
-    queryFn: api.fileDeliveryConsent,
-  })
-  // The armed request (if any): after Allow delivery is clicked, the grant is
-  // NOT recorded here. The browser gets back only this nonce-free view naming
-  // the host command that finishes it, so an agent-driven browser cannot
-  // self-grant. Polled while armed so the "expires in" countdown and the flip to
-  // confirmed both surface without a manual refresh.
-  const armed = useQuery<ArmedFileDeliveryConsent>({
-    queryKey: ['file-delivery-consent-arm'],
-    queryFn: api.fileDeliveryConsentArmStatus,
-    refetchInterval: q => (q.state.data?.armed ? 5000 : false),
-  })
-  const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ['file-delivery-consent'] })
-    void qc.invalidateQueries({ queryKey: ['file-delivery-consent-arm'] })
-  }
-  // Arming replaces the previous request, so it is safe to re-arm; on success we
-  // refetch both the arm status (to show the command) and the grant (in case an
-  // approve already landed).
-  const arm = useMutation({
-    mutationFn: (destinationClass: string) => api.armFileDeliveryConsent(destinationClass),
-    onSuccess: invalidate,
-  })
-  const withdraw = useMutation({
-    mutationFn: (destinationClass: string) => api.revokeFileDeliveryConsent(destinationClass),
-    onSuccess: invalidate,
-  })
-
-  // An unreadable state renders NO state, and `isError` is the whole test for
-  // that -- NOT `data === undefined`. react-query RETAINS the last good `data`
-  // when a refetch rejects, so after a write that succeeded and a re-read that
-  // did not, `data` still describes the state from BEFORE the write: it would
-  // render "Not confirmed" for a grant that is now live. That is the reassuring
-  // direction of wrong, and the dangerous one, because it tells the owner there
-  // is nothing to withdraw. Everything displayed therefore comes from `view`,
-  // which is empty while the read is in error, so the two failure paths (first
-  // read failed, refetch failed) are identical on screen and the failure notice
-  // below is the only thing that renders.
-  const view = isError ? undefined : data
-  const armedView = armed.isError ? undefined : armed.data
-
-  // Copy affordance for the host command (item: parity with BrowserPanel /
-  // AboutPanel, which pair a host command with a Copy button because a mistype
-  // inside the step-up window silently fails approval). Acknowledge only on
-  // resolution; a false "Copied" is worse than none.
-  const [cmdCopied, setCmdCopied] = useState(false)
-  const [cmdCopyFailed, setCmdCopyFailed] = useState(false)
-  useEffect(() => {
-    if (!cmdCopied) return
-    const id = window.setTimeout(() => setCmdCopied(false), 1500)
-    return () => window.clearTimeout(id)
-  }, [cmdCopied])
-  // Whether a request has been armed at least once this mount, so an armed box
-  // that later disappears (expiry/consume) leaves a trace instead of a silent
-  // unmount that reads as a dead button.
-  const [wasArmed, setWasArmed] = useState(false)
-  const anyArmed = !!armedView?.armed
-  useEffect(() => {
-    if (anyArmed) {
-      setWasArmed(true)
-      return
-    }
-    if (wasArmed) {
-      // Host approval or expiry ends arm polling. Re-read the grant before
-      // rendering the terminal state, or a completed approval looks expired.
-      void qc.invalidateQueries({ queryKey: ['file-delivery-consent'] })
-    }
-  }, [anyArmed, qc, wasArmed])
-
-  const excluded = view?.never_grantable ?? []
-  const busy = isLoading || arm.isPending || withdraw.isPending
-
-  return (
-    <SettingsCard>
-      <div className="text-[13px] font-semibold text-text">{i18nT('pages.settings.securityPanel.file_delivery_title')}</div>
-      <div className="text-[12px] text-muted mt-0.5 mb-2 leading-relaxed">{i18nT('pages.settings.securityPanel.file_delivery_desc')}</div>
-
-      {/* One row per GRANTABLE class, from the response. The backend returns
-          exactly one today; iterating means a second class needs no change here
-          and — the reason that matters — that this card can never render a
-          control for a class the backend did not name. */}
-      <div className="flex flex-col gap-1.5">
-        {(view?.grantable ?? []).map(destinationClass => {
-          const held = view?.grants?.[destinationClass] ?? null
-          const isArmedForThis = !!armedView?.armed && armedView.destination_class === destinationClass
-          return (
-            <div
-              key={destinationClass}
-              data-testid={`file-delivery-row-${destinationClass}`}
-              className="flex flex-col gap-1.5 border border-border rounded-md px-3 py-2"
-            >
-              <div className="flex items-start gap-2">
-                <div className="flex-1 min-w-0">
-                  <div className="text-[12px] text-text flex items-center gap-1.5 flex-wrap">
-                    {/* The label is the server's, falling back to the raw id: a
-                        class the backend added without a label still renders as
-                        itself rather than as an empty row. */}
-                    <span>{view?.labels?.[destinationClass] ?? destinationClass}</span>
-                    {held
-                      ? <Badge variant="ok">{i18nT('pages.settings.securityPanel.file_delivery_state_confirmed')}</Badge>
-                      : isArmedForThis
-                        ? <Badge variant="muted">{i18nT('pages.settings.securityPanel.file_delivery_state_armed')}</Badge>
-                        : <Badge variant="muted">{i18nT('pages.settings.securityPanel.file_delivery_state_not_confirmed')}</Badge>}
-                  </div>
-                  {/* Plain-language destination helper at the point of consent:
-                      the label alone ("this computer and your dashboard Files
-                      view") still leaves a first-time reader unsure WHAT that
-                      means, so name it in words they can picture. */}
-                  <div className="text-[11px] text-muted mt-0.5 leading-relaxed">
-                    {i18nT('pages.settings.securityPanel.file_delivery_destination_help')}
-                  </div>
-                  {held && (
-                    <div className="text-[11px] text-muted mt-0.5">
-                      {i18nT('pages.settings.securityPanel.file_delivery_since', { time: fmtDateTime(held.granted_at) })}
-                    </div>
-                  )}
-                </div>
-                {held
-                  ? (
-                    <Btn disabled={busy} onClick={() => withdraw.mutate(destinationClass)}>
-                      {i18nT('pages.settings.securityPanel.file_delivery_withdraw')}
-                    </Btn>
-                  )
-                  : isArmedForThis
-                    ? (
-                      // Armed: the next action is running the host command, not
-                      // clicking again. A disabled secondary CTA labelled
-                      // "Waiting..." stops the identical purple button from
-                      // reading as a dead no-op on a re-click (a re-arm is
-                      // invisible otherwise).
-                      <Btn disabled aria-disabled="true">
-                        {i18nT('pages.settings.securityPanel.file_delivery_waiting')}
-                      </Btn>
-                    )
-                    : (
-                      <Btn primary disabled={busy} onClick={() => arm.mutate(destinationClass)}>
-                        {i18nT('pages.settings.securityPanel.file_delivery_confirm')}
-                      </Btn>
-                    )}
-              </div>
-
-              {/* Resting state, before any click: the primary button reads
-                  "Allow delivery", which a blind reader takes as an immediate,
-                  irreversible grant. It is neither — the click only ARMS a
-                  reversible two-step request that delivers nothing until the
-                  host command runs. Say so at the point of consent. */}
-              {!held && !isArmedForThis && (
-                <div className="text-[11px] text-muted mt-0.5 leading-relaxed">
-                  {i18nT('pages.settings.securityPanel.file_delivery_confirm_help')}
-                </div>
-              )}
-
-              {/* Armed but not yet approved: the grant is deliberately NOT
-                  recorded by the click. Show the exact host command that
-                  finishes it, because that step-up is what stops an
-                  agent-driven browser from self-granting. */}
-              {!held && isArmedForThis && (
-                <div
-                  data-testid={`file-delivery-armed-${destinationClass}`}
-                  className="rounded-md border border-border bg-bg-hover px-2.5 py-2 mt-0.5"
-                >
-                  <div className="text-[11px] text-text leading-relaxed">
-                    {i18nT('pages.settings.securityPanel.file_delivery_armed_help')}
-                  </div>
-                  <div className="flex items-center gap-2 mt-1 flex-wrap">
-                    <code className="flex-1 min-w-0 truncate text-[11px] font-mono text-text bg-bg rounded px-2 py-1 select-all" title={armedView?.approve_command || 'kirocrew file-delivery approve'}>
-                      {armedView?.approve_command || 'kirocrew file-delivery approve'}
-                    </code>
-                    <Btn
-                      // Acknowledge only on RESOLUTION: copyToClipboard guards a
-                      // missing Clipboard API and falls back to execCommand, so a
-                      // plain-HTTP dashboard still copies; a false "Copied" would
-                      // let the owner paste stale text into a 10-minute window.
-                      onClick={() => {
-                        setCmdCopyFailed(false)
-                        copyToClipboard(armedView?.approve_command || 'kirocrew file-delivery approve').then(
-                          ok => { if (ok) setCmdCopied(true); else setCmdCopyFailed(true) },
-                          () => { setCmdCopied(false); setCmdCopyFailed(true) },
-                        )
-                      }}
-                      aria-label={i18nT('pages.settings.securityPanel.file_delivery_copy_command')}
-                    >
-                      {cmdCopied ? <Check size={12} /> : <Copy size={12} />}
-                      {cmdCopied
-                        ? i18nT('pages.settings.securityPanel.file_delivery_copied')
-                        : i18nT('pages.settings.securityPanel.file_delivery_copy')}
-                    </Btn>
-                  </div>
-                  {cmdCopyFailed && (
-                    <ErrorNotice
-                      variant="inline"
-                      className="mt-1.5"
-                      message={i18nT('pages.settings.securityPanel.file_delivery_copy_failed')}
-                      askAgent
-                      onDismiss={() => setCmdCopyFailed(false)}
-                    />
-                  )}
-                  {typeof armedView?.expires_in === 'number' && (
-                    <div className="text-[11px] text-muted mt-1">
-                      {i18nT('pages.settings.securityPanel.file_delivery_armed_expires', {
-                        // Human duration in LONG form ("about 10 minutes", not
-                        // "10 min"): the step-up deadline is safety-relevant, so
-                        // it must not read as an abbreviation. Rounded to the
-                        // nearest minute since the TTL is coarse.
-                        duration: fmtDuration(
-                          [[Math.max(1, Math.round(armedView.expires_in / 60)), 'minute']],
-                          { unitDisplay: 'long' },
-                        ),
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )
-        })}
-      </div>
-
-      {/* A request armed earlier this session has vanished (expired or
-          consumed) and left no recorded grant: say so, rather than letting the
-          command box silently unmount — which reads as the step-up having
-          worked when it may simply have timed out. */}
-      {wasArmed && !anyArmed && (view?.grantable ?? []).every(c => !(view?.grants?.[c])) && (
-        <p className="text-[11px] text-muted mt-2 leading-relaxed">
-          {i18nT('pages.settings.securityPanel.file_delivery_armed_expired')}
-        </p>
-      )}
-
-      {/* Mirrors the tailnet card's `pinned` shape: a Lock plus one read-only
-          sentence, because these legs are not merely unset — they can never be
-          granted, and the upload gate they route through does not read the
-          consent store at all. */}
-      {excluded.length > 0 && (
-        <p className="text-[12px] text-muted mt-2 leading-relaxed flex items-start gap-1">
-          <Lock size={12} className="shrink-0 mt-[3px]" aria-hidden="true" />
-          <span>{i18nT('pages.settings.securityPanel.file_delivery_never_grantable')}</span>
-        </p>
-      )}
-
-      {/* Read and write failures are reported separately: a failed read means the
-          state shown is unknown rather than unconfirmed, while a failed write
-          means the click did not persist. */}
-      {isError && (
-        <ErrorNotice variant="inline" className="mt-1.5" message={i18nT('pages.settings.securityPanel.file_delivery_load_failed')} askAgent />
-      )}
-      {(arm.isError || withdraw.isError) && (
-        <ErrorNotice variant="inline" className="mt-1.5" message={i18nT('pages.settings.securityPanel.file_delivery_save_failed')} askAgent />
-      )}
-      {/* A failed arm-status read must SAY so rather than silently dropping the
-          command panel: without this, an armed request whose status GET fails
-          leaves the owner with no way to see how to finish approval, and no
-          explanation. Surfaced like the sibling read/write errors above. */}
-      {armed.isError && (
-        <ErrorNotice variant="inline" className="mt-1.5" message={i18nT('pages.settings.securityPanel.file_delivery_arm_status_failed')} askAgent />
       )}
     </SettingsCard>
   )

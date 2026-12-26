@@ -21,65 +21,44 @@ from acp_runtime_helpers import _spawn_client_mod
 from spawn_test_helpers import strip_spawn_shim
 
 from kiro_crew.acp.runtime import AcpRuntime, AcpRuntimeError, _ColdStartAdmission
-from kiro_crew.acp.types import ACP_BACKEND_KAS
 from kiro_crew.start_priority import StartPriority
 from kiro_crew.testing.wait import await_until
 
 
 def test_runtime_uses_clients_augmented_kiro_bin_resolver():
     """Every spawn path must resolve kiro-cli via the SAME augmented-PATH resolver
-    as AcpClient (honours KIROCREW_KIRO_BIN + augmented_path so a non-login
-    gateway finds a ~/.local/bin install). A bare shutil.which(PATH) duplicate
-    regressed the kiro/_bg path to 'kiro-cli not found in PATH'. Assert
-    single-source.
-
-    Read as SOURCE rather than by identity because each kiro-family harness
-    resolves the binary at call time, which is what lets a test patch the
-    resolver at its definition site instead of at a re-export that may not
-    exist."""
+    as AcpClient, so a non-login gateway finds a ~/.local/bin install; a bare
+    shutil.which(PATH) misses it. Read as source: harnesses resolve at call time.
+    The KAS harness resolves no kiro-cli at all: every KAS spawn runs Kiro Crew's
+    own engine (``acp/kas_route.py``)."""
     import inspect
 
     import kiro_crew.acp.client as client_mod
     from kiro_crew.acp.harness import KasHarness, KiroHarness
 
     assert hasattr(client_mod, "_resolve_kiro_bin_for_spawn")
-    for harness in (KiroHarness, KasHarness):
-        source = inspect.getsource(harness.resolve_spawn)
-        assert "_resolve_kiro_bin_for_spawn" in source, harness.__name__
-        assert "shutil.which" not in source, harness.__name__
+    source = inspect.getsource(KiroHarness.resolve_spawn)
+    assert "_resolve_kiro_bin_for_spawn" in source
+    assert "shutil.which" not in source
+    for method in (KasHarness.resolve_spawn, KasHarness._bundle_spawn_plan):
+        source = inspect.getsource(method)
+        assert "_resolve_kiro_bin" not in source, method.__name__
+        assert "shutil.which" not in source, method.__name__
 
 
-@pytest.mark.parametrize("backend", [None, ACP_BACKEND_KAS])
 @pytest.mark.asyncio
-async def test_runtime_missing_kiro_bin_reports_the_directories_it_searched(backend):
+async def test_runtime_missing_kiro_bin_reports_the_directories_it_searched():
     """The runtime spawn path must DIAGNOSE a missing Kiro CLI, not just name it.
 
-    ``AcpClient._spawn`` already separates "this binary is not installed" from
-    "its install directory is outside the search" by naming every directory it
-    walked (see ``test_spawn_kiro_missing_bin_reports_only_resolver_search_dirs``
-    and ``env.describe_search_path``). The runtime sibling raised a bare
-    ``kiro-cli not found in PATH``, which is both less information and factually
-    wrong: resolution also walks ``%LOCALAPPDATA%\\Kiro-Cli``,
-    ``%ProgramFiles%\\Kiro-Cli`` and the ``KIROCREW_KIRO_BIN`` override, none of
-    which is PATH.
-
-    That gap misleads. A "not found in PATH" message invites running
-    ``where kiro-cli``, getting nothing, seeing the gateway's OWN ``kirocrew.exe``
-    in the app bundle, and concluding the agent CLI is renamed and this
-    lookup is stale. It is not: ``kirocrew`` is Kiro Crew's own console
-    script and ``kiro-cli`` is a separate prerequisite the message never said it
-    was looking for anywhere but PATH.
-
-    Both spawn branches are covered because both resolve the same binary and both
-    have to answer the same question.
+    Like ``AcpClient._spawn`` (``env.describe_search_path``), it names every directory
+    walked: resolution also checks ``%LOCALAPPDATA%\\Kiro-Cli``, ``%ProgramFiles%\\Kiro-Cli``
+    and ``KIROCREW_KIRO_BIN``, so "not found in PATH" would be wrong.
     """
     import kiro_crew.acp.client as client_mod
 
     searched = [os.path.join(os.sep, "managed-bin"), os.path.join(os.sep, "path-bin")]
     unsearched = os.path.join(os.sep, "never-checked")
     rt = AcpRuntime(work_dir="/tmp")
-    if backend is not None:
-        rt._acp_backend = backend
 
     async def _no_bin(*, environ=None, home=None):
         return None
@@ -374,11 +353,15 @@ async def test_runtime_spawn_passes_installed_path_through_exact_wrappers(
     # runtime-owned, so only its presence and shape are pinned here.
     extra_private = wrap_kwargs.pop("extra_private_dirs")
     assert isinstance(extra_private, (list, tuple))
-    # The default tier leaves ~/.ssh readable, so the ssh-agent socket is kept.
+    # The default tier leaves ~/.ssh readable, so the ssh-agent socket is kept;
+    # the list is where the wrap reports the forward it applied.
     assert wrap_kwargs == {
         "strip_python_env": True,
         "is_kiro_cli": True,
+        "forward_ssh_auth_sock_out": [sys.platform != "win32"],
         **({} if sys.platform == "win32" else {"forward_ssh_auth_sock": True}),
+        # The session folder, whose project MCP files the wrap seals.
+        "project_folder": str(runtime._work_dir),
     }
     voice_guard.assert_called_once_with(runtime._work_dir)
     assert strip_spawn_shim(wrapped["spawn_args"]) == (

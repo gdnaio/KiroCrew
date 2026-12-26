@@ -18,10 +18,13 @@ import { stubDashboardApi, json } from './stub-dashboard-api.mjs'
  * @param opts.extra        optional (path, route) handler tried FIRST,
  *                          for harness-specific routes (e.g. POST intercepts)
  * @param opts.theme        theme mode the dashboard boots in ('dark' by default)
+ * @param opts.localStorageEntries  extra seeds, written beside the layout by the
+ *                          stub's own init script
+ * @param opts.onWebSocket  receives the page's mocked websocket, as in the stub
  */
-export async function stubSplitPanes(page, { slots, transcripts, layout, extra = null, theme = 'dark' }) {
+export async function stubSplitPanes(page, { slots, transcripts, layout, extra = null, theme = 'dark', localStorageEntries = {}, onWebSocket }) {
   await stubDashboardApi(page, {
-    folders: [], slots, theme,
+    folders: [], slots, theme, onWebSocket,
     extra: async (path, route) => {
       if (extra && (await extra(path, route))) return true
       if (path === '/api/dashboard/config') {
@@ -42,9 +45,6 @@ export async function stubSplitPanes(page, { slots, transcripts, layout, extra =
       if (path === '/api/chat/pins') { await json(route, { pins: [] }); return true }
       return false
     },
+    localStorageEntries: { 'mc-split-layouts': JSON.stringify(layout), ...localStorageEntries },
   })
-  // Added after stubDashboardApi so it runs after that script's localStorage.clear().
-  await page.addInitScript(l => {
-    localStorage.setItem('mc-split-layouts', JSON.stringify(l))
-  }, layout)
 }

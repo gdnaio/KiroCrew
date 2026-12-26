@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────
-# KiroCrew — Minimal OSS Quickstart
+# Kiro Crew — Minimal OSS Quickstart (contributor / from-source layout)
 #
-# The canonical public install. Builds KiroCrew from a local clone using
-# only public tooling: python3 + pip (backend) and npm + vite (frontend).
-# No Brazil, no Builder Toolbox, no internal registries.
+# Builds Kiro Crew from a local clone using only public tooling: python3 + pip
+# (backend) and npm + vite (frontend). No Brazil, no Builder Toolbox, no
+# internal registries.
+#
+# This is NOT the end-user install: the result follows the clone's branch, and
+# `main` is the Nightly lane (dev builds ahead of Stable). For Stable on a laptop
+# or server, use the signed wheel:
+#   curl -fsSL https://download.crew.kiro.dev/cli.sh | sh
 #
 # Run from inside a cloned repo:
-#   git clone https://github.com/kirodotdev/KiroCrew.git
-#   cd kirocrew
+#   git clone --filter=blob:none --single-branch https://github.com/kirodotdev/KiroCrew.git
+#   cd KiroCrew  # brand-ok: the directory git clone creates
 #   bash minimal_install.sh
 #
 # Prerequisites: Python 3.12+, Node.js 22.12+ (24 LTS recommended), npm, git
@@ -37,6 +42,9 @@ done
 # Repo root = directory containing this script.
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$REPO_DIR"
+# ACP_NPM_PKG and acp_adapter_spec (the exact pinned version).
+# shellcheck source=scripts/lib/acp-adapter-pin.sh
+. "$REPO_DIR/scripts/lib/acp-adapter-pin.sh"
 
 has() { command -v "$1" >/dev/null 2>&1; }
 die() { echo "ERROR: $1" >&2; exit 1; }
@@ -138,25 +146,46 @@ fi
     || die "Install succeeded but aiohttp not importable — dependencies missing"
 echo "✓ Python package installed"
 umask "$_KC_PREV_UMASK"
+# Every KAS spawn runs the built-in KAS engine (acp/kas_route.py), so the
+# install never ends without it. `--if-in-use` exits 0 on a host that cannot run it.
+# A failure is recorded here and fails the install at the very end, after the
+# remaining steps, so the retry is the only thing left to do.
+_kas_failed=0
+echo "→ Installing the built-in KAS engine (kirocrew kas install)…"
+"$_venv/bin/kirocrew" kas install --if-in-use || _kas_failed=1
+# A host the engine cannot run on (an old glibc, an OS or CPU with no published
+# build) has no Kiro agent, so the next steps name another harness instead.
+_kas_host_unsupported=0
+if [ -n "$("$_venv/bin/python" -c 'from kiro_crew.agent_sdk.kas_bundle import host_unsupported_reason; print(host_unsupported_reason())' 2>/dev/null)" ]; then
+    _kas_host_unsupported=1
+fi
 echo ""
 
 # ── 3. Optional alternate agent backend (claude-agent-acp) ──
-# A fresh configuration defaults to Kiro CLI. This adapter is available only
-# after the user selects it with agent.acp_backend.
+# A fresh configuration defaults to Kiro Crew's own KAS engine. This adapter is
+# available only after the user selects it with agent.acp_backend.
 echo "→ Checking optional agent backend (claude-agent-acp)…"
 if has claude-agent-acp; then
     echo "✓ claude-agent-acp already on PATH"
 elif has npm; then
-    echo "  Installing @agentclientprotocol/claude-agent-acp via npm…"
-    npm install -g @agentclientprotocol/claude-agent-acp >/dev/null 2>&1 \
-        && echo "✓ claude-agent-acp installed" \
-        || echo "⚠ npm i -g @agentclientprotocol/claude-agent-acp failed — install it manually before running"
+    if ! ACP_NPM_SPEC="$(acp_adapter_spec "$REPO_DIR")"; then
+        echo "⚠ Could not read the pinned $ACP_NPM_PKG version (packaging/acp-adapters/package.json) — skipping"
+    else
+        echo "  Installing $ACP_NPM_SPEC via npm…"
+        npm install -g "$ACP_NPM_SPEC" >/dev/null 2>&1 \
+            && echo "✓ claude-agent-acp installed" \
+            || echo "⚠ npm i -g $ACP_NPM_SPEC failed — install it manually before running"
+    fi
 else
     echo "⚠ npm not found — install the agent backend later:"
-    echo "    npm i -g @agentclientprotocol/claude-agent-acp"
+    echo "    npm i -g $(acp_adapter_spec "$REPO_DIR" || printf '%s@<version>' "$ACP_NPM_PKG")"
 fi
-echo "⚠ The default Kiro agent requires Kiro CLI; this installer does not install or sign in to it."
-echo "  Install it separately from https://kiro.dev/cli/ and run: kiro-cli login"
+if [ "$_kas_host_unsupported" -eq 1 ]; then
+    echo "⚠ This host cannot run the built-in KAS engine, so it has no Kiro agent."
+    echo "  Pick another agent harness in Settings > Agent Harness."
+else
+    echo "  The default Kiro agent runs the built-in KAS engine; sign in once with: kirocrew kas login"
+fi
 echo ""
 
 # ── 4. Symlink CLI (no shell rc modification) ──
@@ -169,9 +198,13 @@ echo ""
 echo "👻 KiroCrew installed!"
 echo ""
 echo "  Next steps:"
-echo "    1. Default agent: install Kiro CLI from https://kiro.dev/cli/"
-echo "                      then run: kiro-cli login"
-echo "       (skip this if you selected another ACP backend)"
+if [ "$_kas_host_unsupported" -eq 1 ]; then
+echo "    1. Agent: this host has no Kiro agent; pick another agent harness"
+echo "              in Settings > Agent Harness"
+else
+echo "    1. Default agent: $HOME/.local/bin/kirocrew kas login"
+fi
+echo "       (or sign in from the dashboard; skip this if you selected another ACP backend)"
 echo "    2. Run setup:    $HOME/.local/bin/kirocrew setup"
 echo "    3. Start it:     $HOME/.local/bin/kirocrew gateway"
 echo "       (or add ~/.local/bin to PATH and just run: kirocrew gateway)"
@@ -180,3 +213,6 @@ echo "  Optional — local vector memory (embeddings):"
 echo "    Install ollama (https://ollama.com), then:"
 echo "      ollama pull qwen3-embedding:0.6b"
 echo ""
+if [ "$_kas_failed" -eq 1 ]; then
+    die "the built-in KAS engine is not installed. Retry when online: $HOME/.local/bin/kirocrew kas install"
+fi

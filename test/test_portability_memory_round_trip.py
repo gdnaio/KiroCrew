@@ -15,16 +15,22 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
 import warnings
 import zipfile
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 import portability_helpers
+import portability_stream_peak
 import pytest
 
 from kiro_crew import platform_compat, portability, snapshot
 from kiro_crew.portability import apply_import_zip, create_export_zip, validate_import_zip
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 # Fixtures shared with the sibling modules, bound by assignment so pytest registers
 # them for the tests in this module.
@@ -77,7 +83,6 @@ class TestRoundTrip:
             with patch.dict(os.environ, {"KIROCREW_HOME": str(target)}):
                 apply_import_zip(zip_path, mode="replace")
 
-        # Verify semantic memory
         conn = sqlite3.connect(str(target / "memory.db"))
         rows = conn.execute("SELECT key, value_json FROM semantic_memory").fetchall()
         conn.close()
@@ -206,6 +211,128 @@ def test_database_export_opens_read_only(tmp_path, exists, filename):
         with contextlib.closing(sqlite3.connect(str(source))):
             pass
         assert source.exists()
+
+
+def test_the_export_checkpoint_leaves_writers_unblocked_with_a_reader_open(tmp_path):
+    source = tmp_path / "memory.db"
+    # The checkpoint's own driver: two SQLite libraries in one process do not see
+    # each other's locks.
+    driver = portability.sqlite3
+    writer = driver.connect(str(source), isolation_level=None, timeout=0)
+    reader = driver.connect(str(source), isolation_level=None)
+    with contextlib.closing(writer), contextlib.closing(reader):
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE sample (value INTEGER)")
+        writer.execute("INSERT INTO sample VALUES (1)")
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sample").fetchall()
+        writer.execute("INSERT INTO sample VALUES (2)")
+        refused = 0
+        checkpoint = threading.Thread(target=portability._wal_checkpoint, args=(source,))
+        checkpoint.start()
+        while checkpoint.is_alive():
+            try:
+                writer.execute("INSERT INTO sample VALUES (3)")
+            except driver.OperationalError:
+                refused += 1
+            # Leave the checkpoint a gap to take the writer lock, if it takes it at all.
+            checkpoint.join(0.02)  # flake-ok: a pacing gap; the verdict is the refusal count
+        output = io.BytesIO()
+        portability._backup_sqlite(source, output)
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(output.getvalue())
+    with contextlib.closing(sqlite3.connect(str(restored))) as db:
+        values = {row[0] for row in db.execute("SELECT value FROM sample")}
+    assert (refused, values >= {1, 2}) == (0, True)
+
+
+# ── Database members stream ──
+
+_BIG_DB_BYTES = portability_stream_peak.BIG_DB_BYTES
+_grow_memory_db = portability_stream_peak.grow_memory_db
+
+
+class TestDatabaseMembersStream:
+    """A SQLite member is backed up to a temp file and streamed into the archive,
+    so neither the archive nor the database is ever held whole in memory."""
+
+    def test_a_large_database_streams_in_bounded_memory(self, patched_config_dir, tmp_path):
+        write_bound = 1024 * 1024
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        out_path = tmp_path / "export.zip"
+
+        # Measured in a fresh interpreter (portability_stream_peak.py says why):
+        # in this worker, tracemalloc would also count the worker's own growth,
+        # such as CPython's table of interned strings regrowing by 30,758,256
+        # bytes when the export's few dozen inserts find it full.
+        child = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("portability_stream_peak.py"))]
+            + [str(spool), str(out_path)],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=FALLBACK_TIMEOUT_SECS,
+            check=False,
+        )
+        assert child.returncode == 0, child.stderr
+        result = json.loads(child.stdout.strip().splitlines()[-1])
+        peak, db_size, writes = result["peak"], result["db_size"], result["writes"]
+
+        # A database read whole and written in one piece peaks at several times
+        # its size and hands the sink one write about as large as itself. The
+        # streamed peak is a few copy chunks plus the zip writer's and the
+        # platform's own buffers (about 0.4 MiB on Linux, 1.4 MiB on Windows),
+        # so it is held to a third of the database: well clear of either
+        # platform's streamed peak, far below the buffered one.
+        assert db_size > 6 * write_bound
+        assert peak < db_size // 3, (peak, db_size)
+        assert max(writes) < write_bound, (max(writes), db_size)
+        assert len(writes) > 4
+        # The temp file the backup went through is gone.
+        assert list(spool.iterdir()) == []
+
+        # Same contents: the member is a complete database the importer accepts.
+        ok, error, _ = validate_import_zip(out_path)
+        assert ok, error
+        with zipfile.ZipFile(out_path) as zf:
+            (name,) = [n for n in zf.namelist() if n.endswith("/memory.db")]
+            assert zf.getinfo(name).file_size == result["member_size"]
+            restored = tmp_path / "restored.db"
+            restored.write_bytes(zf.read(name))
+        with contextlib.closing(sqlite3.connect(str(restored))) as db:
+            assert db.execute("SELECT count(*) FROM bulk").fetchone() == (_BIG_DB_BYTES // 4096,)
+            assert db.execute("SELECT value_json FROM semantic_memory").fetchall() == [('"Alice"',)]
+
+    def test_the_streamed_member_matches_a_buffered_backup(self, patched_config_dir, tmp_path):
+        _grow_memory_db(patched_config_dir)
+        whole = io.BytesIO()
+        size = portability._backup_sqlite(patched_config_dir / "memory.db", whole)
+        assert size == len(whole.getvalue())
+
+        zip_bytes, _ = create_export_zip()
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            (name,) = [n for n in zf.namelist() if n.endswith("/memory.db")]
+            assert zf.read(name) == whole.getvalue()
+            # The member keeps the mode ``writestr`` gave it.
+            assert (zf.getinfo(name).external_attr >> 16) & 0o777 == 0o600
+
+    def test_a_failed_copy_removes_the_temp_file(self, patched_config_dir, tmp_path, monkeypatch):
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(spool))
+
+        class _Broken(io.BufferedIOBase):
+            def writable(self) -> bool:
+                return True
+
+            def write(self, b) -> int:
+                raise OSError("client went away")
+
+        with pytest.raises(OSError, match="client went away"):
+            portability._backup_sqlite(patched_config_dir / "memory.db", _Broken())
+        assert list(spool.iterdir()) == []
 
 
 # ── Memory-only export and import ──

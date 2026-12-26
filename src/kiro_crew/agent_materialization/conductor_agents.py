@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from kiro_crew import agent as agent_mod
-from kiro_crew import agent_discovery
+from kiro_crew import agent_discovery, template_mcp_additions
 from kiro_crew.agent_files import CONDUCTOR_AGENT_FILENAME as _CONDUCTOR_AGENT_FILENAME
 from kiro_crew.agent_files import (
     LEDGER_CONDUCTOR_AGENT_FILENAME as _LEDGER_CONDUCTOR_AGENT_FILENAME,
@@ -29,6 +29,7 @@ from kiro_crew.agent_files import (
     SECURITY_CONDUCTOR_AGENT_FILENAME as _SECURITY_CONDUCTOR_AGENT_FILENAME,
 )
 from kiro_crew.agent_materialization import auto_approve, managed_mcp, skill_resources
+from kiro_crew.context_assembly.output_contract import ASK_CORE, CONDUCTOR_ASK_TAIL
 
 
 def _conductor_prompt(charter: str) -> str:
@@ -37,6 +38,14 @@ def _conductor_prompt(charter: str) -> str:
     charter does not already state the ledger flow -- the pipeline and security
     conductors; ``_conductor_spec`` keeps the goal conductor's charter as is."""
     return charter + agent_mod._CONDUCTOR_WORK_LEDGER_PROTOCOL
+
+
+def with_conductor_ask(charter: str) -> str:
+    """*charter* followed by the shared ask core and conductor tail
+    (``context_assembly.output_contract``), the ask policy the team lead and the
+    goal conductors carry at agent rank. Appended here, at install, because an
+    ``agent_parts`` owner may not import a project module."""
+    return f"{charter.rstrip()}\n\n{ASK_CORE}{CONDUCTOR_ASK_TAIL}"
 
 
 def _conductor_shipped(
@@ -98,6 +107,33 @@ def _conductor_mcp_servers(config: dict[str, Any]) -> dict[str, Any]:
     return narrowed
 
 
+def _merge_template_additions(config: dict[str, Any], name: str) -> None:
+    """Add the servers the user approved for the *name* template to *config*.
+
+    Called right after ``_conductor_mcp_servers`` on every conductor spec. That map
+    is rebuilt to exactly the Crew servers on every pass, so an approved server
+    cannot live in the spec file; it lives in :mod:`kiro_crew.template_mcp_additions`
+    and is merged here, ADD-only, with its ``@server`` mount in ``tools``. Nothing
+    from the record reaches ``allowedTools`` or ``autoApprove``: the added server's
+    tools prompt until the user grants them, and any grant still passes the
+    ceiling in ``auto_approve.write_governed_spec``. The deprecated alias reads its
+    successor's record (it emits the same spec).
+
+    The caller holds ``agents_spec_lock`` from this read until its spec write, so
+    two installs of one conductor cannot interleave there: without it, an install
+    that read the record before a new approval could write after an install that
+    read it after, leaving a spec without the approved server until the next
+    rebuild. Lock order: the spec lock outermost, the record's own lock inner.
+    """
+    added = template_mcp_additions.merge_into_spec(name, config)
+    if added:
+        agent_mod.logger.info(
+            "%s: merged approved MCP server(s) %s from the template additions record",
+            name,
+            ", ".join(added),
+        )
+
+
 # -- Every grant any release has shipped on the four conductor specs -------------
 #
 # THIS TABLE IS THE PROVENANCE. A generated conductor spec is rewritten on every
@@ -144,9 +180,11 @@ _HISTORY_CORE_VERBS: frozenset[str] = frozenset(
         "@kirocrew-core/nothing_to_do",
     }
 )
-# The dashboard verbs every conductor ships: the folder/session reads and creates,
+# The dashboard verbs every conductor shipped: the folder/session reads and creates,
 # and ``session_status``. ``chat_folder_file_self`` is listed per spec below: the
-# pipeline conductor has never shipped it.
+# pipeline conductor never shipped it. The three folder verbs are retired: a
+# dispatcher stops managing folders (rfc-crewmate-workers-under-the-crewmate.md,
+# Design 6), and the history is what lets an existing install drop them.
 _HISTORY_DASHBOARD_VERBS: frozenset[str] = frozenset(
     {
         "@kirocrew-dashboard/chat_folder_tree",
@@ -160,45 +198,59 @@ _HISTORY_DASHBOARD_VERBS: frozenset[str] = frozenset(
 # ledger verbs were on the goal AND pipeline conductors for one release before the
 # ledger flow moved to its own spec, and came back to the goal conductor with
 # ``work_brief`` when it took the alias's spec over; they are the base every
-# conductor ships; ``work_report`` is the
-# WORKER's verb and no conductor has ever shipped it, so it is nobody's to drop.
+# conductor ships (with ``work_ask_record``, recorded per spec below). ``work_report``, the worker's verb, joined them so a
+# nested conductor reports without a prompt; the pipeline and security
+# conductors have never shipped it.
 _HISTORY_WORK_VERBS: frozenset[str] = frozenset(
     {
         "@kirocrew-work/work_ledger_read",
         "@kirocrew-work/work_ledger_record",
         "@kirocrew-work/work_brief",
+        "@kirocrew-work/work_report",
     }
 )
+#: The goal conductor's fixed checks: ``accept_eval`` (``mcp_work.CHECK_TOOLS``)
+#: and the retired ``patrol_budget``, kept here so an existing install drops it
+#: (rfc-permanent-patrol.md: a work-ledger patrol has no bound to check).
+_HISTORY_CHECK_VERBS: frozenset[str] = frozenset(
+    {"@kirocrew-work/accept_eval", "@kirocrew-work/patrol_budget"}
+)
 #: Spec name -> every ``allowedTools`` grant any release has shipped on it. Retired
-#: today: the goal conductor's bare ``@kirocrew-core``. Beyond each spec's current
-#: tuple the table holds exactly that entry (pinned by test), so an entry can join
-#: it only as a grant some release is shown to have shipped. The pipeline
-#: conductor's two work-ledger verbs were shipped for one release, retired, and are
-#: shipped again as the base every conductor holds.
+#: today: the goal conductor's bare ``@kirocrew-core``, ``patrol_budget`` on the goal
+#: conductor and its ledger alias, and the folder verbs (``chat_folder_tree`` and
+#: ``chat_folder_create`` on all four specs, ``chat_folder_file_self`` on every spec
+#: that shipped it). Beyond each spec's current tuple the table holds exactly those
+#: entries (pinned by test), so an entry can join it only as a grant some release is
+#: shown to have shipped. The pipeline conductor's read and record verbs were shipped
+#: for one release, retired, and are shipped again as the base every conductor holds;
+#: ``work_ask_record`` joined that base later.
 _SHIPPED_GRANT_HISTORY: dict[str, frozenset[str]] = {
     "kirocrew-conductor": (
         frozenset({"session", "report", "tool_search", "@kirocrew-core"})
         | _HISTORY_CORE_VERBS
         | {"@kirocrew-core/select_crew", "@kirocrew-core/reset_conversation"}
         | _HISTORY_DASHBOARD_VERBS
-        | {"@kirocrew-dashboard/chat_folder_file_self"}
+        | {"@kirocrew-dashboard/chat_folder_file_self", "@kirocrew-dashboard/worker_capabilities"}
         | _HISTORY_WORK_VERBS
-        | {"@kirocrew-work/work_ledger_rebuild"}
+        | {"@kirocrew-work/work_ledger_rebuild", "@kirocrew-work/work_ask_record"}
+        | _HISTORY_CHECK_VERBS
     ),
     "kirocrew-ledger-conductor": (
         frozenset({"session", "report", "tool_search"})
         | _HISTORY_CORE_VERBS
         | {"@kirocrew-core/select_crew", "@kirocrew-core/reset_conversation"}
         | _HISTORY_DASHBOARD_VERBS
-        | {"@kirocrew-dashboard/chat_folder_file_self"}
+        | {"@kirocrew-dashboard/chat_folder_file_self", "@kirocrew-dashboard/worker_capabilities"}
         | _HISTORY_WORK_VERBS
-        | {"@kirocrew-work/work_ledger_rebuild"}
+        | {"@kirocrew-work/work_ledger_rebuild", "@kirocrew-work/work_ask_record"}
+        | _HISTORY_CHECK_VERBS
     ),
     "kirocrew-pipeline-conductor": (
         frozenset({"session", "report", "tool_search"})
         | _HISTORY_CORE_VERBS
         | _HISTORY_DASHBOARD_VERBS
         | {"@kirocrew-work/work_ledger_read", "@kirocrew-work/work_ledger_record"}
+        | {"@kirocrew-work/work_ask_record"}
     ),
     "kirocrew-security-conductor": (
         frozenset({"session", "report", "tool_search"})
@@ -206,6 +258,7 @@ _SHIPPED_GRANT_HISTORY: dict[str, frozenset[str]] = {
         | _HISTORY_DASHBOARD_VERBS
         | {"@kirocrew-dashboard/chat_folder_file_self"}
         | {"@kirocrew-work/work_ledger_read", "@kirocrew-work/work_ledger_record"}
+        | {"@kirocrew-work/work_ask_record"}
     ),
 }
 
@@ -247,8 +300,10 @@ class _SpecUnusable(Exception):
     sensitive target, a dangling link, a second hard link on the spec's inode), or
     bytes that are not a spec and will not become one on a re-read (not JSON, not
     UTF-8, not an object, over the size cap, an ``allowedTools`` that is not a
-    list). Nothing loadable is preserved by leaving such bytes where they are:
-    kiro-cli cannot load them either, so a conductor dispatched by name would
+    list). A sensitive target counts only when the bounded gate
+    (:func:`security.sensitive_path_refusal`) words it as a match. Nothing loadable
+    is preserved by leaving such bytes where they are: kiro-cli cannot load them
+    either, so a conductor dispatched by name would
     resolve to the DEFAULT agent -- a file-writing tool set with its own
     auto-approvals, in place of the deliberately file-tool-less conductor -- and a
     tightened governance ceiling could never be re-filtered onto the one
@@ -265,8 +320,10 @@ class _SpecUnusable(Exception):
 
     ``False`` -- a read that failed for a reason the reader calls transient: a
     permission or I/O error, a descriptor limit, a refused open. The bytes behind
-    it may be the user's intact spec and are never overwritten on a guess. The
-    read is attempted a bounded few more times first (:func:`_spec_to_replace`),
+    it may be the user's intact spec and are never overwritten on a guess. It also
+    covers a sensitive target the bounded gate does not word as a match: a
+    sensitive-path check that did not finish. The read is attempted a bounded few
+    more times first (:func:`_spec_to_replace`),
     because the pause costs less than the hold does; a failure that outlasts them
     leaves the file exactly where it is, the install reports that it did not write
     it, and the next rebuild -- the gateway's hourly maintenance wake retries one
@@ -319,6 +376,25 @@ def _spec_to_replace(path: Path) -> dict[str, Any] | None:
     return None  # pragma: no cover -- the loop returns or raises
 
 
+#: The two spec readers' own wording of a sensitive target, which a check that did not
+#: finish also gives: the shape check's reason and the end of the strict reader's message.
+_SENSITIVE_SHAPE = "the path resolves to a sensitive target"
+_SENSITIVE_READ = " resolves to a sensitive path"
+#: Ends the cause of a held sensitive target, so the warning does not word it as a match.
+_UNCONFIRMED = ", which the bounded sensitive-path check did not confirm"
+
+
+def _match_unconfirmed(path: Path) -> bool:
+    """Whether the bounded gate does not word *path*'s target as a sensitive match."""
+    from kiro_crew.security import is_unverifiable_path_refusal, sensitive_path_refusal
+
+    try:
+        reason = sensitive_path_refusal(str(path.resolve()))
+    except OSError:
+        return True
+    return reason is None or is_unverifiable_path_refusal(reason)
+
+
 def _spec_to_replace_once(path: Path, agents_dir: Path) -> dict[str, Any] | None:
     """One attempt at :func:`_spec_to_replace`.
 
@@ -333,7 +409,8 @@ def _spec_to_replace_once(path: Path, agents_dir: Path) -> dict[str, Any] | None
     so that a probe which failed to read the metadata at all is told apart from a
     shape that is refused: the first is held like every other read that may
     succeed next time, because the bytes behind the name may be the user's intact
-    spec; only the second is written over.
+    spec; only the second is written over, a sensitive target only when the bounded
+    gate words it as a match (:func:`_match_unconfirmed`).
     """
     try:
         shape = agent_mod._spec_path_shape_refusal(path, agents_dir)
@@ -344,7 +421,8 @@ def _spec_to_replace_once(path: Path, agents_dir: Path) -> dict[str, Any] | None
             replace=False,
         ) from exc
     if shape is not None:
-        raise _SpecUnusable(shape, replace=True)
+        held = shape == _SENSITIVE_SHAPE and _match_unconfirmed(path)
+        raise _SpecUnusable(shape + (_UNCONFIRMED if held else ""), replace=not held)
     # The link count is a shape, read from the inode's metadata before any byte
     # of it: a second hard link is permanent until someone unlinks it, so the
     # hardened reader's refusal of it is not a read that may succeed later -- and
@@ -373,9 +451,12 @@ def _spec_to_replace_once(path: Path, agents_dir: Path) -> dict[str, Any] | None
         # The reader's contract: a plain OSError is a read that MAY succeed on
         # retry (permissions, I/O, a refused open), not a verdict on the bytes.
         raise _SpecUnusable(str(exc), replace=False) from exc
+    except agent_discovery.SensitiveAgentSpecPathError as exc:
+        held = str(exc).endswith(_SENSITIVE_READ) and _match_unconfirmed(path)
+        raise _SpecUnusable(str(exc) + (_UNCONFIRMED if held else ""), replace=not held) from exc
     except ValueError as exc:
         # The reader's other class: the content is not a spec and a re-read will
-        # not change that (a sensitive target, over the cap, not UTF-8, not JSON).
+        # not change that (over the cap, not UTF-8, not JSON).
         raise _SpecUnusable(str(exc), replace=True) from exc
     if not isinstance(data, dict):
         raise _SpecUnusable("the document is not a JSON object", replace=True)
@@ -650,9 +731,11 @@ def _conductor_spec(
     ``session_send`` (runs text as a peer's turn) and ``chat_folder_move_session``
     (writes a peer session's ``folder_id``) are withheld, because the conductor
     ingests untrusted content by design and the server-side gates bound which
-    target is reachable, not what is done to it. ``work_report`` is withheld on
-    the same rule: it writes into a PARENT's record, across a dispatch
-    relationship.
+    target is reachable, not what is done to it. A send or close into a session
+    the conductor itself created is instead auto-approved at approval time
+    (``_conductor_own_child_call`` in ``dashboard/chat_turn/tool_approval.py``).
+    ``work_report`` is granted: it writes only the caller's own bound item, as it
+    does for every worker.
 
     ``execute_bash`` is withheld for a different reason that is worth keeping
     distinct: ``allowedTools`` is name-scoped with no argument matching, so
@@ -672,14 +755,17 @@ def _conductor_spec(
     config["description"] = description
     # The charter already states the work-ledger flow in detail, so the shared
     # protocol block (``_conductor_prompt``) is not appended here.
-    config["prompt"] = agent_mod._CONDUCTOR_SYSTEM_PROMPT
-    # The two skills this prompt names: ``goal-conductor`` carries the operating
-    # procedure it says to read first, and ``dashboard`` is how it changes the page
-    # it reports on. Mapped rather than assumed reachable: this spec is a custom
-    # template, so with no mapping its search scope is empty and neither document
-    # can be found. The alias installer emits this same body, so the alias carries
-    # the mapping too.
-    skill_resources.map_prompt_skills(config, "goal-conductor", "dashboard")
+    config["prompt"] = with_conductor_ask(agent_mod._CONDUCTOR_SYSTEM_PROMPT)
+    # The skills this prompt names: ``goal-conductor`` carries the operating
+    # procedure it says to read first, ``dashboard`` is how it changes the page
+    # it reports on, and ``WIDGET_POINTER_SKILLS`` are how it draws the
+    # introduction and the board in the dashboard chat.
+    # Mapped rather than assumed reachable: this spec is a custom template, so with
+    # no mapping its search scope is empty and no document can be found. The alias
+    # installer emits this same body, so the alias carries the mapping too.
+    skill_resources.map_prompt_skills(
+        config, "goal-conductor", "dashboard", *skill_resources.WIDGET_POINTER_SKILLS
+    )
     config["tools"] = [
         "execute_bash",
         "fs_read",
@@ -695,7 +781,7 @@ def _conductor_spec(
         "report",
         # Load-bearing, not decoration: with MCP Tool Search active the
         # session-control specs are deferred, so the conductor cannot reach
-        # ``session_create`` / ``chat_folder_*`` / ``monitor_start`` at all until
+        # ``session_create`` / ``monitor_start`` at all until
         # it loads them by id. Named in the prompt's tool inventory for that
         # reason, and auto-approved below so the load itself never prompts.
         "tool_search",
@@ -732,6 +818,7 @@ def _conductor_spec(
         return None
     config["allowedTools"] = granted
     config["mcpServers"] = _conductor_mcp_servers(config)
+    _merge_template_additions(config, name)
     # The KAS policy is NOT written here: the shared tail each installer writes
     # through (``auto_approve.write_governed_spec``) derives it from the FILTERED
     # grant list instead of restating it as a literal, so the rules come out
@@ -771,24 +858,26 @@ def _install_conductor_agent(*, clean: bool = False) -> bool:
     governance ceiling is not marked projected onto a list that was never
     rewritten (``rebuild_agent_config``).
     """
-    config = _conductor_spec(
-        name="kirocrew-conductor",
-        description=(
-            "Owns a long-horizon goal and tracks it in the work ledger: "
-            "decomposes it into items, dispatches one session per item, reads "
-            "their reported status as data rather than as a transcript, "
-            "verifies claims with the acceptance evaluator, and decides each "
-            "next round. Never does the work itself."
-        ),
-        filename=_CONDUCTOR_AGENT_FILENAME,
-        source="_install_conductor_agent",
-        clean=clean,
-    )
-    if config is None:
-        return False
-    agent_mod.kiro_agents_dir_path().mkdir(parents=True, exist_ok=True)
-    path = agent_mod.kiro_agents_dir_path() / _CONDUCTOR_AGENT_FILENAME
-    auto_approve.write_governed_spec(path, config, source="_install_conductor_agent")
+    agents_dir = agent_mod.kiro_agents_dir_path()
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    path = agents_dir / _CONDUCTOR_AGENT_FILENAME
+    with agent_mod.agents_spec_lock(agents_dir):
+        config = _conductor_spec(
+            name="kirocrew-conductor",
+            description=(
+                "Owns a long-horizon goal and tracks it in the work ledger: "
+                "decomposes it into items, dispatches one session per item, reads "
+                "their reported status as data rather than as a transcript, "
+                "verifies claims with the acceptance evaluator, and decides each "
+                "next round. Never does the work itself."
+            ),
+            filename=_CONDUCTOR_AGENT_FILENAME,
+            source="_install_conductor_agent",
+            clean=clean,
+        )
+        if config is None:
+            return False
+        auto_approve.write_governed_spec(path, config, source="_install_conductor_agent")
     agent_mod.logger.info("Installed conductor agent config: %s", path)
     return True
 
@@ -822,25 +911,27 @@ def _install_ledger_conductor_agent(*, clean: bool = False) -> bool:
 
     Removed next release; nothing new should name it.
     """
-    config = _conductor_spec(
-        name="kirocrew-ledger-conductor",
-        description=(
-            "Deprecated alias of kirocrew-conductor (removed next release). "
-            "Owns a long-horizon goal and tracks it in the work ledger: "
-            "decomposes it into items, dispatches one session per item, reads "
-            "their reported status as data rather than as a transcript, "
-            "verifies claims with the acceptance evaluator, and decides each "
-            "next round. Never does the work itself."
-        ),
-        filename=_LEDGER_CONDUCTOR_AGENT_FILENAME,
-        source="_install_ledger_conductor_agent",
-        clean=clean,
-    )
-    if config is None:
-        return False
-    agent_mod.kiro_agents_dir_path().mkdir(parents=True, exist_ok=True)
-    path = agent_mod.kiro_agents_dir_path() / _LEDGER_CONDUCTOR_AGENT_FILENAME
-    auto_approve.write_governed_spec(path, config, source="_install_ledger_conductor_agent")
+    agents_dir = agent_mod.kiro_agents_dir_path()
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    path = agents_dir / _LEDGER_CONDUCTOR_AGENT_FILENAME
+    with agent_mod.agents_spec_lock(agents_dir):
+        config = _conductor_spec(
+            name="kirocrew-ledger-conductor",
+            description=(
+                "Deprecated alias of kirocrew-conductor (removed next release). "
+                "Owns a long-horizon goal and tracks it in the work ledger: "
+                "decomposes it into items, dispatches one session per item, reads "
+                "their reported status as data rather than as a transcript, "
+                "verifies claims with the acceptance evaluator, and decides each "
+                "next round. Never does the work itself."
+            ),
+            filename=_LEDGER_CONDUCTOR_AGENT_FILENAME,
+            source="_install_ledger_conductor_agent",
+            clean=clean,
+        )
+        if config is None:
+            return False
+        auto_approve.write_governed_spec(path, config, source="_install_ledger_conductor_agent")
     agent_mod.logger.info("Installed ledger-conductor alias agent config: %s", path)
     return True
 
@@ -878,7 +969,9 @@ def _install_pipeline_conductor_agent(*, clean: bool = False) -> bool:
     # ``dashboard`` for the page. Note ``pipeline-conductor/SKILL.md`` is larger
     # than one read's capacity, so reaching it is paged -- a separate limit the
     # mapping does not change.
-    skill_resources.map_prompt_skills(config, "pipeline-conductor", "dashboard")
+    skill_resources.map_prompt_skills(
+        config, "pipeline-conductor", "dashboard", *skill_resources.WIDGET_POINTER_SKILLS
+    )
     config["tools"] = [
         "execute_bash",
         "fs_read",
@@ -894,22 +987,25 @@ def _install_pipeline_conductor_agent(*, clean: bool = False) -> bool:
         agent_mod._PIPELINE_CONDUCTOR_CORE_GRANTS,
         agent_mod._PIPELINE_CONDUCTOR_DASHBOARD_GRANTS,
     )
-    granted = _governed_grants(
-        shipped,
-        name="kirocrew-pipeline-conductor",
-        filename=_PIPELINE_CONDUCTOR_AGENT_FILENAME,
-        source="_install_pipeline_conductor_agent",
-        clean=clean,
-    )
-    if granted is None:
-        return False
-    config["allowedTools"] = granted
-    config["mcpServers"] = _conductor_mcp_servers(config)
-    agent_mod.kiro_agents_dir_path().mkdir(parents=True, exist_ok=True)
-    path = agent_mod.kiro_agents_dir_path() / _PIPELINE_CONDUCTOR_AGENT_FILENAME
-    # The shared tail derives the KAS policy from the filtered grant list, on the
-    # same derive-don't-restate rationale as the conductor above.
-    auto_approve.write_governed_spec(path, config, source="_install_pipeline_conductor_agent")
+    agents_dir = agent_mod.kiro_agents_dir_path()
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    path = agents_dir / _PIPELINE_CONDUCTOR_AGENT_FILENAME
+    with agent_mod.agents_spec_lock(agents_dir):
+        granted = _governed_grants(
+            shipped,
+            name="kirocrew-pipeline-conductor",
+            filename=_PIPELINE_CONDUCTOR_AGENT_FILENAME,
+            source="_install_pipeline_conductor_agent",
+            clean=clean,
+        )
+        if granted is None:
+            return False
+        config["allowedTools"] = granted
+        config["mcpServers"] = _conductor_mcp_servers(config)
+        _merge_template_additions(config, "kirocrew-pipeline-conductor")
+        # The shared tail derives the KAS policy from the filtered grant list, on the
+        # same derive-don't-restate rationale as the conductor above.
+        auto_approve.write_governed_spec(path, config, source="_install_pipeline_conductor_agent")
     agent_mod.logger.info("Installed pipeline-conductor agent config: %s", path)
     return True
 
@@ -962,11 +1058,13 @@ def _install_security_conductor_agent(*, clean: bool = False) -> bool:
         "any fix behind a human yes. Never touches the target itself."
     )
     config["prompt"] = _conductor_prompt(agent_mod._SECURITY_CONDUCTOR_SYSTEM_PROMPT)
-    # The one skill this prompt names. Its fixer dispatch hands a worker the
-    # ``kirocrew-prepare-pr`` skill, but that worker is a separate session on its
-    # own spec, so mapping it here would widen this agent's search scope past what
-    # its own charter reads.
-    skill_resources.map_prompt_skills(config, "security-conductor")
+    # The one skill this prompt names, plus the widget pointer's. Its fixer
+    # dispatch hands a worker the ``kirocrew-prepare-pr`` skill, but that worker is
+    # a separate session on its own spec, so mapping it here would widen this
+    # agent's search scope past what its own charter reads.
+    skill_resources.map_prompt_skills(
+        config, "security-conductor", *skill_resources.WIDGET_POINTER_SKILLS
+    )
     config["tools"] = [
         "execute_bash",
         "fs_read",
@@ -982,21 +1080,24 @@ def _install_security_conductor_agent(*, clean: bool = False) -> bool:
         agent_mod._PIPELINE_CONDUCTOR_CORE_GRANTS,
         agent_mod._SECURITY_CONDUCTOR_DASHBOARD_GRANTS,
     )
-    granted = _governed_grants(
-        shipped,
-        name="kirocrew-security-conductor",
-        filename=_SECURITY_CONDUCTOR_AGENT_FILENAME,
-        source="_install_security_conductor_agent",
-        clean=clean,
-    )
-    if granted is None:
-        return False
-    config["allowedTools"] = granted
-    config["mcpServers"] = _conductor_mcp_servers(config)
-    agent_mod.kiro_agents_dir_path().mkdir(parents=True, exist_ok=True)
-    path = agent_mod.kiro_agents_dir_path() / _SECURITY_CONDUCTOR_AGENT_FILENAME
-    # The shared tail derives the KAS policy from the FILTERED grant list rather
-    # than restating it, so a ceiling that strips a grant strips its KAS rule too.
-    auto_approve.write_governed_spec(path, config, source="_install_security_conductor_agent")
+    agents_dir = agent_mod.kiro_agents_dir_path()
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    path = agents_dir / _SECURITY_CONDUCTOR_AGENT_FILENAME
+    with agent_mod.agents_spec_lock(agents_dir):
+        granted = _governed_grants(
+            shipped,
+            name="kirocrew-security-conductor",
+            filename=_SECURITY_CONDUCTOR_AGENT_FILENAME,
+            source="_install_security_conductor_agent",
+            clean=clean,
+        )
+        if granted is None:
+            return False
+        config["allowedTools"] = granted
+        config["mcpServers"] = _conductor_mcp_servers(config)
+        _merge_template_additions(config, "kirocrew-security-conductor")
+        # The shared tail derives the KAS policy from the FILTERED grant list rather
+        # than restating it, so a ceiling that strips a grant strips its KAS rule too.
+        auto_approve.write_governed_spec(path, config, source="_install_security_conductor_agent")
     agent_mod.logger.info("Installed security-conductor agent config: %s", path)
     return True
