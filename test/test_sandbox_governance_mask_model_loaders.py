@@ -507,10 +507,11 @@ class TestModelLoaderPaths:
 
         argv, options = wrap_branch(branch)
         with patch.object(sandbox, "require_real_model_path") as walked:
-            _, cleanup = sandbox.wrap_argv(argv, **options)
+            wrapped, cleanup = sandbox.wrap_argv(argv, **options)
         if cleanup is not None:
             os.unlink(cleanup)
         walked.assert_not_called()
+        assert wrapped[-len(argv) :] == argv
 
     def test_the_seatbelt_branch_checks_the_models_name_once(self, crew, wrap_branch):
         from unittest.mock import patch
@@ -519,10 +520,45 @@ class TestModelLoaderPaths:
         with patch.object(
             sandbox, "_refuse_linked_models_leaf", wraps=sandbox._refuse_linked_models_leaf
         ) as checked:
-            _, cleanup = sandbox.wrap_argv(argv, **options)
+            wrapped, cleanup = sandbox.wrap_argv(argv, **options)
         if cleanup is not None:
             os.unlink(cleanup)
         checked.assert_called_once_with()
+        assert wrapped[-len(argv) :] == argv
+
+    @pytest.mark.parametrize("linked", (True, False), ids=("link", "real-dir"))
+    def test_a_linked_channel_host_name_refuses_the_seatbelt_spawn(
+        self, crew, tmp_path, wrap_branch, linked
+    ):
+        # The namespace builder refuses the same link in _materialize_sealable_ceilings
+        # (``channel-host`` is a no-follow read-only leaf); Seatbelt asks before the profile.
+        state = crew / "channel-host"
+        outside = tmp_path / "outside-state"
+        outside.mkdir()
+        (outside / "inbox.json").write_text("{}")
+        if linked:
+            state.symlink_to(outside, target_is_directory=True)
+        else:
+            state.mkdir()
+        argv, options = wrap_branch("seatbelt")
+
+        if linked:
+            with pytest.raises(sandbox.SandboxCeilingUnsealable) as exc:
+                sandbox.wrap_argv(argv, **options)
+            assert str(state) in str(exc.value)
+            assert (
+                "Remove the link. To keep what it points at, put a real directory at this "
+                "name instead." in str(exc.value)
+            )
+            assert os.readlink(state) == str(outside)
+        else:
+            wrapped, cleanup = sandbox.wrap_argv(argv, **options)
+            if cleanup is not None:
+                os.unlink(cleanup)
+            assert wrapped[-len(argv) :] == argv
+            assert state.is_dir() and not state.is_symlink()
+        assert sorted(os.listdir(outside)) == ["inbox.json"]
+        assert (outside / "inbox.json").read_text() == "{}"
 
     @pytest.mark.parametrize("branch", ("namespace", *_UNSEALED_BRANCHES))
     def test_other_branches_never_ask_the_seatbelt_question(self, crew, wrap_branch, branch):
@@ -530,10 +566,11 @@ class TestModelLoaderPaths:
 
         argv, options = wrap_branch(branch)
         with patch.object(sandbox, "_refuse_linked_models_leaf") as checked:
-            _, cleanup = sandbox.wrap_argv(argv, **options)
+            wrapped, cleanup = sandbox.wrap_argv(argv, **options)
         if cleanup is not None:
             os.unlink(cleanup)
         checked.assert_not_called()
+        assert wrapped[-len(argv) :] == argv
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -571,10 +608,12 @@ class TestModelLoaderPaths:
         with patch.object(
             sandbox, "_refuse_linked_models_leaf", wraps=sandbox._refuse_linked_models_leaf
         ) as checked:
-            _, cleanup = sandbox.wrap_argv(argv, **options)
+            wrapped, cleanup = sandbox.wrap_argv(argv, **options)
         if cleanup is not None:
             os.unlink(cleanup)
         checked.assert_called_once_with()
+        assert wrapped[-len(argv) :] == argv
+        assert cleanup is not None, "the Seatbelt fallback writes a profile to clean up"
 
     def test_failed_windows_delegation_fails_closed_without_a_model_check(
         self, crew, wrap_branch, monkeypatch

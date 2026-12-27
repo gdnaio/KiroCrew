@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import urllib.error
 
 import pytest
 
@@ -183,14 +184,18 @@ def test_a_credential_shaped_answer_survives_the_transport_redaction():
     # redacted before serializing, so the scrub finds nothing left to cut.
     import json
 
+    from redaction_structured_cases import aws_secret
+
     from kiro_crew.acp._dispatch import redact_text
     from kiro_crew.mcp_tools.control import _format_ask_outcome
 
+    # A 40-character value: the AWS secret shape the plan redacts behind the label.
+    answer = f'SecretAccessKey="{aws_secret(seed=26)}"'
     out = _format_ask_outcome(
         {
             "status": "answered",
             "questions": [{"question": "Which key?"}],
-            "answers": {"Which key?": 'SecretAccessKey="example"'},
+            "answers": {"Which key?": answer},
         }
     )
     # The transport scrub finds nothing left to change, so it cannot corrupt the line.
@@ -328,6 +333,34 @@ def test_an_open_whose_every_reply_was_lost_collects_the_card_by_its_id(dashboar
     _install(dashboard_session, gw)
     assert _ask().startswith("User has answered")
     assert any(p == f"/api/agent-ask/{gw.ask_id}/wait" for p, _, _ in gw.posts)
+
+
+def _never_sent() -> dict:
+    return mcp_core._transport_failure(
+        urllib.error.URLError(FileNotFoundError(2, "no agent socket")), True
+    )
+
+
+def test_an_open_that_was_never_sent_is_sent_again(dashboard_session):
+    gw = _FakeGateway({"ask_id": "x", "clients": 1}, [ANSWERED], opens=[_never_sent()])
+    _install(dashboard_session, gw)
+    assert _ask().startswith("User has answered")
+    assert len([p for p, _, _ in gw.posts if p == "/api/agent-ask/open"]) == 2
+
+
+def test_a_lost_open_then_a_never_sent_one_collects_the_card_by_its_id(dashboard_session):
+    lost = {"error": "timed out", "transport_error": True}
+    gw = _FakeGateway(_never_sent(), [ANSWERED], opens=[lost])
+    _install(dashboard_session, gw)
+    assert _ask().startswith("User has answered")
+    assert any(p == f"/api/agent-ask/{gw.ask_id}/wait" for p, _, _ in gw.posts)
+
+
+def test_an_open_never_sent_on_any_try_is_reported_not_shown(dashboard_session):
+    gw = _FakeGateway(_never_sent(), [])
+    _install(dashboard_session, gw)
+    assert "could not be shown" in _ask()
+    assert not any(p.endswith("/wait") for p, _, _ in gw.posts)
 
 
 def test_an_unconfirmed_open_the_gateway_never_saw_is_reported_not_shown(dashboard_session):
@@ -667,8 +700,10 @@ class _HandlerState(_State):
     def withdraw_agent_ask(self, ask_id, session_key):
         return QuestionCoordinator.withdraw_agent_ask(self, ask_id, session_key)
 
-    def resolve_question(self, ask_id, answers, *, reason=None):
-        return QuestionCoordinator.resolve(self, ask_id, answers, reason=reason)
+    def resolve_question(self, ask_id, answers, *, reason=None, responder=None, response_id=""):
+        return QuestionCoordinator.resolve(
+            self, ask_id, answers, reason=reason, responder=responder, response_id=response_id
+        )
 
 
 def _request(st, body, *, session=SK, internal=True, ask_id=None):
@@ -691,7 +726,7 @@ def attested(monkeypatch):
     import kiro_crew.dashboard.handlers.ask_question as h
 
     monkeypatch.setattr(h, "session_key_is_attested", lambda req, sk: sk == SK)
-    monkeypatch.setattr(h, "_slot_key_from_session", lambda sk: "chat-1")
+    monkeypatch.setattr(h, "_slot_key_from_session", lambda state, sk: "chat-1")
     monkeypatch.setattr(h, "sel", lambda: MagicMock())
     return h
 

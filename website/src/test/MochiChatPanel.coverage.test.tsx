@@ -19,7 +19,7 @@
  * drive turn state instead.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 type AnyFn = (...args: never[]) => unknown
@@ -39,9 +39,11 @@ function subscribe(channel: string) {
 
 /** Push a backend frame to whatever the panel registered on `channel`. */
 function emit(channel: string, ...args: unknown[]): void {
-  for (const cb of Array.from(subscribers.get(channel) ?? [])) {
-    ;(cb as (...a: unknown[]) => unknown)(...args)
-  }
+  act(() => {
+    for (const cb of Array.from(subscribers.get(channel) ?? [])) {
+      ;(cb as (...a: unknown[]) => unknown)(...args)
+    }
+  })
 }
 
 /** Chat history handed back by `getChatHistory`; set per test before render. */
@@ -763,7 +765,7 @@ describe('ChatPanel context menu', () => {
 
 describe('ChatPanel edit and resend', () => {
   it('loads the message back into the composer and resends it to the edit route', async () => {
-    history = [{ role: 'user', content: 'typo here', timestamp: 1700000000000 }]
+    history = [{ role: 'user', content: 'typo here', timestamp: 1700000000000, meta: { mid: 'mid-1' } }]
     await renderPanel()
     await screen.findByText('typo here')
     await userEvent.click(screen.getByRole('button', { name: 'Edit & resend' }))
@@ -773,7 +775,7 @@ describe('ChatPanel edit and resend', () => {
     await userEvent.clear(composer())
     await userEvent.type(composer(), 'fixed')
     await userEvent.click(screen.getByRole('button', { name: 'Send' }))
-    await waitFor(() => expect(editResend).toHaveBeenCalledWith('fixed', '1700000000000'))
+    await waitFor(() => expect(editResend).toHaveBeenCalledWith('fixed', '1700000000000', 'mid-1'))
     // The edited turn and everything after it is dropped locally.
     await waitFor(() => expect(screen.queryByText('typo here')).not.toBeInTheDocument())
   })

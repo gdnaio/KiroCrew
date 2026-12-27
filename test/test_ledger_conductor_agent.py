@@ -58,6 +58,12 @@ def _pin_spec_permissions_cli(monkeypatch, which):
     """
     version = {"accepts": _ACCEPTS, "refuses": _REFUSES, "unknown": None}[which]
     monkeypatch.setattr("kiro_crew.kiro_cli.installed_kiro_cli_version", lambda: version)
+    # The gate's reader is Kiro Crew's own engine (``auto_approve._spec_permissions_accepted``),
+    # so the engine's verdict follows *which*.
+    monkeypatch.setattr(
+        "kiro_crew.agent_materialization.auto_approve._bundled_engine_accepts_permissions",
+        lambda: which == "accepts",
+    )
 
 
 def _stub(tmp_path, monkeypatch, *, may_auto_approve=None, cli_version="accepts"):
@@ -135,7 +141,7 @@ def test_the_alias_prompt_closes_a_child_once_its_item_is_terminal(tmp_path, mon
     than on the shared constant: the identity test above proves the two specs match,
     and this one proves the clause is in the one the alias ships."""
     alias = _install(tmp_path, monkeypatch)
-    assert "`session_close` (close a child once its item is terminal)" in alias["prompt"]
+    assert "`session_close` (close a child once its item is terminal;" in alias["prompt"]
 
 
 def test_the_alias_permissions_field_is_gated_on_the_installed_kiro_cli(tmp_path, monkeypatch):
@@ -241,8 +247,12 @@ def test_the_boot_installer_writes_this_spec():
     A session already running under the old name resolves it on every dispatch,
     which is exactly what the alias is for, so eager installation is load-bearing
     rather than tidy."""
-    source = Path(agent.__file__).read_text(encoding="utf-8")
-    assert "_install_ledger_conductor_agent(clean=clean)" in source
+    parts = Path(agent.__file__).parent / "agent_parts"
+    # The rebuild runs the sibling installs, and the sibling installs write this spec.
+    rebuild = (parts / "spec_rebuild.py").read_text(encoding="utf-8")
+    assert "_install_sibling_specs(refresh_forks, gated_off, clean=clean)" in rebuild
+    siblings = (parts / "spec_siblings.py").read_text(encoding="utf-8")
+    assert "_install_ledger_conductor_agent(clean=clean)" in siblings
 
 
 # ── the deprecated skill ──────────────────────────────────────────────────
@@ -263,10 +273,12 @@ def test_the_skill_is_a_pointer_and_not_a_second_procedure():
 
 
 def test_the_index_line_sends_a_reader_to_the_live_skill():
-    """Per-message trigger matching is off by default, so the ``## Available
-    Skills`` line is the only thing an agent reads before deciding to load a
-    skill. A deprecation that shows up as a normal-looking procedure summary gets
-    loaded; one whose first sentence says where the procedure went does not."""
+    """Per-message trigger matching is off by default, and the skill's
+    ``index: false`` keeps it out of the startup index, so the line a
+    ``skill_search`` list or search shows is the only thing an agent reads before
+    deciding to load it. A deprecation that shows up as a normal-looking procedure
+    summary gets loaded; one whose first sentence says where the procedure went
+    does not."""
     from kiro_crew.skills import SkillsLoader
 
     body = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")

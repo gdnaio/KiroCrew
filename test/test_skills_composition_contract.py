@@ -34,6 +34,7 @@ import re
 import sys
 from pathlib import Path
 
+import composition_contract_checks
 import pytest
 from source_corpus import repo_files_named, repo_root
 from test_link_screen_hold_pin import SCREENS
@@ -43,25 +44,17 @@ import kiro_crew.skills as sk
 from kiro_crew import pinned_fs
 from kiro_crew.config.loader import KiroCrewConfig, SkillsConfig
 from kiro_crew.skills import AutoSkillProvenance, ClaimRefusal, SkillsLoader
+from kiro_crew.testing.links import make_dir_link
 
 RUNTIME_PACKAGE = "kiro_crew.skill_runtime"
 RUNTIME_DIR = Path(sk.__file__).resolve().with_name("skill_runtime")
 FACADE_PATH = Path(sk.__file__).resolve()
 FACADE_LOGGER = "kiro_crew.skills"
 
-#: The owners the loader composes. A module added or removed changes the
-#: composition, so the set is spelled out rather than globbed.
+#: The owners the loader composes: every module of the runtime package, read from the
+#: package itself. The facade imports each one when it loads (``TestPlacement``).
 RUNTIME_MODULES = frozenset(
-    {
-        "authoring",
-        "auto_skills",
-        "catalog",
-        "delivery",
-        "listing",
-        "read_credit",
-        "search",
-        "versions",
-    }
+    path.stem for path in RUNTIME_DIR.glob("*.py") if path.stem != "__init__"
 )
 
 #: Facade bindings that tests REBIND to change what the loader does, and which
@@ -113,7 +106,7 @@ _LOADER_MEMBERS = {
         _ALLOWED_CANDIDATE_TOP
     """,
     "method": """
-        __init__ _adopt_extra_paths _adopt_snapshot
+        __init__ _adopt_extra_paths _adopt_snapshot _agent_owned_keys _agent_owned_path
         _append_project_skill_bodies _archive_root _audit_project_skill_enforcement
         _auto_activity _auto_created_ts _auto_slug_available _auto_slug_claim_lock
         _body_hits _body_matches _cached_frontmatter _candidate_layout_findings_at
@@ -123,30 +116,34 @@ _LOADER_MEMBERS = {
         _exact_read_while_building _get_disabled_app_names _invalidate_iter_cache _is_user_authored
         _iter _iter_uncached _iter_visible _legacy_context _load_catalog_snapshot
         _max_triggered_now _on_config_change _owned_hint _owning_app _pending_root
-        _pending_scripts_verdict _pending_scripts_verdict_at _prune_versions _rank_key
+        _pending_scripts_verdict _pending_scripts_verdict_at _project_catalog_rows
+        _prune_versions _rank_key
         _read_candidate_pinned _read_enumerated_skill_bytes _read_exact_key
         _read_global_skill_text
         _read_pending_meta _readable_frontmatter _recency_boost _record_use _redact_deep
         _redact_file_in_place
-        _redact_validation_report _request_catalog_refresh _resolve_path
+        _redact_validation_report _refresh_edition_paths _request_catalog_refresh
+        _resolve_path
         _resolve_path_and_root _resolve_snapshot_version _run_catalog_build
         _scoped_entries _served_key_by_realpath _snapshot_admitted_roots
         _trusted_project_key _usage_fields _user_first _validate_and_redact_candidate
         _versions_root _vet_unconfined_path
-        approve_pending_skill_checked
-        approve_pending_update_checked archive_auto_skill catalog_project_skills
+        approve_pending_as_read approve_pending_skill_checked
+        approve_pending_update_checked archive_auto_skill audit catalog_project_skills
         catalog_status close confined_triggered create_auto_skill create_skill credit_skill_reads
         delete_skill dismiss_all_pending dismiss_pending_skill dismiss_pending_slugs
         find_similar get_always_skills get_auto_skill_version get_context
         get_pending_skill get_triggered_skills is_auto_generated
         list_archived_auto_skills list_auto_skills list_pending_skills list_skills
-        load_skill pending_candidate_is_staged preview_pending_update prune_pending
+        load_selected_skill load_skill load_visible_skill pending_candidate_is_staged
+        preview_pending_update prune_pending
         read_auto_skill_body read_scoped_skill read_scoped_skill_page reconfigure
         resolve_dollar_skills
-        resolve_ledger_aliases resolve_tool_read_keys restore_auto_skill
+        resolve_ledger_aliases resolve_tool_read_keys resolve_tool_read_openings
+        restore_auto_skill restore_builtin
         run_skill_lifecycle scoped_skills search_skills search_skills_report
         set_inject_on_trigger set_pinned split_triggered stage_skill_candidate sync_builtins trigger_hint
-        update_auto_skill update_skill
+        uninstalled_builtins update_auto_skill update_skill
     """,
     "static": """
         _auto_slug_from_name _candidate_has_symlink _catalog_fingerprints_for
@@ -163,6 +160,8 @@ _LOADER_SIGNATURES = {
     "__init__": "(self, skills_path: 'Path | None' = None, install_builtins: 'bool' = True, config: 'KiroCrewConfig | None' = None)",
     "_adopt_snapshot": "(self, project_key: 'str', snapshot: '_StoredCatalog', *, generation: 'int') -> 'list[tuple[str, Path, str | None]] | None'",
     "_adopt_extra_paths": "(self, resolved_paths: 'list[Path]') -> 'None'",
+    "_agent_owned_keys": "(self, project_dir: 'str | Path | None' = None) -> 'set[str]'",
+    "_agent_owned_path": "(self, path: 'str | Path') -> 'bool'",
     "_append_project_skill_bodies": "(self, parts: 'list[str]', project_skills: 'list[dict]', project_dir: 'str | Path | None', budget: 'int | None', pinned: 'set[str] | None' = None) -> '_delivery.SkippedProjectSkills'",
     "_archive_root": "(self) -> 'Path'",
     "_audit_project_skill_enforcement": "(self, project_dir: 'str | Path', key: 'str | None', allowed: 'bool') -> 'None'",
@@ -187,7 +186,7 @@ _LOADER_SIGNATURES = {
     "_confined_frontmatter_and_size": "(self, path: 'Path', within: 'str') -> 'tuple[dict[str, str], int]'",
     "_create_skill_pinned": "(self, name: 'str', content: 'str', skill_dir: 'Path', parent_fd: 'int') -> 'bool'",
     "_cron_referenced_skills": "() -> 'set[str]'",
-    "_emit_lazy_load_metric": "(t0: 'float', *, hit: 'bool') -> 'None'",
+    "_emit_lazy_load_metric": "(t0: 'float', *, hit: 'bool', skill: 'str | None' = None) -> 'None'",
     "_exact_read_while_building": "(self, key: 'str', only: 'list[str] | None', project_dir: 'str | Path | None', max_bytes: 'int', refusal_reasons: 'list[str] | None' = None) -> 'str | None'",
     "_get_disabled_app_names": "(self) -> 'frozenset[str]'",
     "_invalidate_iter_cache": "(self) -> 'None'",
@@ -202,32 +201,34 @@ _LOADER_SIGNATURES = {
     "_max_triggered_now": "(self) -> 'int'",
     "_on_config_change": "(self, change: \"'live.ConfigChange'\") -> 'None'",
     "_owned_hint": "(self, skill_file: 'Path') -> 'bool'",
-    "_owning_app": "(self, name: 'str', skill_file: 'Path') -> 'str | None'",
+    "_owning_app": "(self, name: 'str', skill_file: 'Path', within: 'str | None' = None) -> 'str | None'",
     "_parse_frontmatter": "(path: 'Path') -> 'dict[str, str]'",
     "_parse_frontmatter_text": "(content: 'str') -> 'dict[str, str]'",
     "_pending_root": "(self) -> 'Path'",
     "_pending_scripts_verdict": "(self, pdir: 'Path') -> 'tuple[bool, dict] | None'",
     "_pending_scripts_verdict_at": "(self, root_fd: 'int') -> 'tuple[bool, dict] | None'",
+    "_project_catalog_rows": "(self, project_key: 'str') -> 'list[tuple[str, Path, str | None]]'",
     "_prune_versions": "(self, versions_dir: 'Path') -> 'None'",
     "_rank_key": "(self, s: 'dict') -> 'tuple[float, float]'",
     "_read_candidate_pinned": "(self, pdir: 'Path') -> 'tuple[str, dict, list[dict]] | None'",
     "_read_enumerated_skill_bytes": "(self, path: 'Path', within: 'str | None', *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None, canonical_root: 'str | None' = None) -> 'bytes | None'",
     "_read_exact_key": "(self, key: 'str', *, only: 'list[str] | None', project_dir: 'str | Path | None', max_bytes: 'int') -> '_ExactRead'",
-    "_read_global_skill_text": "(self, path: 'Path', max_bytes: 'int | None', *, canonical_root: 'str | None' = None, refusal_reasons: 'list[str] | None' = None) -> 'str | None'",
+    "_read_global_skill_text": "(self, path: 'Path', max_bytes: 'int | None', *, canonical_root: 'str | None' = None, refusal_reasons: 'list[str] | None' = None, crlf_out: 'list[bool] | None' = None) -> 'str | None'",
     "_readable_frontmatter": "(self, path: 'Path', *, within: 'str | None', mtime: 'float | None' = None, canonical_root: 'str | None' = None) -> 'dict[str, str] | None'",
-    "_read_pending_meta": "(self, slug: 'str') -> 'dict'",
+    "_read_pending_meta": "(self, slug: 'str', pdir: 'Path | None' = None, *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None) -> 'dict'",
     "_recency_boost": "(self, path_str: 'str', fingerprint: 'str' = '') -> 'float'",
     "_record_use": "(self, key: 'str') -> 'None'",
     "_redact_deep": "(self, obj: 'object') -> 'object'",
     "_redact_file_in_place": "(self, fp: 'Path') -> 'bool'",
     "_redact_text": "(text: 'object') -> 'str'",
     "_redact_validation_report": "(self, report: 'dict') -> 'dict'",
+    "_refresh_edition_paths": "(self) -> 'bool'",
     "_repo_scope_satisfied": "(relpath: 'str', project_dir: 'str | Path | None') -> 'bool'",
     "_request_catalog_refresh": "(self, project_key: 'str') -> 'threading.Event | None'",
     "_resolve_path": "(self, name: 'str', project_dir: 'str | Path | None' = None) -> 'Path | None'",
     "_resolve_path_and_root": "(self, name: 'str', project_dir: 'str | Path | None' = None) -> 'tuple[Path, str | None] | None'",
     "_resolve_snapshot_version": "(self, versions_dir: 'Path', fm_version: 'int') -> 'int'",
-    "_rewrite_update_frontmatter": "(candidate_content: 'str', *, target_name: 'str', created_at: 'str', version: 'int', pinned: 'bool' = False, pointer_only: 'bool' = False) -> 'str'",
+    "_rewrite_update_frontmatter": "(candidate_content: 'str', *, target_name: 'str', created_at: 'str', version: 'int', pinned: 'bool' = False, pointer_only: 'bool' = False, user_only: 'bool' = False) -> 'str'",
     "_run_catalog_build": "(self, project_key: 'str', generation: 'int') -> 'None'",
     "_safe_name": "(name: 'str') -> 'bool'",
     "_scoped_entries": "(self, project_dir: 'str | Path | None', only: 'list[str] | None') -> 'list[_ScopedSkillEntry]'",
@@ -242,8 +243,10 @@ _LOADER_SIGNATURES = {
     "_vet_unconfined_path": "(self, path: 'Path') -> 'bool'",
     "_versions_root": "(self, target_slug: 'str') -> 'Path'",
     "_write_skill_md": "(skill_file: 'Path', content: 'str', *, dir_fd: 'int | None') -> 'bool'",
-    "approve_pending_skill_checked": "(self, slug: 'str') -> 'str'",
-    "approve_pending_update_checked": "(self, slug: 'str') -> 'str'",
+    "approve_pending_as_read": "(self, slug: 'str', content_sha256: 'str') -> 'str'",
+    "approve_pending_skill_checked": "(self, slug: 'str', *, src: 'Path | None' = None) -> 'str'",
+    "approve_pending_update_checked": "(self, slug: 'str', *, src: 'Path | None' = None) -> 'str'",
+    "audit": "(self) -> 'dict[str, object]'",
     "archive_auto_skill": "(self, name: 'str') -> 'bool'",
     "catalog_project_skills": "(self, project_dir: 'str | Path') -> 'list[dict]'",
     "catalog_status": "(self, project_dir: 'str | Path | None' = None) -> 'str'",
@@ -254,23 +257,25 @@ _LOADER_SIGNATURES = {
     "credit_skill_reads": "(self, keys: 'list[str]') -> 'None'",
     "delete_skill": "(self, name: 'str') -> 'bool'",
     "dismiss_all_pending": "(self) -> 'int'",
-    "dismiss_pending_skill": "(self, slug: 'str') -> 'bool'",
+    "dismiss_pending_skill": "(self, slug: 'str', content_sha256: 'str | None' = None) -> 'bool'",
     "dismiss_pending_slugs": "(self, slugs: 'list[str]') -> 'int'",
     "find_similar": "(self, description: 'str', threshold: 'float' = 0.85, *, exclude: 'str' = '') -> 'str | None'",
     "get_always_skills": "(self, project_dir: 'str | Path | None' = None) -> 'list[str]'",
     "get_auto_skill_version": "(self, name: 'str') -> 'int'",
-    "get_context": "(self, budget: 'int | None' = None, only: 'list[str] | None' = None, project_dir: 'str | Path | None' = None, project_body_budget: 'int | None' = None, *, discovery_only: 'bool' = False, required_parts_out: 'list[str] | None' = None) -> 'str'",
+    "get_context": "(self, budget: 'int | None' = None, only: 'list[str] | None' = None, project_dir: 'str | Path | None' = None, project_body_budget: 'int | None' = None, *, discovery_only: 'bool' = False, required_parts_out: 'list[str] | None' = None, index_counts_out: 'dict[str, int] | None' = None, unlisted: 'Collection[str]' = ()) -> 'str'",
     "get_pending_skill": "(self, slug: 'str') -> 'dict | None'",
-    "get_triggered_skills": "(self, text: 'str', project_dir: 'str | Path | None' = None, *, select: 'Callable[[], list[str] | None] | None' = None, unusable: 'Collection[str]' = ()) -> 'list[str]'",
+    "get_triggered_skills": "(self, text: 'str', project_dir: 'str | Path | None' = None, *, select: 'Callable[[], list[str] | None] | None' = None, unusable: 'Collection[str]' = (), only: 'Collection[str] | None' = None) -> 'list[str]'",
     "has_dollar_candidate": "(text: 'str') -> 'bool'",
     "is_auto_generated": "(self, name: 'str') -> 'bool'",
     "list_archived_auto_skills": "(self) -> 'list[dict]'",
     "list_auto_skills": "(self) -> 'list[dict]'",
     "list_pending_skills": "(self) -> 'list[dict]'",
     "list_skills": "(self, project_dir: 'str | Path | None' = None, *, _entries: 'list[_ScopedSkillEntry] | None' = None) -> 'list[dict]'",
-    "load_skill": "(self, name: 'str', project_dir: 'str | Path | None' = None, *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None) -> 'str | None'",
+    "load_selected_skill": "(self, key: 'str', path: 'str | Path', project_root: 'str | None', mapping_root: 'str | None' = None, *, project_dir: 'str | Path | None' = None, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None) -> 'str | None'",
+    "load_skill": "(self, name: 'str', project_dir: 'str | Path | None' = None, *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None, crlf_out: 'list[bool] | None' = None) -> 'str | None'",
+    "load_visible_skill": "(self, key: 'str', project_dir: 'str | Path | None' = None, *, max_bytes: 'int | None' = None) -> 'str | None'",
     "pending_candidate_is_staged": "(self, slug: 'str') -> 'bool'",
-    "preview_pending_update": "(self, slug: 'str') -> 'dict | None'",
+    "preview_pending_update": "(self, slug: 'str', *, candidate: 'tuple[str, dict] | None' = None) -> 'dict | None'",
     "prune_pending": "(self, ttl_days: 'int', *, now: 'float | None' = None) -> 'int'",
     "read_auto_skill_body": "(self, name: 'str') -> 'str | None'",
     "read_scoped_skill": "(self, key: 'str', *, only: 'list[str] | None' = None, project_dir: 'str | Path | None' = None, max_bytes: 'int' = 99000) -> 'str | None'",
@@ -279,7 +284,9 @@ _LOADER_SIGNATURES = {
     "resolve_dollar_skills": "(self, text: 'str', project_dir: 'str | Path | None' = None, *, only: 'list[str] | None' = None) -> 'list[tuple[str, str, str]]'",
     "resolve_ledger_aliases": "(self) -> 'dict[str, list[str]]'",
     "resolve_tool_read_keys": "(self, tool_name: 'str' = '', raw_params: 'dict | None' = None, command: 'str | None' = None) -> 'list[str]'",
+    "resolve_tool_read_openings": "(self, tool_name: 'str' = '', raw_params: 'dict | None' = None, command: 'str | None' = None) -> 'dict[str, str]'",
     "restore_auto_skill": "(self, slug: 'str') -> 'str | None'",
+    "restore_builtin": "(self, name: 'str') -> 'bool'",
     "run_skill_lifecycle": "(self, *, max_auto_skills: 'int', stale_after_days: 'int', archive_after_days: 'int', cron_referenced: 'set[str] | None' = None, exempt: 'set[str] | None' = None, now: 'float | None' = None) -> 'dict'",
     "scoped_skills": "(self, *, project_dir: 'str | Path | None' = None, only: 'list[str] | None' = None) -> 'list[dict]'",
     "search_skills": "(self, query: 'str', limit: 'int' = 20, *, project_dir: 'str | Path | None' = None, only: 'list[str] | None' = None, offset: 'int' = 0, browse: 'bool' = False) -> 'list[dict]'",
@@ -287,11 +294,12 @@ _LOADER_SIGNATURES = {
     "set_inject_on_trigger": "(self, name: 'str', inject: 'bool') -> 'bool'",
     "set_pinned": "(self, name: 'str', pinned: 'bool') -> 'bool'",
     "split_triggered": "(self, names: 'list[str]', project_dir: 'str | Path | None' = None) -> 'tuple[list[str], list[str]]'",
-    "stage_skill_candidate": "(self, slug: 'str', *, description: 'str', triggers: 'str', procedure_md: 'str', provenance: 'AutoSkillProvenance', scripts: 'list[dict] | None' = None, source: 'str' = 'consolidation', kind: 'str' = 'new', target: 'str | None' = None, base_version: 'int | None' = None, refusal: 'ClaimRefusal | None' = None) -> 'str | None'",
+    "stage_skill_candidate": "(self, slug: 'str', *, description: 'str', triggers: 'str', procedure_md: 'str', provenance: 'AutoSkillProvenance', scripts: 'list[dict] | None' = None, source: 'str' = 'consolidation', kind: 'str' = 'new', target: 'str | None' = None, base_version: 'int | None' = None, refusal: 'ClaimRefusal | None' = None, missing_scripts: 'list[str] | None' = None, rejected_scripts: 'dict[str, list[str]] | None' = None) -> 'str | None'",
     "strip_frontmatter": "(content: 'str') -> 'str'",
-    "sync_builtins": "(self) -> 'None'",
+    "sync_builtins": "(self) -> 'list[tuple[str, Path]]'",
     "trigger_hint": "(self, names: 'list[str]', project_dir: 'str | Path | None' = None) -> 'str'",
     "update_auto_skill": "(self, name: 'str', *, description: 'str', triggers: 'str', procedure_md: 'str', provenance: 'AutoSkillProvenance') -> 'bool'",
+    "uninstalled_builtins": "(self) -> 'list[str]'",
     "update_skill": "(self, name: 'str', content: 'str') -> 'bool'",
 }
 
@@ -303,7 +311,7 @@ AUTO_SKILL_NAMESPACE AUTO_SKILL_SOURCE_VALUE AUTO_SLUG_CLAIM_LOCK_NAME
 AUTO_SLUG_CLAIM_LOCK_TIMEOUT_SECS AutoSkillProvenance CRON_SOURCE_DIVERGED
 CRON_SOURCE_IN_SYNC CRON_SOURCE_UNVERIFIABLE ClaimRefusal CronScriptSource
 InstalledSkillCurrency MAX_SKILL_VERSIONS PINNED_SKILL_BODIES_CAP PROJECT_SKILL_BODY_CAP
-PendingApprovalRefused RETIRED_CONDUCTOR_SKILL_SHA256 SKILLS_DIR_NAME
+PendingApprovalRefused PendingDismissRefused RETIRED_CONDUCTOR_SKILL_SHA256 SKILLS_DIR_NAME
 SKILL_INSTALL_BEHIND SKILL_INSTALL_EDITED SKILL_INSTALL_IN_SYNC
 SKILL_INSTALL_UNVERIFIABLE SkillContextCapacityError SkillsLoader VERSIONS_DIRNAME
 _AUTO_NAME_PATTERN _BUILTIN_SKILLS_DIR _CATALOG_READ_BATCH _CATALOG_READ_WORKERS
@@ -316,7 +324,7 @@ _PENDING_CONSUMED_HOOK _PENDING_DOCUMENT_MAX_BYTES _PENDING_SCRIPT_MAX_DEPTH
 _PENDING_SCRIPT_MAX_ENTRIES _PENDING_STAGED_HOOK _PROJECT_DIR_OPEN_FLAGS
 _PROJECT_SKILL_MAX_DEPTH _PROVENANCE_FORMAT
 _PROVENANCE_MARKER _RELOCATED_SKILLS _RETIRED_CONDUCTOR_SKILL_MAX_BYTES
-_SHELL_READ_VERBS _SHELL_SEGMENT_RE _SHELL_SKILL_PATH_RE _SHORT_DESC_CHARS _SKILL_FILE
+_SHELL_READ_VERBS _SHELL_SKILL_PATH_RE _SHORT_DESC_CHARS _SKILL_FILE
 _ScopedSkillEntry _TOOL_READ_PATH_KEYS _VALIDATION_REPORT_MAX_FINDINGS
 _VALIDATION_REPORT_MAX_STRING_CHARS _VALIDATION_REPORT_TRUNCATION_KEY _body_term_hits
 _build_auto_skill_content _builtin_dir_app_name _claim_dir_for_replacement
@@ -340,8 +348,8 @@ _IMPORTED_KIRO_CREW_NAMES = """
 FileTooLargeError KiroCrewConfig MAX_SCRIPT_BYTES MIN_TRIGGER_OVERLAP PinnedDirectory
 SKILL_LOADER SKILL_SEARCH_INDEX_FILENAME SKILL_USAGE_FILENAME SkillSearchIndex
 SkillUsageLedger atomic_write body_fingerprint config_dir ensure_owner_rwx_dirs
-file_lock get_recorder hooks_module is_link_or_junction is_sensitive_path
-is_sensitive_resolved_path live open_access_control_source parse_frontmatter
+file_lock get_recorder hooks_module invocation_disabled is_link_or_junction
+is_sensitive_path is_sensitive_resolved_path live open_access_control_source parse_frontmatter
 pinned_directory pinned_fs pinned_parent_replace_supported project_scope_satisfied
 recall_terms redact_credentials redact_exfiltration_urls referenced_skill_names
 rmtree_force safe_read_file safe_read_file_bytes_nolink sel skill_trust trigger_score
@@ -434,9 +442,7 @@ def _sibling_name_imports(source: str) -> list[str]:
     return hits
 
 
-class TestSurface:
-    def test_the_runtime_package_holds_exactly_the_composed_modules(self) -> None:
-        assert set(_runtime_sources()) == RUNTIME_MODULES
+class TestSurface(composition_contract_checks.ThePackageShipsWithTheWheel):
 
     def test_every_loader_member_keeps_its_name_and_kind(self) -> None:
         current: dict[str, list[str]] = {}
@@ -500,24 +506,16 @@ class TestSurface:
         public += [name for name in _IMPORTED_KIRO_CREW_NAMES if not name.startswith("_")]
         assert [name for name in public if not hasattr(probe, name)] == []
 
-    def test_the_package_ships_with_the_wheel(self) -> None:
-        """``packages = find:`` (not ``find_namespace:``) only ships a directory that
-        carries an ``__init__.py``; an editable install would import it anyway."""
-        import configparser
-
-        config = configparser.ConfigParser()
-        config.read(FACADE_PATH.parents[2] / "setup.cfg", encoding="utf-8")
-        assert config.get("options", "packages").strip() == "find:"
-        assert config.get("options.packages.find", "where").strip() == "src"
-        assert (RUNTIME_DIR / "__init__.py").is_file()
-
 
 #: Every spelling a test uses to reach the facade module: ``import kiro_crew.skills``
 #: (aliased or not) and ``from kiro_crew import ..., skills, ...``.
 _MENTIONS_THE_FACADE = re.compile(r"kiro_crew\.skills\b|from kiro_crew import [^\n]*\bskills\b")
 
 
-class TestPlacement:
+class TestPlacement(
+    composition_contract_checks.NoRuntimeModuleReadsASeamAsABareGlobal,
+    composition_contract_checks.NoRuntimeModuleDefinesAnAsyncFunction,
+):
     """The rules that keep a facade patch effective once the code has moved."""
 
     def test_the_facade_imports_every_runtime_module_when_it_loads(self) -> None:
@@ -528,6 +526,7 @@ class TestPlacement:
         for node in tree.body:
             if isinstance(node, ast.ImportFrom) and node.module == RUNTIME_PACKAGE:
                 imported.update(alias.name for alias in node.names)
+        assert RUNTIME_MODULES, "no module found in the runtime package"
         assert imported == RUNTIME_MODULES
         for stem in RUNTIME_MODULES:
             assert f"{RUNTIME_PACKAGE}.{stem}" in sys.modules
@@ -688,14 +687,6 @@ class TestPlacement:
                     hits.append(f"{node.lineno}: {node.id}")
         return sorted(hits, key=lambda hit: (int(hit.split(":")[0]), hit))
 
-    def test_no_runtime_module_reads_a_seam_as_a_bare_global(self) -> None:
-        offenders = {
-            stem: hits
-            for stem, source in _runtime_sources().items()
-            if (hits := self._bare_seam_loads(source))
-        }
-        assert offenders == {}
-
     def test_the_seam_scan_catches_a_planted_bare_read(self) -> None:
         planted = (
             "def f(loader, path: 'validate_file_path') -> 'sel':\n"
@@ -813,12 +804,6 @@ class TestPlacement:
             if "logger" in vars(module):
                 assert module.logger is logging.getLogger(FACADE_LOGGER)
 
-    def test_no_runtime_module_defines_an_async_function(self) -> None:
-        for stem, source in _runtime_sources().items():
-            assert not [
-                n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.AsyncFunctionDef)
-            ], stem
-
     def test_no_runtime_module_anchors_a_path_on_its_own_file(self) -> None:
         """``Path(__file__).parent`` in the facade is the ``kiro_crew`` package; in a
         runtime module it is ``skill_runtime``, which would narrow the builtin-app
@@ -933,10 +918,12 @@ class TestSourceKeyedGuards:
     holds what they count."""
 
     def test_no_runtime_module_screens_a_path_for_links(self) -> None:
-        """The link-screen baseline keys its sites to the ``skills_*`` owners; a screen in a
-        runtime module would be a site that baseline cannot name."""
+        """A screen is code the link-screen baseline pins by path, so it goes to a
+        ``skills_*`` owner. The one exception is ``read_auto_skill_body``'s two
+        ``os.path.islink`` checks, which the baseline keys as ``skill_runtime/versions.py``."""
         for stem, source in _runtime_sources().items():
-            assert [name for _line, name in _called_names(source) if name in SCREENS] == [], stem
+            found = [name for _line, name in _called_names(source) if name in SCREENS]
+            assert found == (["islink", "islink"] if stem == "versions" else []), stem
 
     def test_the_link_screen_scan_catches_a_planted_screen(self) -> None:
         planted = "def f(p):\n    if sk.is_link_or_junction(p):\n        return shutil.rmtree(p)\n"
@@ -1019,7 +1006,7 @@ class TestSeamsReachTheRuntime:
         _skill(extra, "ext")
         loader = make_loader(extra_paths=[str(extra)])
         assert [name for name, _p, _w in loader._iter_uncached()] == ["ext"]
-        monkeypatch.setattr(sk, "validate_file_path", lambda _raw: None)
+        monkeypatch.setattr(sk, "validate_file_path", lambda _raw, **_kw: None)
         assert loader._iter_uncached() == []
 
     def test_the_tree_walk_is_read_through_the_facade(
@@ -1203,7 +1190,7 @@ class TestSeamsReachTheRuntime:
         reads: list[str] = []
         monkeypatch.setattr(
             SkillsLoader,
-            "load_skill",
+            "load_selected_skill",
             lambda self, name, *a, **kw: reads.append(name) or "zebra body",
         )
         assert [row["key"] for row in loader.search_skills("zebra")] == ["plain"]
@@ -1258,16 +1245,20 @@ class TestSeamsReachTheRuntime:
         assert loader._exact_read_while_building("alpha", ["nothing-matches"], None, 4096) is None
         assert calls[-1] == "_matches_any"
 
-    def test_the_ownership_check_anchors_at_the_package_root(self, make_loader) -> None:
+    def test_the_ownership_check_anchors_at_the_package_root(
+        self, make_loader, tmp_path, monkeypatch
+    ) -> None:
         """A builtin app's skill resolves inside ``kiro_crew/apps/builtins``, and its
         owner is the manifest name of that package directory."""
-        builtins_root = FACADE_PATH.parent / "apps" / "builtins"
-        manifest = next(
-            p for p in sorted(builtins_root.glob("*/app.json")) if (p.parent / "skills").is_dir()
-        )
-        skill = next(p for p in sorted((manifest.parent / "skills").rglob("SKILL.md")))
-        name = json.loads(manifest.read_text(encoding="utf-8"))["name"]
-        assert make_loader()._owning_app(skill.parent.name, skill) == name
+        assert sk._INSTALLED_PACKAGE_DIR == FACADE_PATH.parent
+        # No built-in app ships a skill, so the package tree is a stand-in.
+        app = tmp_path / "package" / "apps" / "builtins" / "demo_pkg"
+        skill = app / "skills" / "demo" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: demo\ndescription: d\n---\n", encoding="utf-8")
+        (app / "app.json").write_text('{"name": "demo-pkg"}', encoding="utf-8")
+        monkeypatch.setattr(sk, "_INSTALLED_PACKAGE_DIR", tmp_path / "package")
+        assert make_loader()._owning_app("demo", skill) == "demo-pkg"
 
 
 # ── Characterization of the loader's delta contracts ──────────────────────────
@@ -1545,7 +1536,7 @@ class TestTheLedgerAliasFold:
     def test_an_alias_key_folds_under_the_served_key(self, tmp_path, make_loader) -> None:
         root = tmp_path / "skills"
         _skill(root, "real")
-        (root / "renamed").symlink_to(root / "real", target_is_directory=True)
+        make_dir_link(root / "renamed", root / "real")
         loader = make_loader()
         loader._usage = self._Ledger("real", "renamed")
         assert loader.resolve_ledger_aliases() == {"real": ["renamed"]}

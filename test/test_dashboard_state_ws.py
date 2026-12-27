@@ -1,14 +1,7 @@
 """Tests for DashboardState WebSocket subscriber methods (activity viewer).
 
-This file pins the status snapshot during memory recovery, the sub-agent subscriber
-registry and its broadcasts, the folder tree and generation the slots frame carries,
-owner-scoped delivery, the slot model and its effective-agent report, stop state, the
-sub-agent probe and compaction callback wiring, folder breadcrumbs, which audience each
-source-link status frame reaches, and that only an owner's connection refreshes it at
-connect. Its periodic and turn-boundary refreshes live in
-``test_dashboard_state_ws_status_refresh.py``, ``api_ws`` unregistering its socket on
-every exit in ``test_dashboard_state_ws_unregister.py``, and the shared fixtures in
-``dashboard_state_ws_helpers.py``.
+Status refreshes live in ``test_dashboard_state_ws_status_refresh.py``, socket unregister in
+``test_dashboard_state_ws_unregister.py``, shared fixtures in ``dashboard_state_ws_helpers.py``.
 """
 
 from __future__ import annotations
@@ -59,8 +52,11 @@ class TestSubagentSubscribers:
         assert ws not in state._ws_subagent_subscribers
 
     def test_unsubscribe_idempotent(self, state: DashboardState) -> None:
-        ws = MagicMock()
-        state.unsubscribe_subagents(ws)  # should not raise
+        ws, other = MagicMock(), MagicMock()
+        state.subscribe_subagents(other)
+        state.unsubscribe_subagents(ws)
+        state.unsubscribe_subagents(ws)
+        assert state._ws_subagent_subscribers == {other}
 
     def test_broadcast_sends_to_subscribed_only(self, state: DashboardState) -> None:
         ws_sub = MagicMock(closed=False)
@@ -77,7 +73,12 @@ class TestSubagentSubscribers:
         ws_nosub.send_str.assert_not_called()
 
     def test_broadcast_noop_when_empty(self, state: DashboardState) -> None:
+        ws = MagicMock(closed=False)
+        ws.send_str = AsyncMock()
+        state.register_ws(ws)
         state.broadcast_ws_subagent_subscribers("subagent_chunk", {"id": "a1"})
+        ws.send_str.assert_not_called()
+        assert not state._ws_subagent_subscribers
 
     def test_broadcast_ws_sends_to_all(self, state: DashboardState) -> None:
         ws1 = MagicMock(closed=False)
@@ -87,8 +88,11 @@ class TestSubagentSubscribers:
         state.register_ws(ws1)
         state.register_ws(ws2)
         state.broadcast_ws("subagent_spawn", {"id": "a1", "slot": "chat-1"})
-        ws1.send_str.assert_called_once()
-        ws2.send_str.assert_called_once()
+        for ws in (ws1, ws2):
+            ws.send_str.assert_called_once()
+            payload = json.loads(ws.send_str.call_args[0][0])
+            assert payload["type"] == "subagent_spawn"
+            assert payload["data"] == {"id": "a1", "slot": "chat-1"}
 
     def test_broken_subscriber_removed(self, state: DashboardState) -> None:
         ws = MagicMock(closed=False)
@@ -112,14 +116,10 @@ class TestSubagentSubscribers:
 
 
 class TestSlotsBroadcastCarriesFolders:
-    """The slots broadcast frame piggybacks the folder tree so the sidebar can
-    group sessions on first paint without waiting for GET /api/chat/folders.
+    """The slots broadcast frame carries the folder tree for first paint.
 
-    A dashboard-user client receives the ``default_msg`` verbatim (the scope
-    chokepoint only rebuilds the frame for app tokens), so ``folders`` on the
-    broadcast note reaches it in the sent JSON. The frame must carry the cheap
-    in-memory tree WITHOUT ``history_count`` (that field costs a synchronous
-    session scan the broadcast hot path must never run)."""
+    The tree has no ``history_count``: that field costs a synchronous session scan
+    the broadcast hot path must never run."""
 
     class _DashboardWS:
         """Minimal fake WS that reads as a dashboard user and captures sends.
@@ -282,6 +282,61 @@ class TestSlotsBroadcastCarriesFolders:
         assert state.folders_generation() == before
         assert state._folders == [{"id": "f1", "name": "Existing", "order": 0}]
 
+    def test_frame_carries_the_tags_generation(self, state: DashboardState) -> None:
+        # the tag vocabulary and board columns change signal rides the
+        # same frame, so an agent's tag write reaches an open tab.
+        state.serialize_slots = MagicMock(return_value=[])  # type: ignore[method-assign]
+        state._tags_generation = 4
+        ws = self._DashboardWS()
+        state.register_ws(ws)  # type: ignore[arg-type]
+
+        state._do_slots_broadcast()
+
+        frame = json.loads(ws.send_str.call_args[0][0])
+        assert frame["tagsGeneration"] == 4
+
+    def test_every_tag_and_column_save_advances_the_tags_generation(
+        self, state: DashboardState
+    ) -> None:
+        # Bumped in the store writers, not at each handler, so a new tag or
+        # column writer cannot forget it.
+        state._tags = [{"id": "t1", "name": "Bug", "color": "#f00", "order": 0}]
+        state._tag_boards = []
+        before = state.tags_generation()
+
+        state.save_tags()
+        state.save_tags_snapshot([dict(t) for t in state._tags])
+        state.save_tag_boards()
+        state.save_tag_boards_snapshot([])
+
+        assert state.tags_generation() == before + 4
+
+    def test_a_handler_bump_advances_the_tags_generation(self, state: DashboardState) -> None:
+        # An adoption or a grant minted after the vocabulary save commits
+        # outside the store writers, so its handler bumps before it pushes.
+        before = state.tags_generation()
+
+        state.bump_tags_generation()
+
+        assert state.tags_generation() == before + 1
+
+    def test_slot_activity_alone_does_not_advance_the_tags_generation(
+        self, state: DashboardState
+    ) -> None:
+        state.serialize_slots = MagicMock(return_value=[{"key": "chat-1"}])  # type: ignore[method-assign]
+        ws = self._DashboardWS()
+        state.register_ws(ws)  # type: ignore[arg-type]
+
+        state._do_slots_broadcast()
+        state.serialize_slots = MagicMock(return_value=[{"key": "chat-2"}])  # type: ignore[method-assign]
+        state._do_slots_broadcast()
+
+        generations = [
+            json.loads(call[0][0])["tagsGeneration"] for call in ws.send_str.call_args_list
+        ]
+        assert len(generations) == 2
+        assert generations[0] == generations[1]
+
 
 class TestOwnerScopedBroadcast:
     """Owner-only typed broadcast + its delivery count."""
@@ -298,7 +353,8 @@ class TestOwnerScopedBroadcast:
         owner, other = self._ws(), self._ws()
         state.register_ws(owner, owner=True)
         state.register_ws(other)
-        await state.deliver_ws_owners("followup_card", {"slot": "chat-1"})
+        delivered = await state.deliver_ws_owners("followup_card", {"slot": "chat-1"})
+        assert delivered == 1
         assert owner.send_str.await_count or owner.send_str.call_count
         assert not (other.send_str.await_count or other.send_str.call_count)
 
@@ -364,17 +420,9 @@ class TestSlotModel:
 class TestSlotEffectiveAgent:
     """`to_dict()["effective_agent"]` — the non-destructive divergence report.
 
-    The contract is asymmetric on purpose. ``agent`` is the user's INTENT and is
-    stored verbatim; ``effective_agent`` is a claim that something else answers,
-    and is emitted ONLY when that is known to be true. Every "we cannot tell yet"
-    case therefore has to come back empty: a false "your agent was substituted"
-    marker sends the user chasing a substitution that never happened, which is
-    strictly worse than a boot window with no marker at all.
-
-    The other pinned property is that resolution touches NO filesystem. It runs
-    inside every slots frame on the event loop, so a scan here would be a
-    recurring gateway stall — the tests below make the scanning entry points
-    explode and still expect an answer.
+    ``effective_agent`` is emitted only when another agent is known to answer; every
+    "cannot tell yet" case stays empty, since a false substitution marker misleads.
+    Resolution touches no filesystem: it runs in every slots frame on the event loop.
     """
 
     @staticmethod
@@ -748,9 +796,6 @@ class TestSubagentProbeWiring:
         assert inspect.iscoroutinefunction(probe)
         return probe
 
-    def test_wire_installs_probe_on_sessions(self, state: DashboardState) -> None:
-        self._installed_probe(state)
-
     @pytest.mark.asyncio
     async def test_probe_reports_running_children(self, state: DashboardState) -> None:
         state.subagents = MagicMock()
@@ -829,6 +874,15 @@ class TestCompactCallbackWiring:
         cb = state.sessions.set_compact_callback.call_args[0][0]
         assert callable(cb)
 
+    def test_wire_installs_the_dashboard_seed_probe(self, state: DashboardState) -> None:
+        """Without this probe ``soft`` never rotates: the coordinator answers ``unavailable``."""
+        state.get_or_create_slot("chat-1")
+        state.wire_session_compact_callback()
+        state.sessions.set_compaction_seed_probe.assert_called_once()
+        probe = state.sessions.set_compaction_seed_probe.call_args[0][0]
+        assert probe("dashboard:chat-1") is True
+        assert probe("slack:1726000000.000100") is False
+
     @pytest.mark.asyncio
     async def test_callback_ignores_non_dashboard_keys(self, state: DashboardState) -> None:
         slot = state.get_or_create_slot("chat-1")
@@ -873,15 +927,18 @@ class TestCompactCallbackWiring:
             "kiro_crew.dashboard.state.deliver_channel_compaction_notice",
             new_callable=AsyncMock,
             side_effect=RuntimeError("transport exploded"),
-        ):
+        ) as deliver:
             await cb("slack:1785370133.085469", 92.0, success=True)
+
+        assert deliver.await_args.args[1] == "slack:1785370133.085469"
 
     @pytest.mark.asyncio
     async def test_callback_noop_when_slot_missing(self, state: DashboardState) -> None:
         cb = self._captured_callback(state)
 
-        # No slot named chat-ghost exists.  Must not raise.
         await cb("dashboard:chat-ghost", 90.0, success=True)
+
+        assert state.get_slot("chat-ghost") is None
 
     @pytest.mark.asyncio
     async def test_callback_appends_assistant_notice(self, state: DashboardState) -> None:
@@ -902,6 +959,306 @@ class TestCompactCallbackWiring:
         assert added.get("meta", {}).get("kind") == "compaction"
 
     @pytest.mark.asyncio
+    async def test_rotation_notice_names_the_method_and_the_history_fate(
+        self, state: DashboardState
+    ) -> None:
+        """A ``soft`` rotation reaches the callback through the same
+        ``success=True`` call as an in-place summary, but the user now has a
+        different memory: the notice says which method ran and what became of the
+        history older than the carried tail, where the native line would have
+        called it a summary. A rotation IS a recycle to the outcome arm, so it
+        arrives as ``recycled`` too; ``method`` is read first, or the restart
+        wording would announce a failure the user never had."""
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        await cb("dashboard:chat-1", 70.0, success=True, outcome="recycled", method="soft")
+        await cb("dashboard:chat-1", 70.0, success=True, method="native")
+
+        soft, native = [m["content"] for m in slot.messages[-2:]]
+        # Screen vs memory, the restart lines' phrasing: the transcript on screen
+        # is untouched, so the notice says so before it speaks of what the agent
+        # still remembers. A bare "older history dropped" beside an intact
+        # transcript read as a deletion.
+        assert "The conversation above is still here" in soft
+        assert "remembers only the recent turns" in soft
+        assert "dropped" not in soft
+        assert "rotated (soft)" in soft and "earlier ones are gone from its memory" in soft
+        assert native == "\U0001f504 Auto-compacted at 70%."
+        assert soft.startswith("Auto-compacted at 70%.")
+        # Every shape stays a status notice for the frontend card: CompactionCard's
+        # STATUS_LEAD_RE strips the native line's 🔄 lead, the rotation line has no
+        # lead to strip, and none carries the failure wording its FAILED_LEAD_RE
+        # would read as an error.
+        for text in (soft, native):
+            assert "failed" not in text and "timed out" not in text
+        assert all(m.get("meta", {}).get("kind") == "compaction" for m in slot.messages[-2:])
+
+    @pytest.mark.asyncio
+    async def test_a_rotation_on_a_backend_with_no_compact_never_offers_it(
+        self, state: DashboardState
+    ) -> None:
+        """On a backend with no ``/compact`` (deepseek) a rotation's restart reports
+        ``restarted_uncompactable``. A successor that started still reads as the
+        rotation; one that did not start gets the uncompactable failure line, which
+        offers no ``/compact``."""
+        from kiro_crew.dashboard.state_parts.session_events import (
+            _AUTO_RESTART_UNCOMPACTABLE_FAILED_NOTICE,
+        )
+
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        for success in (True, False):
+            await cb(
+                "dashboard:chat-1",
+                70.0,
+                success=success,
+                outcome="restarted_uncompactable",
+                method="soft",
+            )
+
+        rotated, failed = [m["content"] for m in slot.messages[-2:]]
+        assert "Session rotated (soft)" in rotated
+        assert failed == _AUTO_RESTART_UNCOMPACTABLE_FAILED_NOTICE.format(pct=70.0)
+        assert "/compact" not in failed
+
+    @pytest.mark.asyncio
+    async def test_every_notice_a_rotation_posts_is_marked_and_a_native_one_is_not(
+        self, state: DashboardState
+    ) -> None:
+        """The successor's replay leaves a rotation's notices out while a rotation
+        method is configured; it finds them by this marker. A native notice
+        carries none, so it replays as before."""
+        from kiro_crew.session_compaction_methods import (
+            ROTATION_NOTICE_META_KEY,
+            is_rotation_notice,
+        )
+
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        await cb("dashboard:chat-1", 70.0, success=True, outcome="recycled", method="soft")
+        await cb("dashboard:chat-1", 70.0, success=False, outcome="cancelled", method="soft")
+        await cb("dashboard:chat-1", 70.0, success=False, method="soft")
+        await cb("dashboard:chat-1", 70.0, success=True, method="native")
+        await cb("dashboard:chat-1", 70.0, success=False, outcome="recycled", method="native")
+
+        marks = [m.get("meta", {}).get(ROTATION_NOTICE_META_KEY) for m in slot.messages[-5:]]
+        assert marks == ["soft", "soft", "soft", None, None]
+        assert all(m.get("meta", {}).get("kind") == "compaction" for m in slot.messages[-5:])
+        # The rows the dashboard writes are the rows the replay's predicate
+        # leaves out: the shape check and the writer cannot drift apart.
+        assert [is_rotation_notice(m) for m in slot.messages[-5:]] == [
+            True,
+            True,
+            True,
+            False,
+            False,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_native_transcript_replays_as_main_does(self, state: DashboardState) -> None:
+        """A config that never sets ``soft`` writes only native notices, its
+        waiting notice included, and none carries the rotation marker. Its replay
+        is main's: every row admitted in order, the newest whole, nothing clipped."""
+        from kiro_crew import context as ctx
+        from kiro_crew.session_compaction_methods import ROTATION_NOTICE_META_KEY
+
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+        slot.append("user", "earlier question")
+        slot.append("assistant", "y" * 40_000)
+        await cb(
+            "dashboard:chat-1",
+            70.0,
+            success=False,
+            outcome="waiting_for_subagents",
+            method="native",
+        )
+        await cb("dashboard:chat-1", 70.0, success=True, method="native")
+        rows = slot.messages[-4:]
+        assert [m.get("meta", {}).get(ROTATION_NOTICE_META_KEY) for m in rows] == [None] * 4
+
+        replay = ctx.build_session_replay(None, "dashboard:chat-1", pending_messages=rows)
+
+        main = "\n\n".join(f"{m['role'].title()}: {m['content']}" for m in rows)
+        assert replay == main.translate(ctx._MULTIBYTE_TABLE)
+
+    def _task_review_tab(self, state: DashboardState, monkeypatch, method: str | None):
+        """A task-review tab the dashboard really published, with the manager's
+        ``session.compaction_method`` pinned to *method* (``None`` leaves the
+        manager double without a config). Returns its key, slot, the
+        ``broadcast_context_usage`` spy and both callbacks."""
+        from types import SimpleNamespace
+
+        from kiro_crew import session_surface
+        from kiro_crew.dashboard.chat_utils_slots import _sync_dashboard_slots
+
+        monkeypatch.setattr(session_surface, "_dashboard_surfaced", frozenset())
+        monkeypatch.setattr(session_surface, "_dashboard_tabs", frozenset())
+        key = "taskrunner:task-7:chat:tok7"
+        slot = state.get_or_create_slot("task-review-tok7", linked_session_key=key)
+        _sync_dashboard_slots(state)
+        if method is not None:
+            state.sessions._cfg = SimpleNamespace(session=SimpleNamespace(compaction_method=method))
+        broadcast = MagicMock()
+        monkeypatch.setattr(state, "broadcast_context_usage", broadcast)
+        cb = self._captured_callback(state)
+        on_compacting = state.sessions.set_compacting_callback.call_args[0][0]
+        return key, slot, broadcast, cb, on_compacting
+
+    @pytest.mark.asyncio
+    async def test_with_soft_a_rotation_reaches_a_task_review_tab(
+        self, state: DashboardState, monkeypatch
+    ) -> None:
+        """A task-review tab is named ``task-review-<token>`` and linked to the
+        ``taskrunner:`` key minted for it, which no routing of that key spells.
+        The seed probe lets it rotate, so with ``soft`` set the rotation's
+        waiting, cancelled and rotated notices, the context-bar reset and the
+        compacting state reach that tab, where every session notice for its key
+        lands (``_displaying_slot``)."""
+        from kiro_crew.dashboard.compaction_seed import supports_seed
+
+        key, slot, broadcast, cb, on_compacting = self._task_review_tab(state, monkeypatch, "soft")
+
+        assert supports_seed(state, key) is True
+        on_compacting(key, True)
+        await cb(key, 70.0, success=False, outcome="waiting_for_subagents", method="soft")
+        await cb(key, 70.0, success=False, outcome="cancelled", method="soft")
+        await cb(key, 70.0, success=True, outcome="recycled", method="soft")
+
+        assert slot._compacting is True
+        waiting, cancelled, rotated = [m["content"] for m in slot.messages[-3:]]
+        assert "waiting for its sub-agents to finish before it rotates (soft)" in waiting
+        assert "before it rotated the session (soft)" in cancelled
+        assert "Session rotated (soft)" in rotated
+        broadcast.assert_called_once_with(slot.key, {"slot": slot.key, "pct": 0.0, "reset": True})
+
+    @pytest.mark.asyncio
+    async def test_a_rotation_keeps_its_task_review_tab_when_native_is_set_while_it_runs(
+        self, state: DashboardState, monkeypatch
+    ) -> None:
+        """``soft`` rotated the session, but the method was set back to ``native``
+        before the rotation ended. The task-review tab still gets the rotated
+        notice and the context-bar reset, because the callback names the method
+        that ran."""
+        key, slot, broadcast, cb, on_compacting = self._task_review_tab(state, monkeypatch, "soft")
+
+        on_compacting(key, True)
+        state.sessions._cfg.session.compaction_method = "native"
+        await cb(key, 70.0, success=True, outcome="recycled", method="soft")
+        on_compacting(key, False)
+
+        assert "Session rotated (soft)" in slot.messages[-1]["content"]
+        assert slot._compacting is False
+        broadcast.assert_called_once_with(slot.key, {"slot": slot.key, "pct": 0.0, "reset": True})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["native", None])
+    async def test_with_native_a_task_review_tab_reads_as_main_does(
+        self, state: DashboardState, monkeypatch, method: str | None
+    ) -> None:
+        """No rotation method is set, so the task-review tab gets main's ``native``
+        notice, context-bar reset and compacting state, found the way main finds
+        it (``_displaying_slot``), although the routed slot key names no slot for
+        a ``taskrunner:`` chat key."""
+        from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+
+        key, slot, broadcast, cb, on_compacting = self._task_review_tab(state, monkeypatch, method)
+
+        assert state.get_slot(dashboard_slot_key(key)) is None
+        on_compacting(key, True)
+        await cb(key, 70.0, success=True)
+
+        assert slot._compacting is True
+        assert slot.messages[-1]["content"].startswith("\U0001f504 Auto-compacted at 70%")
+        broadcast.assert_called_once_with(slot.key, {"slot": slot.key, "pct": 0.0, "reset": True})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("changed_to", [None, "native"], ids=["same-method", "method-changed"])
+    async def test_a_native_fallback_clears_the_compacting_state_on_the_tab_it_marked(
+        self, state: DashboardState, monkeypatch, changed_to: str | None
+    ) -> None:
+        """``soft`` is set, but this compaction ran ``native`` (the rotation stepped
+        aside), so its notice is native's. The end clears the compacting state on
+        the task-review tab the start marked, also when ``session.compaction_method``
+        changed to ``native`` while the compaction ran."""
+        key, slot, _broadcast, cb, on_compacting = self._task_review_tab(state, monkeypatch, "soft")
+
+        on_compacting(key, True)
+        assert slot._compacting is True
+        await cb(key, 70.0, success=True, method="native")
+        if changed_to is not None:
+            state.sessions._cfg.session.compaction_method = changed_to
+        on_compacting(key, False)
+
+        assert slot._compacting is False
+        assert slot.messages[-1]["content"].startswith("\U0001f504 Auto-compacted at 70%")
+
+    @pytest.mark.asyncio
+    async def test_a_rotation_waiting_for_sub_agents_is_not_called_a_failure(
+        self, state: DashboardState
+    ) -> None:
+        """A rotation holds for sub-agents that share the process, as a failed
+        compaction's restart does, but nothing failed: its notice names the
+        rotation and has none of the failure wording."""
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        await cb(
+            "dashboard:chat-1",
+            70.0,
+            success=False,
+            outcome="waiting_for_subagents",
+            method="soft",
+        )
+        await cb(
+            "dashboard:chat-1",
+            70.0,
+            success=False,
+            outcome="waiting_for_subagents",
+            method="native",
+        )
+
+        rotation, restart = [m["content"] for m in slot.messages[-2:]]
+        assert "rotates (soft)" in rotation and "waiting for its sub-agents" in rotation
+        assert "failed" not in rotation
+        assert restart.startswith("⏸ Context reached 70%."), "the restart line is unchanged"
+
+    @pytest.mark.asyncio
+    async def test_a_stop_during_a_rotation_names_the_rotation_not_a_summary(
+        self, state: DashboardState
+    ) -> None:
+        """A forced Stop during a rotation's sub-agent wait settles cancelled. A
+        rotation condenses nothing, so its notice names the rotation and carries
+        the rotation marker; the native cancelled notice is unchanged."""
+        from kiro_crew.session_compaction_methods import ROTATION_NOTICE_META_KEY
+
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        await cb("dashboard:chat-1", 70.0, success=False, outcome="cancelled", method="soft")
+        await cb("dashboard:chat-1", 70.0, success=False, outcome="cancelled", method="native")
+
+        rotation, native = slot.messages[-2:]
+        assert rotation["content"] == (
+            "Stopped: Your forced Stop ended the compaction at 70% before it rotated the "
+            "session (soft), so the session was restarted. The conversation above is still "
+            "here, and the agent's next reply starts from a recent excerpt of it rather than "
+            "the whole thing."
+        )
+        assert "condensing" not in rotation["content"]
+        assert rotation["meta"][ROTATION_NOTICE_META_KEY] == "soft"
+        assert native["content"] == (
+            "⏹ Your forced Stop ended the compaction (condensing the conversation to free "
+            "space) that started at 70% of the context limit, so the session was restarted. "
+            "The conversation above is still here, and the agent's next reply starts from a "
+            "recent excerpt of it rather than the whole thing."
+        )
+        assert ROTATION_NOTICE_META_KEY not in native.get("meta", {})
+
+    @pytest.mark.asyncio
     async def test_callback_rounds_pct_in_notice(self, state: DashboardState) -> None:
         """`{pct:.0f}` format keeps the notice terse — 91.7 renders as 92."""
         state.get_or_create_slot("chat-1")
@@ -911,6 +1268,40 @@ class TestCompactCallbackWiring:
 
         added = state.get_slot("chat-1").messages[-1]
         assert "92%" in added["content"]
+
+    @pytest.mark.asyncio
+    async def test_an_idle_failure_claims_no_excerpt(self, state: DashboardState) -> None:
+        """An idle compaction that failed or reported nothing kept the session as it was."""
+        from kiro_crew.dashboard.state_parts.session_events import (
+            _AUTO_COMPACT_FAILED_NOTICE,
+            _AUTO_COMPACT_IDLE_FAILED_NOTICE,
+            _AUTO_RECYCLE_NOTICE,
+            _RESTART_MEMORY_TAIL,
+        )
+        from kiro_crew.session_compaction import (
+            COMPACT_OUTCOME_COMPACTED_IDLE,
+            COMPACT_OUTCOME_RECYCLED,
+        )
+
+        slot = state.get_or_create_slot("chat-1")
+        cb = self._captured_callback(state)
+
+        await cb(
+            "dashboard:chat-1",
+            60.0,
+            success=False,
+            outcome=COMPACT_OUTCOME_COMPACTED_IDLE,
+        )
+        failed = slot.messages[-1]["content"]
+        assert failed == _AUTO_COMPACT_IDLE_FAILED_NOTICE.format(pct=60)
+        assert failed != _AUTO_COMPACT_FAILED_NOTICE.format(pct=60)
+        assert _RESTART_MEMORY_TAIL not in failed
+        assert "excerpt" not in failed
+        assert "nothing was changed" in failed
+
+        # The threshold path's recycle keeps its own notice and the excerpt tail.
+        await cb("dashboard:chat-1", 85.0, success=True, outcome=COMPACT_OUTCOME_RECYCLED)
+        assert slot.messages[-1]["content"] == _AUTO_RECYCLE_NOTICE.format(pct=85)
 
     @pytest.mark.asyncio
     async def test_callback_broadcasts_context_usage_reset(self, state: DashboardState) -> None:
@@ -928,6 +1319,46 @@ class TestCompactCallbackWiring:
         # reset lets the frontend drop its stored token counts too — they
         # describe the pre-compaction transcript.
         assert context[0]["data"] == {"slot": "chat-1", "pct": 0.0, "reset": True}
+
+    @pytest.mark.asyncio
+    async def test_an_idle_failure_keeps_the_context_reading(self, state: DashboardState) -> None:
+        """A kept session's usage did not drop, so only real compactions reset the meter."""
+        from kiro_crew.session_compaction import (
+            COMPACT_OUTCOME_COMPACTED,
+            COMPACT_OUTCOME_COMPACTED_IDLE,
+        )
+
+        ws = MagicMock(closed=False)
+        ws.send_str = AsyncMock()
+        state.register_ws(ws)
+        state.get_or_create_slot("chat-1")
+        state.broadcast_context_usage("chat-1", {"slot": "chat-1", "pct": 61.0})
+        stored = dict(state._context_snapshots["chat-1"])
+        ws.send_str.reset_mock()
+        cb = self._captured_callback(state)
+
+        def resets() -> list[dict]:
+            payloads = [json.loads(c.args[0]) for c in ws.send_str.call_args_list]
+            return [
+                p["data"]
+                for p in payloads
+                if p.get("type") == "context_usage" and p["data"].get("reset")
+            ]
+
+        await cb(
+            "dashboard:chat-1",
+            61.0,
+            success=False,
+            outcome=COMPACT_OUTCOME_COMPACTED_IDLE,
+        )
+        assert resets() == []
+        assert state._context_snapshots["chat-1"] == stored
+
+        await cb("dashboard:chat-1", 61.0, success=True, outcome=COMPACT_OUTCOME_COMPACTED_IDLE)
+        assert resets() == [{"slot": "chat-1", "pct": 0.0, "reset": True}]
+
+        await cb("dashboard:chat-1", 92.0, success=True, outcome=COMPACT_OUTCOME_COMPACTED)
+        assert len(resets()) == 2
 
     @pytest.mark.asyncio
     async def test_callback_broadcast_runs_even_if_append_fails(
@@ -1061,7 +1492,9 @@ class TestOwnerSourceStatusTransport:
         # would otherwise receive credential-backed chip status). The enriched
         # list is carried separately in `_slots_list_ws` for the WS path only.
         sse_note = sse_queue.get_nowait()
-        assert "ci" not in str(sse_note["_slots_list"])
+        assert all(
+            "ci" not in link for row in sse_note["_slots_list"] for link in row["source_links"]
+        )
         assert "state" not in sse_note["_slots_list"][0]["source_links"][0]
         # The enriched WS-only list DOES carry status (delivered to WS
         # dashboard-user sockets, re-filtered for app tokens in
@@ -1099,13 +1532,8 @@ class TestOwnerSourceStatusTransport:
     ) -> None:
         """The three audience frames come from ONE ``to_dict`` per slot.
 
-        Serializing the list once per audience re-ran the projection body
-        (markdown strip, credential redaction, options parse) three times per
-        slot on the event loop -- ~600 ms per broadcast on a real sidebar, which the adaptive
-        concurrency controller read as ``loop_lag`` pressure and cut the subagent
-        cap to its floor on an idle host. Pin the single pass, and pin that the
-        derived views are byte-for-byte what a full per-audience pass yields, so
-        the optimization can never ship a view that a full pass would not.
+        A pass per audience costs ~600 ms on the event loop for a real sidebar, read as
+        ``loop_lag`` pressure. The derived views must equal a full per-audience pass.
         """
         from kiro_crew.dashboard.state import _ChatSlot
 
@@ -1200,12 +1628,8 @@ class TestOwnerSourceStatusTransport:
     ) -> None:
         """The `slots` exclusion must not silence an owner socket generally.
 
-        The generic fan-out skips owner sockets for `slots` alone, because that is
-        the one message type they receive twice. Every other type has no
-        owner-specific frame to fall back on, so a skip that keyed on the socket
-        rather than on the message type would drop it entirely — an owner window
-        that stops seeing refreshes, with nothing raised anywhere. This is the
-        control for that: it fails if the exclusion is ever widened.
+        Owner sockets get `slots` twice, so only that type is skipped. Other types have
+        no owner-specific frame, so a skip keyed on the socket would drop them silently.
         """
         sent: list[tuple[object, dict]] = []
         monkeypatch.setattr(
@@ -1306,6 +1730,7 @@ class TestOwnerSourceStatusTransport:
         # frame field must be JSON-serializable — a bare MagicMock return
         # value does not slip through a fake send_json unserialized.
         state.folders_generation.return_value = 7
+        state.tags_generation.return_value = 7
 
         class Request(dict):
             def __init__(self) -> None:
@@ -1353,13 +1778,24 @@ class TestOwnerSourceStatusTransport:
         refresh = MagicMock()
         vis_refresh = MagicMock()
         monkeypatch.setattr(dashboard_ws, "_check_ws_origin", lambda request: None)
-        monkeypatch.setattr(dashboard_ws.web, "WebSocketResponse", lambda **kwargs: fake_ws)
+        monkeypatch.setattr(dashboard_ws, "LagTolerantWebSocketResponse", lambda **kwargs: fake_ws)
         monkeypatch.setattr(source_providers, "schedule_check_refresh", refresh)
         monkeypatch.setattr(source_providers, "schedule_visibility_refresh", vis_refresh)
 
         result = await dashboard_ws.api_ws(Request())  # type: ignore[arg-type]
         await asyncio.sleep(0)
 
+        if not owner_request and not claims.get("app"):
+            # A dashboard session that is neither the owner nor a teammate is
+            # refused before the upgrade: no socket, no frame, and no provider
+            # work, since both refreshes run the operator's credentials.
+            assert result is not fake_ws
+            assert result.status == 403
+            assert json.loads(result.body)["code"] == "owner_only"
+            state.register_ws.assert_not_called()
+            refresh.assert_not_called()
+            vis_refresh.assert_not_called()
+            return
         assert result is fake_ws
         state.register_ws.assert_called_once_with(fake_ws, owner=owner_request)
         initial_frame = fake_ws.sent[0]
@@ -1368,7 +1804,11 @@ class TestOwnerSourceStatusTransport:
             assert initial_slots[0]["source_links"][0]["ci"] == "passed"
             refresh.assert_called_once_with([source_url], state.push_slots_update)
             vis_refresh.assert_called_once_with([source_url], state.push_slots_update)
-        elif claims.get("app"):
+            # The connect-time frame is what populates the sidebar on a cold
+            # load, so a dashboard user MUST receive the folder tree here — this
+            # is the frame that fixes the first-paint flicker.
+            assert initial_frame["folders"] == [{"id": "f1", "name": "Work", "order": 0}]
+        else:
             # App token: the per-app WS scope gate filters the initial push, so
             # an app that declared no slots:* scope sees no slots at all — a
             # stronger guarantee than merely withholding check status. No
@@ -1378,22 +1818,6 @@ class TestOwnerSourceStatusTransport:
             vis_refresh.assert_not_called()
             # Folders never ride an app-token frame (apps don't render the tree).
             assert "folders" not in initial_frame
-        else:
-            # Non-owner dashboard user: connect frame carries NO status (this
-            # test seeds no visibility, so the public gate fails closed), and the
-            # connection MUST drive NEITHER refresh — both the status read and
-            # the visibility probe run the operator's credentials, so only the
-            # owner's connection may trigger them. A non-owner
-            # renders the owner-populated caches read-only; it spawns no provider
-            # work of its own.
-            assert "ci" not in str(initial_slots)
-            assert "state" not in initial_slots[0]["source_links"][0]
-            refresh.assert_not_called()
-            vis_refresh.assert_not_called()
-            # The connect-time frame is what populates the sidebar on a cold
-            # load, so a dashboard user MUST receive the folder tree here — this
-            # is the frame that fixes the first-paint flicker.
-            assert initial_frame["folders"] == [{"id": "f1", "name": "Work", "order": 0}]
         state.unregister_ws.assert_called_once_with(fake_ws)
 
     @pytest.mark.asyncio
@@ -1401,8 +1825,8 @@ class TestOwnerSourceStatusTransport:
         """A non-owner dashboard connection drives NEITHER a status refresh NOR
         a visibility probe, even when a confirmed-public repo is present — both
         run the operator's credentials, so only the owner's connection may
-        trigger them. The non-owner renders the owner-populated
-        caches read-only."""
+        trigger them. A session that is neither the owner nor a teammate is
+        refused before the upgrade, so it never reaches either."""
         from kiro_crew.dashboard import ws as dashboard_ws
         from kiro_crew.dashboard import ws_event_scope
         from kiro_crew.dashboard.handlers import source_providers
@@ -1475,14 +1899,15 @@ class TestOwnerSourceStatusTransport:
         refresh = MagicMock()
         vis_refresh = MagicMock()
         monkeypatch.setattr(dashboard_ws, "_check_ws_origin", lambda request: None)
-        monkeypatch.setattr(dashboard_ws.web, "WebSocketResponse", lambda **kwargs: fake_ws)
+        monkeypatch.setattr(dashboard_ws, "LagTolerantWebSocketResponse", lambda **kwargs: fake_ws)
         monkeypatch.setattr(source_providers, "schedule_check_refresh", refresh)
         monkeypatch.setattr(source_providers, "schedule_visibility_refresh", vis_refresh)
 
         result = await dashboard_ws.api_ws(Request())  # type: ignore[arg-type]
         await asyncio.sleep(0)
 
-        assert result is fake_ws
+        assert result is not fake_ws and result.status == 403
+        state.register_ws.assert_not_called()
         # Owner-only model: a non-owner triggers NO provider work at all — not a
         # status refresh and not a visibility probe — regardless of whether a
         # repo would read public. The owner's connection populates the caches.

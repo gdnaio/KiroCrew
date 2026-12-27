@@ -15,6 +15,7 @@ from knowledge_helpers import store_fixture  # noqa: F401
 
 from kiro_crew.knowledge.retrieval import HybridRetriever
 from kiro_crew.knowledge.store import KnowledgeStore
+from kiro_crew.testing.wait import default_timeout
 
 
 class TestCjkKeywordRecall:
@@ -91,21 +92,23 @@ class TestCjkKeywordRecall:
         store.add_item(self.LEAK, "plain ascii body", "note")
         assert self._titles(store.search_items_fts(self.LEAK)) == [self.LEAK]
 
-    def test_cjk_tags_are_stored_ascii_escaped(self, store):
-        """Known limitation, out of this fix's reach: the tags COLUMN is escaped.
-
-        ``add_item`` persists tags with ``json.dumps`` at its default
-        ``ensure_ascii=True``, so a CJK tag is stored with its characters
-        backslash-escaped and the index receives the terms ``u6a21``/``u578b``.
-        No query-side change can reach a CJK tag, because the CJK never arrives
-        in the column. Pinned here so the boundary of this fix is explicit and a
-        later change to the column encoding has a test that must be updated
-        deliberately.
-        """
+    def test_cjk_tag_added_as_a_list_is_found_by_search(self, store):
+        """``add_item`` stores tags as UTF-8 JSON, not ``\\uXXXX`` escapes,
+        so the index holds the tag's own characters."""
         store.add_item("tagged", "plain ascii body", "note", tags=[self.MODEL])
         stored = store.db.execute("SELECT tags FROM items").fetchone()[0]
-        assert "\\u6a21" in stored
-        assert store.search_items_fts(self.MODEL) == []
+        assert "\\u" not in stored
+        assert self._titles(store.search_items_fts(self.MODEL)) == ["tagged"]
+
+    @pytest.mark.parametrize("tag", ["\u8bbe\u8ba1", "caf\u00e9"])
+    def test_non_ascii_tag_saved_as_a_list_is_found_by_search(self, store, tag):
+        """The detail view saves tags as a list through ``update_item``; a
+        non-ASCII tag must be found by keyword search afterwards."""
+        item_id = store.add_item("tagged", "plain ascii body", "note")
+        store.update_item(item_id, tags=[tag, "plain"])
+        stored = store.db.execute("SELECT tags FROM items").fetchone()[0]
+        assert "\\u" not in stored
+        assert self._titles(store.search_items_fts(tag)) == ["tagged"]
 
     def test_retriever_keyword_leg_finds_spaceless_cjk_query(self, store):
         """The hybrid path with no embedder, so only the keyword leg can answer."""
@@ -167,12 +170,9 @@ class TestCjkKeywordRecall:
     def test_migrating_reader_and_concurrent_writer_do_not_deadlock(self, tmp_path):
         """A rebuild must not deadlock against a writer that owns SQLite's lock.
 
-        The inversion this guards: the rebuilding reader holds a Python lock and
-        then wants SQLite's writer lock, while a writer already owns SQLite's and
-        wants the Python one. Neither can proceed, so both sit until
-        busy_timeout (10s) and the event-loop writer returns 500. The fix is that
-        the FTS write path takes no Python lock at all -- writes are serialized
-        by SQLite, which is also the only thing that works across processes.
+        A Python lock held while waiting for SQLite's writer lock would invert against
+        a writer holding SQLite's lock, so the FTS write path takes no Python lock:
+        SQLite serializes writes, also across processes.
         """
         path = str(tmp_path / "deadlock.db")
         first = KnowledgeStore(path)
@@ -230,25 +230,14 @@ class TestCjkKeywordRecall:
     def test_a_failed_migration_degrades_instead_of_faulting(self, store, monkeypatch):
         """A migration that cannot take the writer lock must not fault the read.
 
-        The rebuild opens BEGIN IMMEDIATE, so a concurrent long import can hold
-        the lock past busy_timeout and make it raise OperationalError. Every
-        caller is a reader, and a reader's own query already degrades on that
-        error, so letting it escape from the migration turns a transient lock
-        into an HTTP 500 -- and the dashboard's entity lookup runs its query
-        with no guard at all, so there it surfaces directly.
+        The rebuild opens BEGIN IMMEDIATE, so a long import can make it raise
+        OperationalError; escaping the migration would turn a transient lock into an
+        HTTP 500. The failure is injected, not produced by a second connection, to
+        avoid cross-connection timing.
 
-        The failure is injected on the instance rather than produced with a real
-        second connection: the contract under test is which exceptions cross the
-        migration boundary, and a real lock drags in cross-connection timing
-        that has nothing to do with it.
-
-        The raised class is read from the *method's own* ``__globals__`` rather
-        than from any import: ``except sqlite3.OperationalError`` resolves the
-        ``sqlite3`` name in the defining module's namespace, and that module
-        prefers ``pysqlite3`` with a standard-library fallback, so the class the
-        catch will compare against is whatever THAT namespace holds. Re-importing
-        the module by name can hand back a different object, and then the
-        injected error misses the catch and the test fails on import order.
+        The class comes from the method's own ``__globals__``: the module prefers
+        ``pysqlite3`` with a stdlib fallback, and a re-import can return a different
+        class that misses the catch.
         """
         catches = KnowledgeStore.ensure_fts_index_current.__globals__["sqlite3"]
 
@@ -462,10 +451,10 @@ class TestCjkKeywordRecall:
         finally:
             store.close()
 
-    def test_migration_declares_segmented_before_reinserting(self, tmp_path):
+    def test_migration_reinserts_segmented_terms(self, tmp_path):
         """The rebuild writes through _fts_index while user_version is still old.
 
-        If the declaration were flipped only after the commit, the rebuild would
+        Without segmented=True on those writes, the rebuild would
         re-insert RAW terms and the migration would be a no-op that still bumped
         the marker -- leaving CJK permanently unsearchable on every upgraded
         database, with nothing to retry it.
@@ -545,8 +534,8 @@ class TestCjkKeywordRecall:
             for t in threads:
                 t.start()
             for t in threads:
-                # flake-ok: joins four threads that each run one bounded search; moved verbatim, tracked for a de-flake pass
-                t.join()
+                t.join(timeout=default_timeout())
+                assert not t.is_alive(), "a concurrent reader did not finish"
             assert len(calls) == 1, f"rebuilt {len(calls)} times, expected once"
             assert all(self._titles(r) == ["run"] for r in results)
         finally:
@@ -654,6 +643,57 @@ class TestCjkFts5Primitives:
         from kiro_crew._sqlite_compat import fts5_cjk_match_groups
 
         assert fts5_cjk_match_groups('a" OR body:*') == ['"a"""', '"OR"', '"body:*"']
+
+    @pytest.mark.parametrize("name", ["fts5_quote_tokens", "fts5_cjk_match_groups"])
+    def test_a_nul_or_lone_surrogate_does_not_fail_the_query(self, name):
+        from kiro_crew import _sqlite_compat
+
+        words = getattr(_sqlite_compat, name)
+        db = _sqlite_compat.sqlite3.connect(":memory:")
+        try:
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+            db.execute("INSERT INTO docs (body) VALUES ('alpha beta gamma')")
+
+            def hits(query: str) -> int:
+                match = " OR ".join(words(query))
+                return len(
+                    db.execute("SELECT rowid FROM docs WHERE docs MATCH ?", (match,)).fetchall()
+                )
+
+            for query in ["alpha", "alpha\0", "\0alpha", "al\0pha", "\0 alpha", "alpha \ud800"]:
+                assert hits(query) == 1, ascii(query)
+            assert hits("al\ud800pha") == 0  # a gap between two words, not a join
+        finally:
+            db.close()
+        assert words("\0") == words(" \0 \0") == []
+
+    def test_the_memory_and_member_readers_search_past_a_nul(self, tmp_path):
+        from kiro_crew.memory import MemoryStore
+        from kiro_crew.vector_memory import VectorMemoryStore
+
+        memory = MemoryStore(workspace=tmp_path / "ws", index_db=tmp_path / "idx.db")
+        memory.init()
+        memory.write_preferences("# Preferences\n\nalpha beta gamma\n")
+        member = VectorMemoryStore(tmp_path / "member" / "memory.db")
+        try:
+            member._memory_version = 2
+            member.init()
+            member.db.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(path UNINDEXED, content)"
+            )
+            member.db.execute("INSERT INTO memory_fts VALUES ('p1', 'alpha beta gamma')")
+            member.db.commit()
+            for query, found in [("alpha\0", 1), ("\0", 0), ("alpha \ud800", 1)]:
+                assert len(memory.search(query, strict=True)) == found, ascii(query)
+                assert len(member.search_memory(query)) == found, ascii(query)
+        finally:
+            member.close()
+
+    def test_knowledge_search_searches_past_a_nul(self, store):
+        store.add_item("title", "alpha beta gamma", "document")
+        retriever = HybridRetriever(store, None)
+        assert len(retriever.search("alpha\0")) == 1
+        assert retriever.search("\0") == []
 
     def test_hangul_is_not_segmented(self):
         """Modern Korean is space-separated, so it needs no character gate."""

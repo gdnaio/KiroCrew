@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import logging
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,9 +30,8 @@ def _no_reclaim() -> AsyncMock:
     """
     return AsyncMock(return_value="no_holder")
 
-# ---------------------------------------------------------------------------
+
 # Helpers for mock-based tests
-# ---------------------------------------------------------------------------
 
 
 def _make_site() -> AsyncMock:
@@ -49,22 +49,50 @@ def _eaddrinuse() -> OSError:
     return exc
 
 
-# ---------------------------------------------------------------------------
+class _PortRecordingSite(web.TCPSite):
+    """A real ``TCPSite`` that keeps the kernel-chosen port once it binds.
+
+    The port is read at bind time, so a later listener release cannot hide it.
+    """
+
+    bound_port = 0
+
+    async def start(self) -> None:
+        await super().start()
+        server = self._server
+        assert server is not None
+        self.bound_port = server.sockets[0].getsockname()[1]
+
+
 # Mock-based bookkeeping tests (kept from revision 1)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_start_site_succeeds_immediately() -> None:
-    """Happy path: site.start() works on the first attempt."""
-    site = _make_site()
-    await _start_site(site, 7777, retries=5, delay=0.01)
-    site.start.assert_awaited_once()
-    site.stop.assert_not_awaited()
+    """Happy path: a free port binds on the first attempt and serves."""
+    app = web.Application()
+    app.router.add_get("/", lambda _: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    # Port 0 lets the kernel pick the port at bind time, so no other process
+    # can take it between choosing and binding.
+    site = _PortRecordingSite(runner, "127.0.0.1", 0)
+    reclaim = AsyncMock()
+    try:
+        await _start_site(site, 0, retries=5, delay=0.01, reclaim=reclaim)
+        port = site.bound_port
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"http://127.0.0.1:{port}/") as resp:
+                assert (resp.status, await resp.text()) == (200, "ok")
+        assert len(runner.sites) == 1
+    finally:
+        await runner.cleanup()
+    reclaim.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_start_site_retries_then_succeeds() -> None:
+async def test_start_site_retries_then_succeeds(caplog) -> None:
     """Port busy for 3 attempts, then succeeds on the 4th."""
     site = _make_site()
     site.start.side_effect = [
@@ -73,9 +101,17 @@ async def test_start_site_retries_then_succeeds() -> None:
         _eaddrinuse(),
         None,  # succeeds on 4th attempt
     ]
-    with patch("kiro_crew.dashboard.server.asyncio.sleep", new_callable=AsyncMock):
+    server_log = "kiro_crew.dashboard.server"
+    with (
+        patch("kiro_crew.dashboard.server.asyncio.sleep", new_callable=AsyncMock),
+        caplog.at_level(logging.INFO, logger=server_log),
+    ):
         await _start_site(site, 7777, retries=5, delay=0.01, reclaim=_no_reclaim())
 
+    # One waiting notice for the whole busy spell, and no give-up error.
+    assert [r.getMessage() for r in caplog.records if r.name == server_log] == [
+        "Port 7777 in use — waiting up to 0s for the previous gateway to release it…"
+    ]
     assert site.start.await_count == 4
     # The partially-started site is released listener-only once per failure:
     # its LISTEN socket is closed and it is unregistered, without TCPSite.stop()
@@ -115,6 +151,88 @@ async def test_start_site_reraises_non_eaddrinuse() -> None:
     assert exc_info.value.errno == errno.EACCES
     site.start.assert_awaited_once()
     site.stop.assert_not_awaited()
+
+
+def _windows_port_refusal() -> PermissionError:
+    """The bind error Windows raises for a port it refuses: errno 13, WinError 10013.
+
+    Built by hand so the test runs on every platform, since ``OSError`` fills
+    ``winerror`` only on Windows.
+    """
+    exc = PermissionError(errno.EACCES, "access forbidden")
+    exc.winerror = 10013
+    return exc
+
+
+def _assert_one_refusal_message(caplog: pytest.LogCaptureFixture, port: int) -> None:
+    """One error names the port, says Windows refused it, and gives netsh for both
+    address families, a port outside the listed ranges and ``--port auto``."""
+    errors = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _SERVER_LOG and r.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert f"Port {port} was refused by Windows (WinError 10013" in errors[0]
+    # Windows keeps IPv4 and IPv6 exclusions apart, and a bind to ::1 meets the IPv6
+    # ones: both lists, or the user may pick a port inside the range that refused it.
+    assert "netsh interface ipv4 show excludedportrange protocol=tcp" in errors[0]
+    assert "netsh interface ipv6 show excludedportrange protocol=tcp" in errors[0]
+    assert "on a port outside every listed range: --port <port>" in errors[0]
+    assert "KIROCREW_PORT=<port>" in errors[0]
+    assert "--port auto" in errors[0]
+    # A whole command would drop the options of the start that failed, such as --headless.
+    assert "the same command again, with its other options" in errors[0]
+    assert "kirocrew gateway" not in errors[0]
+    # Windows excludes contiguous ranges, so the neighbour of a refused port is most
+    # often refused too: the message must not send the user there.
+    for neighbour in (port - 1, port + 1):
+        assert f"--port {neighbour}" not in errors[0]
+        assert f"KIROCREW_PORT={neighbour}" not in errors[0]
+    assert "kirocrew stop" not in errors[0]
+    # A refusal is not a busy port: no "waiting" notice.
+    assert not [r for r in caplog.records if r.name == _SERVER_LOG and r.levelno == logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_reserve_port_windows_refusal_gives_up_at_once_with_a_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A port Windows refuses ends the start with a message, no reclaim and no retry."""
+    from kiro_crew.dashboard.server import _reserve_dashboard_port
+
+    refusal = _windows_port_refusal()
+    reclaim = AsyncMock(return_value="no_holder")
+    with (
+        patch("kiro_crew.dashboard.server._bind_once", side_effect=refusal) as bind,
+        caplog.at_level(logging.INFO, logger=_SERVER_LOG),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await _reserve_dashboard_port("127.0.0.1", 50000, retries=3, delay=0, reclaim=reclaim)
+
+    assert exc_info.value.code == 1
+    assert exc_info.value.__cause__ is refusal
+    # One bind and no probe: a retry would bind again.
+    assert bind.call_count == 1
+    reclaim.assert_not_awaited()
+    _assert_one_refusal_message(caplog, 50000)
+
+
+@pytest.mark.asyncio
+async def test_reserve_port_reraises_a_posix_eacces() -> None:
+    """An EACCES with no WinError (a privileged POSIX port) still re-raises as it is."""
+    from kiro_crew.dashboard.server import _reserve_dashboard_port
+
+    denied = PermissionError(errno.EACCES, "Permission denied")
+    reclaim = AsyncMock(return_value="no_holder")
+    with (
+        patch("kiro_crew.dashboard.server._bind_once", side_effect=denied),
+        pytest.raises(PermissionError) as exc_info,
+    ):
+        await _reserve_dashboard_port("127.0.0.1", 80, retries=3, delay=0, reclaim=reclaim)
+
+    assert exc_info.value is denied
+    reclaim.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -195,17 +313,93 @@ async def test_start_site_healthy_peer_skips_waiting_message() -> None:
     assert "waiting" not in warnings.lower()
 
 
-# ---------------------------------------------------------------------------
+_SERVER_LOG = "kiro_crew.dashboard.server"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "says", "suggests_stop"),
+    [
+        # Another program holds the port: never send the user to stop a gateway
+        # that does not exist.
+        ("foreign_holder", "held by another program, not a Kiro Crew gateway", False),
+        ("healthy_peer", "another Kiro Crew gateway holds it", True),
+        ("booting_peer", "another Kiro Crew gateway holds it", True),
+        ("reclaim_failed", "another Kiro Crew gateway holds it", True),
+        # lsof missing (stock containers): the holder is unknown, so both remedies.
+        ("unavailable", "held by another program or another Kiro Crew gateway", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_start_site_give_up_message_follows_the_holder(
+    caplog: pytest.LogCaptureFixture, outcome: str, says: str, suggests_stop: bool
+) -> None:
+    """The final error names what holds the port and always offers --port."""
+    site = _make_site()
+    site.start.side_effect = _eaddrinuse()
+    reclaim = AsyncMock(return_value=outcome)
+
+    with (
+        caplog.at_level(logging.INFO, logger=_SERVER_LOG),
+        pytest.raises(SystemExit),
+    ):
+        await _start_site(site, 5476, retries=2, delay=0, reclaim=reclaim)
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert says in errors[0]
+    assert "kirocrew gateway --port 5477" in errors[0]
+    assert "KIROCREW_PORT=5477" in errors[0]
+    assert "systemctl" not in errors[0]
+    assert ("kirocrew stop" in errors[0]) is suggests_stop
+    if outcome == "unavailable":
+        waits = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert waits == [
+            "Port 5476 in use by an unidentified process — waiting up to 0s in case it is released…"
+        ]
+
+
+@pytest.mark.asyncio
+async def test_reserve_port_give_up_message_names_a_foreign_holder(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reservation path gives the same holder-aware message as _start_site."""
+    from kiro_crew.dashboard.server import _reserve_dashboard_port
+
+    with (
+        patch("kiro_crew.dashboard.server._bind_once", side_effect=_eaddrinuse()),
+        caplog.at_level(logging.INFO, logger=_SERVER_LOG),
+        pytest.raises(SystemExit),
+    ):
+        await _reserve_dashboard_port(
+            "127.0.0.1",
+            65535,
+            retries=2,
+            delay=0,
+            reclaim=AsyncMock(return_value="foreign_holder"),
+        )
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "held by another program, not a Kiro Crew gateway" in errors[0]
+    # The top port has no +1, so the suggestion steps down instead.
+    assert "kirocrew gateway --port 65534" in errors[0]
+    assert "kirocrew stop" not in errors[0]
+
+
 # REAL aiohttp integration test (revision 2) — no mocks, real bind
-# ---------------------------------------------------------------------------
 
 
-def _find_free_port() -> int:
-    """Discover an ephemeral port that is currently free."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _occupy_free_port() -> tuple[socket.socket, int]:
+    """Bind a listening socket to a kernel-chosen port and return it with the port.
+
+    Binding port 0 directly leaves no gap in which another process could take
+    the port before the test holds it.
+    """
+    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    occupier.bind(("127.0.0.1", 0))
+    occupier.listen(1)
+    return occupier, occupier.getsockname()[1]
 
 
 @pytest.mark.asyncio
@@ -215,13 +409,7 @@ async def test_start_site_real_bind_retry() -> None:
     This is the test that would have caught revision 1's bug — it uses real
     aiohttp objects and actually binds to the network.
     """
-    port = _find_free_port()
-
-    # Occupy the port with a plain TCP socket.
-    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    occupier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    occupier.bind(("127.0.0.1", port))
-    occupier.listen(1)
+    occupier, port = _occupy_free_port()
 
     # Build a real aiohttp app + runner + site.
     app = web.Application()
@@ -255,9 +443,7 @@ async def test_start_site_real_bind_retry() -> None:
             pass
 
 
-# ---------------------------------------------------------------------------
 # Regression test: prove naive retry WITHOUT stop() raises RuntimeError
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -266,18 +452,10 @@ async def test_boot_retry_releases_the_listener_without_shutting_the_app_down(
 ) -> None:
     """The EADDRINUSE retry frees the port listener-only, never via ``TCPSite.stop``.
 
-    ``stop()`` is not a listener-only operation across the declared
-    ``aiohttp>=3.9,<4`` range: on 3.9/3.10 it also runs the application's
-    ``on_shutdown`` signals and waits on the runner's shutdown timeout. Running
-    those at boot tears down an application that has not started serving yet,
-    so the retry releases the LISTEN socket and unregisters the site itself.
+    On aiohttp 3.9/3.10 ``stop()`` also runs ``on_shutdown`` signals, which would tear
+    down an app that has not started serving.
     """
-    port = _find_free_port()
-
-    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    occupier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    occupier.bind(("127.0.0.1", port))
-    occupier.listen(1)
+    occupier, port = _occupy_free_port()
 
     fired: list[str] = []
 
@@ -297,17 +475,17 @@ async def test_boot_retry_releases_the_listener_without_shutting_the_app_down(
     loop = asyncio.get_running_loop()
     loop.call_later(0.4, occupier.close)
 
-    monkeypatch.setattr(web.TCPSite, "stop", _forbidden_stop, raising=False)
     try:
-        await _start_site(site, port, retries=40, delay=0.1, reclaim=_no_reclaim())
-        assert len(runner.sites) == 1
-        assert fired == []
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"http://127.0.0.1:{port}/") as resp:
-                assert resp.status == 200
+        with monkeypatch.context() as mp:
+            mp.setattr(web.TCPSite, "stop", _forbidden_stop, raising=False)
+            await _start_site(site, port, retries=40, delay=0.1, reclaim=_no_reclaim())
+            assert len(runner.sites) == 1
+            assert fired == []
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"http://127.0.0.1:{port}/") as resp:
+                    assert resp.status == 200
     finally:
         # Undone before cleanup: runner.cleanup() legitimately stops the sites.
-        monkeypatch.undo()
         await runner.cleanup()
         try:
             occupier.close()
@@ -322,13 +500,7 @@ async def test_naive_retry_without_stop_raises_runtime_error() -> None:
 
     This locks in the failure mode that revision 1 missed.
     """
-    port = _find_free_port()
-
-    # Occupy the port.
-    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    occupier.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    occupier.bind(("127.0.0.1", port))
-    occupier.listen(1)
+    occupier, port = _occupy_free_port()
 
     app = web.Application()
     app.router.add_get("/", lambda _: web.Response(text="ok"))

@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 
-const HARNESS_GATEWAY = !!process.env.KIROCREW_E2E_EPHEMERAL
+// Only the literal opt-in, as auth.setup.ts reads it: this branch writes the config.
+const HARNESS_GATEWAY = process.env.KIROCREW_E2E_EPHEMERAL === '1'
 
 /** Seed a planned run via from-chat API (does NOT execute). Returns task_id. */
 async function seedPlannedRun(
@@ -32,6 +33,26 @@ async function deleteRun(request: import('@playwright/test').APIRequestContext, 
 }
 
 test.describe('Projects (Task Runner) Page', () => {
+  // A new install starts with Task Runner off, and an off switch refuses every
+  // start. On the disposable harness gateway, turn it on for these specs (left on:
+  // workers run in parallel, and a restore in one would refuse another's starts).
+  // On any other gateway the owner's setting is left as it is, and the specs skip
+  // while it is off.
+  test.beforeAll(async ({ request }) => {
+    if (HARNESS_GATEWAY) {
+      const res = await request.patch('/api/config/kirocrew', {
+        data: { path: 'taskrunner.enabled', value: true },
+      })
+      expect(res.ok()).toBeTruthy()
+      return
+    }
+    const cfg = await request.get('/api/config/kirocrew')
+    // A failed read (no session, a 403) fails here; only a read that says off skips.
+    expect(cfg.ok(), `GET /api/config/kirocrew returned ${cfg.status()}`).toBeTruthy()
+    const on = (await cfg.json())?.taskrunner?.enabled === true
+    test.skip(!on, 'Task Runner is turned off on this gateway')
+  })
+
   test('renders the full-bleed workspace shell, not a page header', async ({ page }) => {
     // The page was brought in line with the other builtin app pages (Issue Radar
     // as the reference): full-bleed, with the app identity in the run rail rather
@@ -52,9 +73,9 @@ test.describe('Projects (Task Runner) Page', () => {
     await expect(page.getByText('Task Runner').first()).toBeVisible({ timeout: 10000 })
 
     // Three mode tabs are visible as buttons
-    await expect(page.getByRole('button', { name: /Compose/i })).toBeVisible()
-    await expect(page.getByRole('button', { name: /From Spec/i })).toBeVisible()
-    await expect(page.getByRole('button', { name: /From YAML/i })).toBeVisible()
+    await expect(page.getByRole('radio', { name: /Compose/i })).toBeVisible()
+    await expect(page.getByRole('radio', { name: /From Spec/i })).toBeVisible()
+    await expect(page.getByRole('radio', { name: /From YAML/i })).toBeVisible()
   })
 
   test('compose tab (default) has textarea and action buttons', async ({ page }) => {
@@ -75,7 +96,7 @@ test.describe('Projects (Task Runner) Page', () => {
     await expect(page.getByText('Task Runner').first()).toBeVisible({ timeout: 10000 })
 
     // Switch to From Spec tab
-    await page.getByRole('button', { name: /From Spec/i }).click()
+    await page.getByRole('radio', { name: /From Spec/i }).click()
 
     // The spec textarea appears with its placeholder as aria-label
     const textarea = page.getByRole('textbox', { name: /Paste spec content/i })
@@ -95,7 +116,7 @@ test.describe('Projects (Task Runner) Page', () => {
     await expect(page.getByText('Task Runner').first()).toBeVisible({ timeout: 10000 })
 
     // Switch to From YAML tab
-    await page.getByRole('button', { name: /From YAML/i }).click()
+    await page.getByRole('radio', { name: /From YAML/i }).click()
 
     // YAML textarea with its placeholder
     const textarea = page.getByRole('textbox', { name: /Paste YAML workflow/i })
@@ -163,8 +184,8 @@ test.describe('Projects (Task Runner) Page', () => {
       await expect(headerName).toBeVisible({ timeout: 5000 })
       await expect(headerName).toHaveText(taskName)
 
-      // Status badge shows "planned" (use exact: true to avoid sidebar substring match)
-      await expect(page.getByText('planned', { exact: true })).toBeVisible()
+      // Status badge shows the "Planned" label (exact: true to avoid the sidebar row's substring match)
+      await expect(page.getByText('Planned', { exact: true })).toBeVisible()
 
       // Execute button is present for planned runs
       await expect(page.getByRole('button', { name: /Execute/i })).toBeVisible()

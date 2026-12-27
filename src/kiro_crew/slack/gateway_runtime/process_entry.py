@@ -2,7 +2,8 @@
 
 ``run_gateway`` with its boot preflight (the token signing key) and the background
 sweeps it starts (KAS kiro-cli floor, predecessor work directories, orphaned
-read-only specs).
+read-only specs), and the remote session environments' retention sweeper with its
+shutdown stop.
 
 Orchestrator fields read: none.
 Orchestrator fields written: none.
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
         GatewayOrchestrator,
         KiroCrewConfig,
         agent_scratch,
-        apply_kas_cli_floor,
         beacon,
         boot_platform,
         configure_default_executor,
@@ -47,10 +47,10 @@ if TYPE_CHECKING:
     # The facade's task globals, which these functions write through ``global``
     # on the facade's namespace; declared here for the type checker only.
     _SLICE_LIMITS_TASK: asyncio.Task[None] | None
-    _KAS_CLI_FLOOR_TASK: asyncio.Task[None] | None
     _AGENTS_JANITOR_TASK: asyncio.Task[None] | None
     _AGENT_SCRATCH_SWEEP_TASK: asyncio.Task[None] | None
     _KIRO_CLI_LOG_CAP_TASK: asyncio.Task[None] | None
+    _CODER_RETENTION_TASK: asyncio.Task[None] | None
 
 
 def _live_session_work_dirs(sessions: Any) -> list[str]:
@@ -160,7 +160,28 @@ def signing_key_preflight() -> None:
     alone when an earlier caller already memoized the secret.
     Blocking filesystem I/O: call it off the event loop.
     """
-    state, key_path = token_secret.signing_key_health()
+    # The single confinement probe (sandbox.agent_confinement_evidence) reads the
+    # kirocrew-agents.slice cgroup on Linux, so a masked key inside the sandbox is
+    # not read as truncated here. Local import: cli.main() has popped the launcher
+    # marker by now, and token_secret keeps kiro_crew.sandbox off its import chain,
+    # so the caller supplies the verdict.
+    #
+    # Two bits, so a FOREIGN macOS Seatbelt sandbox (one Kiro Crew did not create,
+    # which can leave the real key readable) does not skip the truncated-key
+    # refusal: masked requires the open to be refused ONLY when the sole signal is
+    # the Seatbelt verdict (agent_confinement_is_kirocrew_own() is false). Inside
+    # Kiro Crew's own sandbox the key is masked regardless of readability — the
+    # Linux mask falls back to a readable empty stand-in when its tmpfs mount fails.
+    from kiro_crew.sandbox import (
+        agent_confinement_evidence,
+        agent_confinement_is_kirocrew_own,
+    )
+
+    confined = agent_confinement_evidence() is not None
+    state, key_path = token_secret.signing_key_health(
+        confined=confined,
+        require_denied_open=confined and not agent_confinement_is_kirocrew_own(),
+    )
     if state in ("ok", "absent", "short", "unstatable"):
         loaded = token_secret.load_boot_secret()
         if loaded in ("loaded", "short"):
@@ -187,32 +208,95 @@ def signing_key_preflight() -> None:
     raise SystemExit(1)
 
 
-def _start_kas_cli_floor(cfg: KiroCrewConfig) -> "asyncio.Task[None]":
-    """Schedule :func:`apply_kas_cli_floor` off the boot path and return its task.
+def _start_coder_retention(cfg: KiroCrewConfig) -> None:
+    """Maintain configured environments and persisted VMs after readiness.
 
-    The check pins kiro-cli and spawns ``acp --help``, so it runs in a thread and
-    the gateway binds without waiting for it. Until it lands, a configured KAS
-    stays selected, which is also what a check that cannot run leaves. Failure is
-    logged and contained: the backend stays as configured.
+    A gateway with neither configuration nor a VM registry never imports the
+    subsystem. Profile removal leaves archived-row sweeps and shutdown active.
     """
-    global _KAS_CLI_FLOOR_TASK
+    global _CODER_RETENTION_TASK
+    from kiro_crew.session_environment import session_environments_enabled
 
-    async def _run() -> None:
+    if not session_environments_enabled():
+        # Developer flag off: no provider's retention runs.
+        return
+    if _CODER_RETENTION_TASK is not None and not _CODER_RETENTION_TASK.done():
+        return
+
+    def configured(section: Any) -> bool:
+        return bool(
+            section.coder_url
+            or getattr(section, "sprites_profiles", None)
+            or getattr(section, "boxd_profiles", None)
+        )
+
+    def has_vm_registry() -> bool:
+        from kiro_crew.config.paths import data_home
+        from kiro_crew.config.session_environments import VM_REGISTRY_FILES
+
         try:
-            await asyncio.to_thread(apply_kas_cli_floor, cfg)
-        except Exception:
-            logging.getLogger(__name__).warning(
-                "KAS kiro-cli floor check failed; continuing", exc_info=True
-            )
+            home = data_home()
+            # Every VM provider's registry, without importing a provider.
+            for name in VM_REGISTRY_FILES.values():
+                try:
+                    (home / name).stat()
+                except FileNotFoundError:
+                    continue
+                return True
+        except OSError:
+            # Let the sweeper report an unreadable registry, not abandon it.
+            return True
+        return False
 
-    _KAS_CLI_FLOOR_TASK = asyncio.create_task(_run(), name="kas-cli-floor")
-    return _KAS_CLI_FLOOR_TASK
+    async def run() -> None:
+        global _CODER_RETENTION_TASK
+        from kiro_crew.config import live
+
+        if not configured(cfg.session_environments):
+            persisted = await asyncio.to_thread(has_vm_registry)
+            # A configuration save can arrive while the registry probe runs.
+            if not (persisted or configured((live.snapshot() or cfg).session_environments)):
+                _CODER_RETENTION_TASK = None
+                return
+        from kiro_crew.coder.retention import run_sweeper
+
+        await run_sweeper()
+
+    _CODER_RETENTION_TASK = asyncio.create_task(run(), name="coder-retention")
+
+
+async def _stop_session_environments() -> None:
+    """Stop the remote session environments on shutdown; bounded, never raises."""
+    sweeper = _CODER_RETENTION_TASK
+    if sweeper is None:
+        return
+    if not sweeper.done():
+        sweeper.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeper
+    try:
+        from kiro_crew.coder.retention import (
+            SHUTDOWN_STOP_SECS,
+            stop_for_shutdown,
+            stop_on_shutdown_enabled,
+        )
+
+        if not await stop_on_shutdown_enabled():
+            # Fast restarts chosen: each guest still stops on its own once no gateway
+            # reaches it (the worker's orphan timeout).
+            return
+        await asyncio.wait_for(stop_for_shutdown(), timeout=SHUTDOWN_STOP_SECS)
+    except asyncio.TimeoutError:
+        logger.warning("Session environments did not all stop in time; they stop when idle")
+    except Exception:  # noqa: BLE001 -- the gateway exits regardless
+        logger.warning("Session environments shutdown stop failed", exc_info=True)
 
 
 async def run_gateway(
     cfg: KiroCrewConfig,
     *,
     no_dashboard: bool = False,
+    headless: bool = False,
     no_crons: bool = False,
     no_tunnel: bool = False,
     no_open: bool = False,
@@ -234,6 +318,13 @@ async def run_gateway(
     # to this gateway.  Must run BEFORE any to_thread offload.
     configure_default_executor()
 
+    # ── Inherited agent scratch temp ──
+    # Started from inside an agent session, the gateway inherits that session's
+    # scratch exports: a directory another pid owns, which the hourly sweep
+    # reclaims while this gateway still names it as its temp. Off the loop: it
+    # resolves paths and probes the temp directory.
+    await asyncio.to_thread(agent_scratch.drop_own_inherited_scratch_env)
+
     # ── Publish surface, pinned for the process ──
     # Recorded BEFORE any service spins up, because both doors out are opened by
     # services started below: the dashboard's boot-time ``setup_tunnel`` and the
@@ -248,15 +339,30 @@ async def run_gateway(
     # Idempotent: a no-op when ``cli.main`` already booted in this process.
     # Standalone composes the all-defaults context (identical to today); a
     # non-standalone profile that cannot compose its companion fails closed.
-    boot_platform(cfg)
+    try:
+        boot_platform(cfg)
+    except Exception as exc:
+        # LTS build: failed governance rules exit with the fix named.
+        from kiro_crew.lts_boot import refuse_policy_boot
 
-    # ── KAS kiro-cli floor ──
-    # A configured KAS on a kiro-cli that cannot select the KAS engine falls back
-    # to kiro-cli, with the notice in the log. Scheduled in the background, never
-    # awaited here: it spawns ``acp --help``. Skipped in test_mode so the offline
-    # E2E gate never spawns the developer's real kiro-cli.
-    if not test_mode:
-        _start_kas_cli_floor(cfg)
+        refuse_policy_boot(exc)
+        raise
+
+    # ── Plaintext credential notice ──
+    # One WARNING naming config keys that hold a plaintext token (key paths only,
+    # never values). Log-only, scheduled in the background and never awaited, so
+    # it cannot delay dashboard binding; a failure is logged at debug.
+    from kiro_crew.config.plaintext_credentials import start_plaintext_credentials_notice
+
+    start_plaintext_credentials_notice()
+
+    # ── Container memory limit notice ──
+    # One WARNING when the container's memory limit is at or under
+    # agent.resource_critical_gb, naming the settings to lower. Read-only cgroup
+    # read, scheduled in the background and never awaited.
+    from kiro_crew.resource_status_container_limit import start_container_limit_notice
+
+    start_container_limit_notice(cfg)
 
     # ── Aggregate cgroup ceiling for all agent scopes ──
     # The per-spawn scope wrapper (sandbox.cgroup_scope_argv) bounds ONE spawn
@@ -273,11 +379,27 @@ async def run_gateway(
 
         async def _apply_slice_limits() -> None:
             try:
+                # First: an install that predates the install-time linger step gets
+                # it once (service.linger_keep), which starts the manager the slice
+                # limits are applied to.
+                from kiro_crew.service import linger_keep
+
+                await asyncio.to_thread(linger_keep.catch_up_once)
+            except Exception:
+                logging.getLogger(__name__).warning("linger check failed", exc_info=True)
+            try:
                 await asyncio.to_thread(ensure_agents_slice_limits)
             except Exception:
                 logging.getLogger(__name__).warning(
                     "aggregate cgroup ceiling apply failed", exc_info=True
                 )
+            # Answered here so the first runtime spawn can already carry OOMPolicy=.
+            from kiro_crew.sandbox import probe_scope_oom_policy
+
+            try:
+                await asyncio.to_thread(probe_scope_oom_policy)
+            except Exception:
+                logging.getLogger(__name__).warning("scope OOMPolicy probe failed", exc_info=True)
 
         _SLICE_LIMITS_TASK = asyncio.create_task(_apply_slice_limits(), name="agents-slice-limits")
 
@@ -342,7 +464,8 @@ async def run_gateway(
     # each recorded owner pid instead of clearing wholesale at boot. Hourly
     # repeats catch processes that die while the gateway stays up (no
     # per-teardown hook: the positive liveness signal covers every death
-    # path by construction). Same containment posture as the janitor above:
+    # path by construction; one exception: a Codex runtime's kill reclaims its
+    # private-state dir, see agent_scratch). Same containment posture as the janitor above:
     # offloaded, fail-open, skipped in test_mode. The same wake also sweeps the
     # cross-process work root (see kiro_crew.work_root), which is idle-keyed
     # BECAUSE outliving its creator is that root's contract.
@@ -376,7 +499,7 @@ async def run_gateway(
                 try:
                     await asyncio.to_thread(agent_scratch.sweep_dead_scratch)
                 except Exception:
-                    logging.getLogger(__name__).debug("agent-scratch sweep failed", exc_info=True)
+                    logging.getLogger(__name__).warning("agent-scratch sweep failed", exc_info=True)
                 # The cross-process work root rides the SAME hourly wake rather
                 # than a scheduler of its own: it reclaims on an idle window
                 # with no correctness deadline either, and a second timer would
@@ -386,6 +509,38 @@ async def run_gateway(
                     await asyncio.to_thread(work_root.sweep_work_root)
                 except Exception:
                     logging.getLogger(__name__).debug("work-root sweep failed", exc_info=True)
+                # The large-transfer staging roots ride the SAME hourly wake, same
+                # posture: a snapshot/restore/import removes its own per-call subtree on
+                # success and failure, so this reclaims only a tree orphaned by a hard
+                # crash. Idle-keyed with a short grace (see kiro_crew.staging); its own
+                # try/except so one root's failure never skips another's sweep.
+                try:
+                    from kiro_crew import staging
+
+                    await asyncio.to_thread(staging.sweep_staging)
+                except Exception:
+                    logging.getLogger(__name__).debug("staging sweep failed", exc_info=True)
+                # The dashboard import spools and extracts under its own sandbox-hidden
+                # leaf; the same idle sweep reclaims a tree that a killed import left there.
+                try:
+                    from kiro_crew import staging
+
+                    await asyncio.to_thread(
+                        staging.sweep_staging, leaf=staging.IMPORT_STAGING_DIRNAME
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("import staging sweep failed", exc_info=True)
+                # A snapshot build or restore stages under the masked transfer root, so
+                # the same idle sweep reclaims a tree a killed run left there.
+                try:
+                    from kiro_crew import staging
+                    from kiro_crew.deploy.transfer_staging import STAGING_DIR_LEAF
+
+                    await asyncio.to_thread(staging.sweep_staging, leaf=STAGING_DIR_LEAF)
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "transfer staging sweep failed", exc_info=True
+                    )
                 # The per-run work directories of subagent and stateless cron
                 # sessions ride the same wake. The ordinary end of a run reclaims
                 # its own (AcpProvider.shutdown); the boot sweep took what a dead
@@ -419,6 +574,19 @@ async def run_gateway(
                     )
                 except Exception:
                     logging.getLogger(__name__).debug("read-only spec reap failed", exc_info=True)
+                # The agents-dir janitor again: kiro-cli keeps a new numbered copy of
+                # one of Crew's own specs each time another tool changes it at a
+                # session start, so on a gateway that stays up the boot sweep alone lets them
+                # pile up until the engine can start no process. Foreign backups stay
+                # with the boot sweep: this wake must not act on a setting read at boot.
+                try:
+                    await asyncio.to_thread(
+                        lambda: sweep_agents_dir(kiro_agents_dir(), sweep_backups=False)
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "hourly agents-dir janitor sweep failed", exc_info=True
+                    )
 
         _AGENT_SCRATCH_SWEEP_TASK = asyncio.create_task(
             _run_agent_scratch_sweep(), name="agent-scratch-sweep"
@@ -453,31 +621,42 @@ async def run_gateway(
     # reasoning in embeddings_download.py). Errors are swallowed inside ``send``; a failed
     # heartbeat is invisible by design. ``test_mode`` skips it entirely so the
     # offline E2E gate can never make an outbound request.
-    #
-    # ``acked`` withholds the FIRST heartbeat until the user has actually been
-    # shown the disclosure and its opt-out. Boot runs before the dashboard has
-    # ever rendered, so on a fresh install this thread would otherwise ping
-    # before the user could possibly decline, making the opt-out an offer
-    # arriving after the fact. Established installs are unaffected: the gate
-    # applies only while `is_first_send()` holds.
     if not test_mode:
         with contextlib.suppress(Exception):
             threading.Thread(
                 target=beacon.send,
                 args=(cfg.telemetry.beacon_endpoint, kiro_crew.__version__),
-                kwargs={
-                    "enabled": cfg.telemetry.beacon_enabled,
-                    "acked": cfg.dashboard.privacy_acked,
-                },
+                kwargs={"enabled": cfg.telemetry.beacon_enabled},
                 name="kirocrew-beacon",
                 daemon=True,
             ).start()
 
+    # ── Installed apps (kirocrew.app.present, once per app per UTC day) ──
+    # A background task, never a request path: the first pass waits ten minutes,
+    # then the task re-checks hourly and just after each UTC midnight. The day
+    # it last recorded is stamped next to the beacon's, so restarts the same day
+    # record once. Skipped in test_mode like the beacon.
+    if not test_mode:
+        from kiro_crew.metrics import app_present
+
+        app_present.start()
+
     # Off-loop: resolving a secret:// channel reference reads and decrypts the vault.
     credentials = await asyncio.to_thread(cfg.load_credentials)
+
+    # ── Windows and macOS setup-script proxy notice ──
+    # One WARNING when the Windows or macOS proxy is set only by a setup (PAC)
+    # script, which the proxy resolvers cannot run. After load_credentials, so a
+    # proxy set only in .env is exported first. Settings read scheduled in the
+    # background and never awaited.
+    from kiro_crew.http_proxy import start_pac_proxy_notice
+
+    start_pac_proxy_notice()
+
     orchestrator = GatewayOrchestrator(
         cfg,
         no_dashboard=no_dashboard,
+        headless=headless,
         no_crons=no_crons,
         no_open=no_open,
         port_override=port_override,

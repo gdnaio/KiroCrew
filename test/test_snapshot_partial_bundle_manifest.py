@@ -1,8 +1,8 @@
-"""Tests for the cycle-2 review finding: a partial root must carry a component map.
+"""A partial root must carry a component map.
 
 The `kirocrew-partial-` root exists so released versions refuse a selective bundle.
-This version accepts it -- and that acceptance created a new hole: `declared is None`
-falls through to all-components behaviour, which is correct for a pre-v3 COMPLETE
+This version accepts it, so it must not let `declared is None` fall through to
+all-components behaviour, which is correct for a pre-v3 COMPLETE
 archive and exactly wrong for a partial one.
 """
 
@@ -62,11 +62,8 @@ class TestAPartialRootWithoutAComponentMapIsRefused:
     def test_an_explicit_components_flag_still_lets_it_through(self, home, tmp_path):
         """The refusal is about guessing, not about the bundle being unusable.
 
-        Replace is the destructive direction, so the hatch is shown here on a live home
-        with nothing to lose: the bundle omits `workspace/knowledge` and so does live
-        state, and a tree neither side has cannot be cleared out from under anyone. The
-        case where live DOES hold a tree the bundle omits is refused, and merge -- which
-        clears nothing -- accepts it either way; both are pinned in cycle12.
+        Shown on a live home with nothing to lose: neither side has `workspace/knowledge`,
+        so replace cannot clear it out from under anyone.
         """
         md = home / "workspace" / "memory"
         (md / "preferences.md").write_text("live state")
@@ -273,10 +270,7 @@ class TestTextIOPinsUtf8:
         """``(line, method, has_encoding)`` for every ``.read_text()`` / ``.write_text()``
         call in *source*.
 
-        Checked with the AST, not a regex: the call can span lines and its
-        arguments can contain nested calls with their own parentheses, both of
-        which defeat line-oriented matching. A regex version of this test let a
-        `write_text(payload)` mutant survive.
+        Checked with the AST, not a regex: a call can span lines and nest parentheses.
         """
         import ast
 
@@ -302,31 +296,17 @@ class TestTextIOPinsUtf8:
             assert flagged == expected, source
 
     def test_no_text_io_in_the_backup_path_omits_an_encoding(self):
-        """Scans the modules the off-host path is made of: the snapshot format, the
-        redaction pass that rewrites what leaves (which reads the opt-in switch as
-        JSON, the exact shape this defect hit), the app module that performs the
-        push, and every module of the ``backup_parts`` package its engine is
-        composed from, enumerated from the package directory.
+        """Scans the modules an off-host copy is made by here: the snapshot format and
+        the redaction pass that rewrites what leaves (which reads the opt-in switch as
+        JSON, the exact shape this defect hit). The app that uploads it holds its own.
         """
         import pathlib
 
         import kiro_crew.snapshot_redact as sr
-        from kiro_crew.apps.builtins.aws_control.backend import backup as app_backup
 
-        parts = pathlib.Path(app_backup.__file__).parent / "backup_parts"
-        paths = [
-            *snapshot_family_paths(),
-            pathlib.Path(sr.__file__),
-            pathlib.Path(app_backup.__file__),
-            *sorted(parts.rglob("*.py")),
-        ]
+        paths = [*snapshot_family_paths(), pathlib.Path(sr.__file__)]
         calls = {path: self._text_io_calls(path.read_text(encoding="utf-8")) for path in paths}
-        # A floor on the parts, over what the scan reads: the engine's state file is
-        # read there, twice. A scan that stopped reaching them would pass on nothing.
-        in_parts = [
-            call for path, found in calls.items() if parts in path.parents for call in found
-        ]
-        assert len(in_parts) >= 2, f"text I/O found in backup_parts: {in_parts}"
+        assert any(calls.values()), "the scan found no text I/O at all"
 
         offenders = [
             f"{path.name}:{line} .{method}()"

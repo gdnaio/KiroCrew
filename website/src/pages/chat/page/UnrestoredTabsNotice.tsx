@@ -1,5 +1,6 @@
 import ErrorNotice from '../../../components/ErrorNotice'
 import { i18nT } from '../../../i18n/t'
+import { useLanguageGeneration } from '../../../i18n/useLanguageGeneration'
 
 import { useUnrestoredTabs } from './useUnrestoredTabs'
 
@@ -24,10 +25,14 @@ import { useUnrestoredTabs } from './useUnrestoredTabs'
  * its fetch stay out of the always-loaded chat-route chunk.
  */
 export function UnrestoredTabsNotice() {
+  // Subscribes to language switches: a parent compiled by the React Compiler
+  // caches this element while its props are unchanged, so without its own
+  // subscription the notice would keep the previous language's text.
+  useLanguageGeneration()
   const { count, dismiss, failed, unknowable } = useUnrestoredTabs()
   if (failed || unknowable) {
     return (
-      <div className="mx-4 mt-2 mb-0" data-testid="unrestored-tabs-read-failed">
+      <div className="mx-4 mt-2 mb-0 empty:hidden" data-testid="unrestored-tabs-read-failed">
         {/* Two ways to reach the same sentence, and both have to reach it. The read
             itself failed, or it succeeded and the answer is that the gateway could
             not read which tabs were open -- a restore that FINISHED with an
@@ -41,6 +46,8 @@ export function UnrestoredTabsNotice() {
             made the set unknowable is recorded. */}
         <ErrorNotice
           message={i18nT('pages.chatPage.could_not_check_restored_tabs')}
+          // An answered read whose answer is "unknown" is not the outage's.
+          read={failed}
           variant="block"
           askAgent
           testId="unrestored-tabs-read-error"

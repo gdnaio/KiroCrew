@@ -9,6 +9,7 @@ against one slot.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,6 +22,8 @@ from kiro_crew.dashboard.chat_handlers import (
     session_start_failure_streak,
 )
 from kiro_crew.dashboard.chat_utils import SESSION_START_FAILED_KIND, SYNTHETIC_RECOVERY_KIND
+from kiro_crew.dashboard.deny_override import opener_is_outside
+from kiro_crew.dashboard.slot_queue_repository import RESTORED_QUEUE_KEY
 from kiro_crew.dashboard.state import DashboardState, _ChatSlot
 
 
@@ -107,6 +110,68 @@ class TestIsInterrupted:
         assert _is_interrupted(slot) is True
 
 
+class TestContinueSlotTurnRestored:
+    """allow_restored_queue=False keeps the pre-PR refusal for agent-tool callers."""
+
+    @pytest.mark.asyncio
+    async def test_agent_tool_path_refuses_restored_queue_on_interrupted_slot(self, _patched):
+        # session_retry / session_continue leave allow_restored_queue=False (the
+        # default). Even when the slot is interrupted and every queue entry is
+        # restored, the agent-tool path refuses with slot_queue_pending.
+        # Restored cards must not be auto-dispatched by an agent call.
+        from kiro_crew.dashboard.chat_handlers import continue_slot_turn
+
+        slot = _ChatSlot("s")
+        slot.append("user", "hi", "msg msg-u")
+        slot.append(
+            "error",
+            "This turn was interrupted when the app restarted.",
+            "msg msg-err",
+            meta={"kind": "gateway_restart_interruption"},
+        )
+        slot.queue_append("restored item")
+        slot._queue[-1][RESTORED_QUEUE_KEY] = True
+        state = _mock_state(slot)
+        from kiro_crew.dashboard.chat_handlers import SlotContinueRefusal
+
+        with pytest.raises(SlotContinueRefusal) as exc_info:
+            await continue_slot_turn(
+                state,
+                slot,
+                directive_user_origin=False,
+                via="session_control",
+                require_interrupted=True,
+                # allow_restored_queue=False (default) — agent-tool path
+            )
+        assert exc_info.value.code == "slot_queue_pending"
+        assert exc_info.value.status == 409
+        # Queue unchanged; no recovery inserted.
+        assert len(slot._queue) == 1
+        assert slot._queue[0]["content"] == "restored item"
+
+
+class TestQueueEntryViewRestored:
+    """queue_entry_view projects restored=True for entries tagged RESTORED_QUEUE_KEY."""
+
+    def test_restored_entry_carries_meta_restored(self):
+        from kiro_crew.dashboard.chat_delivery import queue_entry_view
+
+        entry = {
+            "id": "q1",
+            "content": "do something",
+            RESTORED_QUEUE_KEY: True,
+        }
+        view = queue_entry_view(entry)
+        assert view.get("meta", {}).get("restored") is True
+
+    def test_live_entry_has_no_meta_restored(self):
+        from kiro_crew.dashboard.chat_delivery import queue_entry_view
+
+        live_entry = {"id": "q2", "content": "do something else"}
+        view = queue_entry_view(live_entry)
+        assert "restored" not in (view.get("meta") or {})
+
+
 class TestChatSlotContinue:
     @pytest.mark.asyncio
     async def test_unknown_slot_returns_404_with_code(self, _patched):
@@ -129,17 +194,174 @@ class TestChatSlotContinue:
             assert (await resp.json())["code"] == "slot_running"
 
     @pytest.mark.asyncio
-    async def test_queued_message_is_refused(self, _patched):
-        # The runner is about to pick the thread up on its own; resuming here
-        # would double-fire the turn.
+    async def test_queued_on_finished_slot_is_refused(self, _patched):
+        # A settled conversation + live queue: the runner is about to pick up the
+        # next item on its own, so adding a continuation here would double-fire.
         slot = _ChatSlot("s")
         slot.append("user", "hi", "msg msg-u")
+        slot.append("assistant", "done", "msg msg-a")
         slot.queue_append("next one")
         state = _mock_state(slot)
         async with TestClient(TestServer(_make_app(state))) as client:
             resp = await client.post("/api/chat/slots/s/continue")
             assert resp.status == 409
             assert (await resp.json())["code"] == "slot_queue_pending"
+
+    @pytest.mark.asyncio
+    async def test_queued_on_interrupted_slot_is_allowed(self, _patched):
+        # A gateway-restart interruption with a restored queue must not block
+        # Resume: the restored queue is never auto-drained on boot, so there is
+        # no double-fire risk. The recovery is inserted at the head (position 0)
+        # and runs before the restored items.
+        slot = _ChatSlot("s")
+        slot.append("user", "hi", "msg msg-u")
+        slot.append(
+            "error",
+            "This turn was interrupted when the app restarted.",
+            "msg msg-err",
+            meta={"kind": "gateway_restart_interruption"},
+        )
+        slot.queue_append("also do this")
+        slot._queue[-1][RESTORED_QUEUE_KEY] = True
+        state = _mock_state(slot)
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post("/api/chat/slots/s/continue")
+            assert resp.status == 200
+        # The recovery is at the head; the restored queue item is behind it.
+        assert slot._queue[0]["content"].startswith("[Continue ")
+        assert slot._queue[1]["content"] == "also do this"
+
+    @pytest.mark.asyncio
+    async def test_resume_with_restored_queue_orders_recovery_first(self, _patched):
+        # The order contract: recovery (interrupted turn) at position 0, then
+        # each restored queue item in their original order. Nothing is dropped
+        # or duplicated. _start_next_queued_turn is mocked, so the queue holds
+        # all entries after the call.
+        slot = _ChatSlot("s")
+        slot.append("user", "first request", "msg msg-u")
+        slot.append(
+            "error",
+            "This turn was interrupted when the app restarted.",
+            "msg msg-err",
+            meta={"kind": "gateway_restart_interruption"},
+        )
+        slot.queue_append("do A next")
+        slot._queue[-1][RESTORED_QUEUE_KEY] = True
+        slot.queue_append("do B after A")
+        slot._queue[-1][RESTORED_QUEUE_KEY] = True
+        state = _mock_state(slot)
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post("/api/chat/slots/s/continue")
+            assert resp.status == 200
+        # Exact order: recovery first, then the two restored items unchanged.
+        assert len(slot._queue) == 3
+        assert slot._queue[0].get("kind") == "synthetic_recovery"
+        assert slot._queue[0]["content"].startswith("[Continue ")
+        assert slot._queue[1]["content"] == "do A next"
+        assert slot._queue[2]["content"] == "do B after A"
+
+    @pytest.mark.asyncio
+    async def test_second_resume_on_interrupted_with_pending_recovery_is_noop(self, _patched):
+        # Once the first Resume press inserts a recovery at the queue head,
+        # a second press before that recovery starts running must be refused:
+        # inserting a duplicate recovery would run the interrupted turn twice.
+        slot = _ChatSlot("s")
+        slot.append("user", "hi", "msg msg-u")
+        slot.append(
+            "error",
+            "This turn was interrupted when the app restarted.",
+            "msg msg-err",
+            meta={"kind": "gateway_restart_interruption"},
+        )
+        slot.queue_append("queued item")
+        slot._queue[-1][RESTORED_QUEUE_KEY] = True
+        state = _mock_state(slot)
+        async with TestClient(TestServer(_make_app(state))) as client:
+            # First press: recovery inserted at head.
+            resp1 = await client.post("/api/chat/slots/s/continue")
+            assert resp1.status == 200
+            assert slot._queue[0].get("kind") == "synthetic_recovery"
+            # Second press: recovery already at head -- must be a no-op.
+            resp2 = await client.post("/api/chat/slots/s/continue")
+            assert resp2.status == 409
+            assert (await resp2.json())["code"] == "slot_queue_pending"
+        # Queue is unchanged since the first insert; no duplicate.
+        assert len(slot._queue) == 2
+        assert slot._queue[0].get("kind") == "synthetic_recovery"
+        assert slot._queue[1]["content"] == "queued item"
+
+    @pytest.mark.asyncio
+    async def test_parked_recovery_second_resume_returns_slot_queue_pending(self, monkeypatch):
+        # (c) Second Resume on a slot whose recovery is parked.
+        #
+        # The first Resume inserts a recovery at the queue head; with memory
+        # preparation still running, _start_next_queued_turn returns False and
+        # it stays parked there. The second press hits case 1b: that recovery
+        # has no RESTORED_QUEUE_KEY, so it is refused with 409
+        # slot_queue_pending and no second recovery is inserted.
+        mock_sel = MagicMock()
+        mock_sel.log_tool_invocation = MagicMock()
+        # Parked: _start_next_queued_turn returns False; recovery stays at head.
+        started = AsyncMock(return_value=False)
+        with (
+            patch("kiro_crew.dashboard.chat_handlers.sel", return_value=mock_sel),
+            patch("kiro_crew.dashboard.chat_handlers._start_next_queued_turn", started),
+        ):
+            slot = _ChatSlot("s")
+            slot.append("user", "hi", "msg msg-u")
+            slot.append(
+                "error",
+                "This turn was interrupted when the app restarted.",
+                "msg msg-err",
+                meta={"kind": "gateway_restart_interruption"},
+            )
+            slot.queue_append("queued item")
+            slot._queue[-1][RESTORED_QUEUE_KEY] = True
+            state = _mock_state(slot)
+            async with TestClient(TestServer(_make_app(state))) as client:
+                # First press: recovery inserted at head. Parked -- does not start.
+                resp1 = await client.post("/api/chat/slots/s/continue")
+                assert resp1.status == 200
+                assert slot._queue[0].get("kind") == "synthetic_recovery"
+                started.assert_called_once()
+                # Second press: case 1b fires (recovery has no RESTORED_QUEUE_KEY) -> 409, no duplicate.
+                resp2 = await client.post("/api/chat/slots/s/continue")
+                assert resp2.status == 409
+                assert (await resp2.json())["code"] == "slot_queue_pending"
+            assert len(slot._queue) == 2
+            assert slot._queue[0].get("kind") == "synthetic_recovery"
+            assert slot._queue[1]["content"] == "queued item"
+
+    @pytest.mark.asyncio
+    async def test_live_queue_on_interrupted_slot_is_refused(self, _patched):
+        # (d) Live (non-restored) queue entry on an interrupted slot is refused.
+        #
+        # sanitize_restored_queue tags entries restored at boot with
+        # RESTORED_QUEUE_KEY; an entry added in THIS process has no tag. A live
+        # held entry (sign-in or memory-preparation hold) may drain once the
+        # hold clears, so Resume would race that drain: any untagged entry ->
+        # case 1b -> SlotContinueRefusal.
+        slot = _ChatSlot("s")
+        slot.append("user", "hi", "msg msg-u")
+        slot.append(
+            "error",
+            "This turn was interrupted when the app restarted.",
+            "msg msg-err",
+            meta={"kind": "gateway_restart_interruption"},
+        )
+        # This entry is LIVE (no RESTORED_QUEUE_KEY), as if added after restart
+        # by a sign-in / memory-preparation hold.
+        slot.queue_append("live item from this process")
+        # No slot._queue[-1][RESTORED_QUEUE_KEY] = True -- intentionally absent.
+        state = _mock_state(slot)
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post("/api/chat/slots/s/continue")
+            assert resp.status == 409
+            assert (await resp.json())["code"] == "slot_queue_pending"
+        # Queue unchanged; no recovery inserted.
+        assert len(slot._queue) == 1
+        assert slot._queue[0]["content"] == "live item from this process"
+        _patched.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_settled_conversation_is_allowed_as_a_plain_continue(self, _patched):
@@ -319,14 +541,9 @@ class TestChatSlotContinue:
     async def test_not_readiness_gated(self, _patched):
         """A not-ready readiness service must not refuse Continue.
 
-        Continue is an ordinary send: it queues one synthetic message and lets the
-        runner dispatch it, so the ACP attempt is its authority and a signed-out
-        install reports ``AcpAuthRequired`` in the transcript. The gate that used
-        to sit here authorized on a re-probe of ``kiro-cli`` whose TIMEOUT reads as
-        signed-out, so on a host with a slow probe every press answered 503
-        ``kiro_prerequisite_required`` while typing the same request by hand
-        worked. The service is wired both ways ``kiro_readiness._service`` resolves
-        it, so re-adding the gate fails here rather than in production.
+        Continue is an ordinary send, so the ACP attempt decides; a ``kiro-cli`` probe
+        timeout would read as signed-out and answer 503. The service is wired both ways
+        ``kiro_readiness._service`` resolves it.
         """
         service = MagicMock()
         service.session_ready = AsyncMock(return_value=False)
@@ -514,6 +731,11 @@ class TestSessionStartFailureStreak:
                 "inject", '[Cron notification from "job"] …', "x", meta={"injectKind": "cron"}
             ),
             lambda slot: slot.append("inject", "synthesis", "x", meta={"injectKind": "synthesis"}),
+            lambda slot: slot.append("inject", "workflow", "x", meta={"injectKind": "workflow"}),
+            lambda slot: slot.append("inject", "heartbeat", "x", meta={"injectKind": "heartbeat"}),
+            lambda slot: slot.append(
+                "inject", "[Webhook wake] …", "x", meta={"injectKind": "resource"}
+            ),
             lambda slot: slot.append("nudge", "[auto-nudge cycle 2]", "x"),
             lambda slot: slot.append("subagent", "[Subagent completion event] …", "x"),
         ):
@@ -625,3 +847,156 @@ async def test_a_failing_audit_write_does_not_strand_the_queued_continue():
             assert resp.status == 200, await resp.text()
     mock_sel.log_tool_invocation.assert_called_once()
     started.assert_awaited_once()
+
+
+class TestContinueOfACardTurn:
+    """Resume and Continue re-run "the user's most recent request". When that request is a
+    Dashboard card's, the continuation is a card turn: the queued entry carries the mark
+    the drain reads, and it has no person's authority over session directives."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("card_row", [True, False])
+    async def test_the_queued_continuation_carries_the_cards_mark(self, _patched, card_row):
+        from kiro_crew.dashboard.card_send import CARD_ORIGIN_META_KEY
+
+        slot = _ChatSlot("s")
+        meta = {CARD_ORIGIN_META_KEY: True} if card_row else None
+        slot.append("user", "[Dashboard card] go", "msg msg-u", meta=meta)
+        state = _mock_state(slot)
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post("/api/chat/slots/s/continue")
+            assert resp.status == 200
+        (entry,) = list(slot._queue)
+        assert (entry.get("meta") or {}).get(CARD_ORIGIN_META_KEY) is (True if card_row else None)
+
+
+_OUTSIDE = {"outsideText": True}
+
+
+class TestContinueKeepsWhoseRequestItIs:
+    """A Continue adds no words, so its turn takes the chat's Trust or YOLO only when the
+    request it continues did, and never when another person or an app presses it."""
+
+    @staticmethod
+    def _entry_takes_no_mode(slot) -> bool:
+        (entry,) = list(slot._queue)
+        return opener_is_outside(SimpleNamespace(_queued_entries=(entry,)))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("claims", "row_meta", "owner", "outside"),
+        [
+            ({"app": "", "user": "local-app"}, None, True, False),
+            ({"app": "", "user": "local-app"}, _OUTSIDE, False, True),
+            ({"app": "", "user": "telegram:4242"}, None, False, True),
+            ({"internal_auth": True}, None, False, False),
+            ({"internal_auth": True}, _OUTSIDE, False, True),
+        ],
+        ids=["owner", "owner_of_theirs", "another_person", "the_cli", "the_cli_of_theirs"],
+    )
+    async def test_the_route(self, _patched, claims, row_meta, owner, outside):
+        @web.middleware
+        async def _claims(request, handler):
+            for key, value in claims.items():
+                request[key] = value
+            return await handler(request)
+
+        slot = _ChatSlot("s")
+        slot.append("user", "do the thing", "msg msg-u", meta=row_meta)
+        state = _mock_state(slot)
+        state.owner_id = ""
+        app = _make_app(state)
+        app.middlewares.append(_claims)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/api/chat/slots/s/continue")
+            assert resp.status == 200
+        assert self._entry_takes_no_mode(slot) is outside
+        assert slot._queue[0].get("_directive_owner_origin", False) is owner
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("row_meta", [None, _OUTSIDE], ids=["the_crews", "another_persons"])
+    async def test_a_continue_no_person_pressed(self, _patched, row_meta):
+        """A usage limit that reset, or Resume all (``directive_owner_origin`` unset)."""
+        from kiro_crew.dashboard.chat_handlers import continue_slot_turn
+
+        slot = _ChatSlot("s")
+        slot.append("user", "do the thing", "msg msg-u", meta=row_meta)
+        await continue_slot_turn(_mock_state(slot), slot, directive_user_origin=True)
+        assert self._entry_takes_no_mode(slot) is (row_meta is not None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marked", [True, False])
+    async def test_a_request_the_window_no_longer_holds(self, _patched, monkeypatch, marked):
+        from kiro_crew.dashboard import card_send, prompt_above
+        from kiro_crew.dashboard.chat_handlers import continue_slot_turn
+
+        row = {"role": "user", "content": "do it", "meta": _OUTSIDE if marked else {}}
+        monkeypatch.setattr(card_send, "older_request_is_card", lambda *_a: False)
+        monkeypatch.setattr(
+            prompt_above, "newest_durable_prompt_before", lambda *_a, **_k: (0, row)
+        )
+        slot = _ChatSlot("s")
+        slot.append("assistant", "working on it", "msg msg-a")
+        slot._disk_older_count = slot._disk_older_durable_count = 3
+        state = _mock_state(slot)
+        state.conversation_log = object()
+        await continue_slot_turn(state, slot, directive_user_origin=True)
+        assert self._entry_takes_no_mode(slot) is marked
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("remembered", [True, False], ids=["remembered", "restarted"])
+    async def test_a_request_a_teammates_words_reached(self, _patched, remembered):
+        """The Continue names whose words the request ran (``turn_sender.of_rows``); with
+        nobody named here (a restart) it takes no chat mode and no owner rights."""
+        from kiro_crew.dashboard.chat_handlers import continue_slot_turn
+        from kiro_crew.shared_crew import turn_sender
+
+        who = ("ssm:a11ce0000001",)
+        slot = _ChatSlot("s")
+        row = slot.append("user", "do the thing", "msg msg-u")
+        turn_sender.note_row(slot, row, who)
+        if not remembered:
+            slot._row_senders.clear()
+        await continue_slot_turn(
+            _mock_state(slot), slot, directive_user_origin=True, directive_owner_origin=True
+        )
+        (entry,) = list(slot._queue)
+        assert self._entry_takes_no_mode(slot) is (not remembered)
+        # Nobody named here: it rests on words no one can name, never admitted.
+        assert entry.get("_directive_teammate_origin", ()) == (
+            who if remembered else turn_sender.UNNAMED
+        )
+        assert entry.get("_directive_owner_origin", False) is remembered
+
+    @pytest.mark.asyncio
+    async def test_a_request_out_of_the_window_with_its_steer_still_in_it(
+        self, _patched, monkeypatch
+    ):
+        """The saved request is read back past the steer that stayed in the window."""
+        from kiro_crew.dashboard import card_send, prompt_above
+        from kiro_crew.dashboard.chat_handlers import continue_slot_turn
+        from kiro_crew.shared_crew import turn_sender
+
+        request = {
+            "role": "user",
+            "content": "do it",
+            "meta": {"mid": "m-req", turn_sender.TEAMMATE_WORDS_META_KEY: True},
+        }
+        steer = {"role": "user", "content": "also this", "meta": {"steer": True, "mid": "m-s"}}
+        found = {3: (2, steer), 2: (0, request)}
+        monkeypatch.setattr(card_send, "older_request_is_card", lambda *_a: False)
+        monkeypatch.setattr(
+            prompt_above,
+            "newest_durable_prompt_before",
+            lambda _log, _key, before, **_k: found.get(before),
+        )
+        slot = _ChatSlot("s")
+        slot.append("user", "and more", "msg msg-u", meta={"steer": True})
+        slot.append("assistant", "working on it", "msg msg-a")
+        slot._disk_older_count = slot._disk_older_durable_count = 3
+        state = _mock_state(slot)
+        state.conversation_log = object()
+        await continue_slot_turn(
+            state, slot, directive_user_origin=True, directive_owner_origin=True
+        )
+        assert self._entry_takes_no_mode(slot) is True, "nobody here names the request's"

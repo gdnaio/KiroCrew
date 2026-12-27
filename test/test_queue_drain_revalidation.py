@@ -20,12 +20,15 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import json
 import textwrap
-from unittest.mock import MagicMock
+import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 from chat_test_helpers import _make_state
 
+from kiro_crew import session_map_store
 from kiro_crew.dashboard import chat_runner as cr
 from kiro_crew.dashboard import session_control as sc
 from kiro_crew.dashboard.chat_utils import (
@@ -34,6 +37,7 @@ from kiro_crew.dashboard.chat_utils import (
     SYNTHETIC_RECOVERY_KIND,
     slot_history_key,
 )
+from kiro_crew.session_map import SessionMap
 
 
 @pytest.fixture(autouse=True)
@@ -256,6 +260,52 @@ def test_mirror_unlinked_while_queued_is_a_narrowing_and_drains(tmp_path, _inlin
     )
 
 
+def test_admission_and_drain_do_not_wait_for_a_held_session_map_lock(tmp_path):
+    """The mirror probe reads the session map without its lock.
+
+    Another thread holding the map's lock (a worker-thread save writing the file, a
+    batch) must not stall the stamps and the drain's rechecks of a chat it is not
+    touching: on the gateway that wait is the event loop's. The probe still reads the
+    real binding: the entry stamps it, and the unchanged mirror keeps the queued
+    entry and the waiting note.
+    """
+    state = _make_state(tmp_path)
+    slot = _busy(state.get_or_create_slot("chat-2"))
+    with patch("kiro_crew.session_map.config_dir", return_value=tmp_path):
+        state.sessions = SessionMap()
+    state.sessions.set_slack_link(slot_history_key(slot), "1700000000.000900", "C0MIRROR")
+    held, release = threading.Event(), threading.Event()
+    let_go: list[bool] = []
+
+    def hold_the_lock() -> None:
+        with session_map_store._MAP_LOCK:
+            held.set()
+            # False when the ceiling ran out: the holder let go before the test did.
+            let_go.append(release.wait(timeout=60))
+
+    holder = threading.Thread(target=hold_the_lock)
+    holder.start()
+    try:
+        assert held.wait(timeout=60)
+        slot.enqueue_or_run_prompt("queued while the map is busy", _never_runs, state)
+        note = {"source": "note", "content": "the build is green"}
+        note["admission"] = sc.containment_meta(state, slot)
+        slot._pending_context.append(note)
+        cr._drop_stale_admissions(state, slot)
+        cr.drop_session_notes_out_of_reach(state, slot)
+        # Still held: nothing above waited for the holder to let go.
+        still_held = holder.is_alive()
+    finally:
+        release.set()
+        holder.join(timeout=60)
+
+    assert still_held, "a stamp or a drain recheck waited for the session map lock"
+    assert let_go == [True], "the holder's ceiling ran out before the test released it"
+    assert [q["content"] for q in slot._queue] == ["queued while the map is busy"]
+    assert _snapshot_of(slot._queue[0])["mirror_identity"] == "slack:C0MIRROR:1700000000.000900"
+    assert slot._pending_context == [note]
+
+
 def test_unchanged_containment_drains(tmp_path):
     """No containment change, no drop — including a constraint that already
     held at admission (a channel-born session keeps its queue)."""
@@ -295,6 +345,33 @@ def test_unmarked_entry_in_unconstrained_slot_survives(tmp_path):
     cr._drop_stale_admissions(state, slot)
 
     assert [q["content"] for q in slot._queue] == ["hi"]
+
+
+def test_unsent_restored_cards_wait_and_a_sent_one_is_judged(tmp_path):
+    """A restored card carries no snapshot (the restore strips it) and no drain
+    runs it, so the sweep leaves it for the user. The card the user sends, named
+    or marked chosen, is judged like any unmarked entry and fails closed."""
+    from kiro_crew.dashboard.slot_queue_repository import (
+        RESTORED_QUEUE_KEY,
+        RESTORED_SEND_CHOSEN_KEY,
+    )
+
+    state = _make_state(tmp_path)
+    slot = _link(state.get_or_create_slot("chat-1"))
+    slot._queue = [
+        {"id": "r1", "content": "old one", RESTORED_QUEUE_KEY: True},
+        {"id": "r2", "content": "old two", RESTORED_QUEUE_KEY: True},
+    ]
+
+    cr._drop_stale_admissions(state, slot)
+    assert [q["id"] for q in slot._queue] == ["r1", "r2"]
+
+    cr._drop_stale_admissions(state, slot, selected_id="r2")
+    assert [q["id"] for q in slot._queue] == ["r1"]
+
+    slot._queue[0][RESTORED_SEND_CHOSEN_KEY] = True
+    cr._drop_stale_admissions(state, slot)
+    assert slot._queue == []
 
 
 def test_cron_and_subagent_entries_are_exempt(tmp_path):
@@ -750,6 +827,265 @@ async def test_drain_strips_snapshot_from_the_persisted_row(tmp_path, monkeypatc
     assert sc.QUEUED_CONTAINMENT_META_KEY not in row_meta
 
 
+def _restored_cards():
+    from kiro_crew.dashboard.slot_queue_repository import RESTORED_QUEUE_KEY
+
+    return [
+        {"id": "r1", "content": "accepted parked send", RESTORED_QUEUE_KEY: True},
+        {"id": "r2", "content": "waiting card", RESTORED_QUEUE_KEY: True},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restored_parked_send_on_linked_slot_is_dropped_not_dispatched(tmp_path, monkeypatch):
+    """The restore drain picks an accepted parked send AFTER the opening sweep,
+    which left the unsent restored cards unjudged. The picked card has no
+    snapshot, so on a slot that is now linked it fails closed: dropped, never
+    dispatched. The card the drain did not pick keeps waiting for the user."""
+    state = _make_state(tmp_path)
+    state.subagents = None
+    slot = _link(state.get_or_create_slot("chat-1"))
+    slot._queue = _restored_cards()
+
+    spawned = MagicMock()
+
+    def _no_spawn(_state, _slot, coro):  # pragma: no cover - must not be reached
+        coro.close()
+        spawned()
+        return MagicMock()
+
+    monkeypatch.setattr(cr, "spawn_guarded_turn", _no_spawn)
+    previous = cr._RESTORED_DRAIN_IDS.get()
+    cr._RESTORED_DRAIN_IDS.set({slot.key: frozenset({"r1"})})
+    try:
+        started = await cr._start_next_queued_turn(state, slot)
+    finally:
+        cr._RESTORED_DRAIN_IDS.set(previous)
+
+    assert started is False
+    assert not spawned.called
+    assert [q["id"] for q in slot._queue] == ["r2"]
+
+
+@pytest.mark.asyncio
+async def test_restored_parked_send_on_unconstrained_slot_still_runs(tmp_path, monkeypatch):
+    """The same accepted parked send on a slot with no containment constraint
+    passes the check and runs; the unpicked restored card stays queued."""
+    state = _make_state(tmp_path)
+    state.subagents = None
+    slot = state.get_or_create_slot("chat-1")
+    slot._queue = _restored_cards()
+
+    async def _stub_run_chat(_state, _slot, _prompt, **_kwargs):
+        return None
+
+    def _fake_spawn(_state, _slot, coro):
+        coro.close()
+        task = MagicMock()
+        task.done.return_value = True
+        return task
+
+    monkeypatch.setattr(cr, "_run_chat", _stub_run_chat)
+    monkeypatch.setattr(cr, "spawn_guarded_turn", _fake_spawn)
+    previous = cr._RESTORED_DRAIN_IDS.get()
+    cr._RESTORED_DRAIN_IDS.set({slot.key: frozenset({"r1"})})
+    try:
+        started = await cr._start_next_queued_turn(state, slot)
+    finally:
+        cr._RESTORED_DRAIN_IDS.set(previous)
+
+    assert started is True
+    assert [q["id"] for q in slot._queue] == ["r2"]
+    user_rows = [m for m in slot.messages if m.get("role") == "user"]
+    assert user_rows and "accepted parked send" in user_rows[-1]["content"]
+
+
+def test_a_restored_entry_loses_its_composer_send_mark():
+    """The act-now mark lets an entry drain past the sub-agent hold, so the
+    reader drops it with the other authority-bearing keys."""
+    from kiro_crew.dashboard.chat_utils_injected_rows import (
+        COMPOSER_SEND_META,
+        releases_past_subagent_hold,
+    )
+    from kiro_crew.dashboard.slot_queue_repository import sanitize_restored_queue
+
+    saved = [{"id": "s1", "content": "act now", "meta": {COMPOSER_SEND_META: True, "sendId": "x"}}]
+    (restored,) = sanitize_restored_queue(json.loads(json.dumps(saved)))
+
+    assert COMPOSER_SEND_META not in restored["meta"]
+    assert restored["meta"]["sendId"] == "x"
+    assert not releases_past_subagent_hold(restored)
+
+
+@pytest.mark.asyncio
+async def test_a_restored_steer_under_the_subagent_hold_is_not_dispatched(tmp_path, monkeypatch):
+    """A saved act-now steer, restored onto a slot that is now linked while a
+    sub-agent hold is active, must not drain through the hold's system path:
+    that path runs no containment sweep. It waits as an ordinary card."""
+    from kiro_crew.dashboard.chat_utils_injected_rows import COMPOSER_SEND_META
+    from kiro_crew.dashboard.slot_queue_repository import sanitize_restored_queue
+
+    state = _make_state(tmp_path)
+    state.subagents = None
+    slot = _link(state.get_or_create_slot("chat-1"))
+    saved = [{"id": "s1", "content": "act now", "meta": {COMPOSER_SEND_META: True}}]
+    slot._queue[:] = sanitize_restored_queue(json.loads(json.dumps(saved)))
+    slot._subagent_deliveries_inflight = 1
+
+    spawned = MagicMock()
+
+    def _no_spawn(_state, _slot, coro):  # pragma: no cover - must not be reached
+        coro.close()
+        spawned()
+        return MagicMock()
+
+    monkeypatch.setattr(cr, "spawn_guarded_turn", _no_spawn)
+    started = await cr._start_next_queued_turn(state, slot)
+
+    assert started is False
+    assert not spawned.called
+    assert [q["id"] for q in slot._queue] == ["s1"]
+
+
+def test_the_subagent_hold_path_never_drains_an_unchosen_restored_card():
+    """Even a restored card still wearing the act-now mark (built here directly,
+    so the reader's strip does not apply) stays queued on the hold's system path;
+    an in-process steer behind it still drains."""
+    from kiro_crew.dashboard.chat_utils_injected_rows import (
+        COMPOSER_SEND_META,
+        _dequeue_next_system_message,
+    )
+    from kiro_crew.dashboard.slot_queue_repository import RESTORED_QUEUE_KEY
+
+    restored = {
+        "id": "r1",
+        "content": "restored steer",
+        "kind": "",
+        RESTORED_QUEUE_KEY: True,
+        "meta": {COMPOSER_SEND_META: True},
+    }
+    live = {"id": "l1", "content": "live steer", "kind": "", "meta": {COMPOSER_SEND_META: True}}
+    slot = MagicMock()
+    slot._queue = [restored, live]
+    slot.queue_pop = slot._queue.pop
+
+    content, consumed = _dequeue_next_system_message(slot)
+
+    assert content == "live steer"
+    assert [c["id"] for c in consumed] == ["l1"]
+    assert [q["id"] for q in slot._queue] == ["r1"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_chosen_during_the_drains_await_is_judged_before_it_runs(
+    tmp_path, monkeypatch
+):
+    """The drain waits in the Shared Crew cancelled-parked check while an unsent
+    restored card is queued. A "run this next" click marks the card chosen
+    during that wait. On a slot that is now linked the card is judged after
+    the wait, so it is dropped, not dispatched."""
+    from kiro_crew.dashboard.slot_queue_repository import (
+        RESTORED_QUEUE_KEY,
+        RESTORED_SEND_CHOSEN_KEY,
+    )
+    from kiro_crew.shared_crew import admission_gate
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class _ParkedCheckThatWaits:
+        enabled = True
+
+        async def _cancelled_parked(self, work_ids):
+            entered.set()
+            await release.wait()
+            return None
+
+    monkeypatch.setattr(admission_gate, "installed_service", lambda: _ParkedCheckThatWaits())
+    spawned = MagicMock()
+
+    def _no_spawn(_state, _slot, coro):  # pragma: no cover - must not be reached
+        coro.close()
+        spawned()
+        return MagicMock()
+
+    monkeypatch.setattr(cr, "spawn_guarded_turn", _no_spawn)
+    state = _make_state(tmp_path)
+    state.subagents = None
+    slot = _link(state.get_or_create_slot("chat-1"))
+    slot._queue[:] = [
+        {
+            "id": "X",
+            "content": "restored card",
+            "kind": "",
+            RESTORED_QUEUE_KEY: True,
+            "meta": {"sharedCrewWork": "w-1"},
+        }
+    ]
+
+    drain = asyncio.create_task(cr._start_next_queued_turn(state, slot))
+    await asyncio.wait_for(entered.wait(), timeout=30)
+    # What the interrupt route does after its body read: promote, mark chosen.
+    assert slot.queue_promote_by_id("X")
+    slot._queue[0][RESTORED_SEND_CHOSEN_KEY] = True
+    release.set()
+    started = await asyncio.wait_for(drain, timeout=30)
+
+    assert started is False
+    assert not spawned.called
+    assert [q["id"] for q in slot._queue] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False], ids=["named-card", "queue-head"])
+async def test_a_slot_linked_during_the_drains_await_is_judged_before_the_pop(
+    tmp_path, monkeypatch, named
+):
+    """A card admitted while the slot was unlinked waits through the drain's
+    Shared Crew cancelled-parked check, and the slot is linked during that
+    wait. The card is judged after the wait, before it is popped: dropped, not
+    dispatched, whether a card's send named it or it was next."""
+    from kiro_crew.shared_crew import admission_gate
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class _ParkedCheckThatWaits:
+        enabled = True
+
+        async def _cancelled_parked(self, work_ids):
+            entered.set()
+            await release.wait()
+            return None
+
+    monkeypatch.setattr(admission_gate, "installed_service", lambda: _ParkedCheckThatWaits())
+    spawned = MagicMock()
+
+    def _no_spawn(_state, _slot, coro):  # pragma: no cover - must not be reached
+        coro.close()
+        spawned()
+        return MagicMock()
+
+    monkeypatch.setattr(cr, "spawn_guarded_turn", _no_spawn)
+    state = _make_state(tmp_path)
+    state.subagents = None
+    slot = _busy(state.get_or_create_slot("chat-1"))
+    slot.enqueue_or_run_prompt("queued while unlinked", _never_runs, state)
+    slot.task = None
+    (entry,) = slot._queue
+    entry["meta"]["sharedCrewWork"] = "w-1"
+
+    drain = asyncio.create_task(
+        cr._start_next_queued_turn(state, slot, required_queue_id=entry["id"] if named else None)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=30)
+    _link(slot)
+    release.set()
+    started = await asyncio.wait_for(drain, timeout=30)
+
+    assert started is False
+    assert not spawned.called
+    assert slot._queue == []
+
+
 # ── Constraint-set parity with authorize_target ──────────────────────
 #
 # The constraint set now has two hand-maintained spellings: `authorize_target`
@@ -783,6 +1119,7 @@ _NON_CONTAINMENT_REFUSALS = {
     "caller_unidentified",
     "unattended_caller",
     "app_scoped_caller",
+    "remote_credential_caller",
     "ephemeral_caller",
     "linked_session_caller",
     "mirrored_caller",

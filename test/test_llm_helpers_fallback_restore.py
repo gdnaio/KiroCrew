@@ -13,6 +13,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew.acp.client import AcpError
 from kiro_crew.llm_helpers import (
@@ -99,13 +100,36 @@ class TestProbeFallbackRestore:
         provider.set_model = AsyncMock(side_effect=_move)
         setattr(provider, TURN_FALLBACK_ATTR, ("primary-model", "fb-1"))
 
-        # flake-ok: pre-existing patch of the stdlib asyncio.sleep, scoped to this with-block; moved verbatim; tracked for a de-flake pass
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            result = await stream_and_collect(provider, "test")
+        result = await stream_and_collect(provider, "test")
 
         assert result == "ok"
         provider.set_model.assert_awaited_once_with("primary-model")
         assert getattr(provider, TURN_FALLBACK_ATTR) is None
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_continues_the_same_turn_skips_the_probe(self) -> None:
+        """``probe_restore=False`` (cron's post-token continue on a session the turn
+        just moved off a throttled primary): the marker stays, the model is not
+        touched, and the call streams on the fallback."""
+
+        async def _stream(msg):
+            yield LLMEvent(kind=EVENT_TEXT_CHUNK, text="ok")
+            yield LLMEvent(kind=EVENT_COMPLETE)
+
+        provider = AsyncMock()
+        provider.cancel = AsyncMock()
+        provider.shutdown = AsyncMock()
+        provider.stream = _stream
+        provider.served_model = "fb-1"
+        provider._model = "fb-1"
+        provider.set_model = AsyncMock()
+        setattr(provider, TURN_FALLBACK_ATTR, ("primary-model", "fb-1"))
+
+        result = await stream_and_collect(provider, "test", probe_restore=False)
+
+        assert result == "ok"
+        provider.set_model.assert_not_awaited()
+        assert getattr(provider, TURN_FALLBACK_ATTR) == ("primary-model", "fb-1")
 
 
 class TestFallbackRetryBudgetSingleBody:
@@ -365,7 +389,10 @@ class TestCase275RoutesThroughSharedBudgetBody:
     _TRANSIENT = "Prompt error: {'message': 'Internal error: API Error: Internal server error'}"
 
     @pytest.mark.asyncio
-    async def test_forcing_the_shared_body_to_refuse_drops_candidate_retries(self) -> None:
+    async def test_forcing_the_shared_body_to_refuse_drops_candidate_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import kiro_crew.llm_helpers as lh
         from kiro_crew.llm_helpers import _TRANSIENT_RETRIES
 
         call_count = 0
@@ -391,10 +418,11 @@ class TestCase275RoutesThroughSharedBudgetBody:
             provider.served_model = model_id
 
         provider.set_model = AsyncMock(side_effect=_move)
+        # The wait between attempts is a delay the product computes: zero it at that seam
+        # instead of rebinding asyncio.sleep for the whole worker.
+        monkeypatch.setattr(lh, "transient_retry_delay", lambda attempt: 0.0)
 
         with (
-            # flake-ok: pre-existing patch of the stdlib asyncio.sleep, scoped to this with-block; moved verbatim; tracked for a de-flake pass
-            patch("asyncio.sleep", new_callable=AsyncMock),
             patch.object(FallbackState, "should_retry_active", return_value=False),
             pytest.raises(AcpError),
         ):
@@ -427,14 +455,15 @@ class TestFallbackStorySafety:
         heartbeat logs the story with no redaction of its own."""
         from kiro_crew.llm_helpers import FALLBACK_STORY_ATTR, fallback_story_of
 
+        key = github_classic(seed=1)
         exc = AcpError("boom")
         setattr(
             exc,
             FALLBACK_STORY_ATTR,
-            "AKIAIOSFODNN7EXAMPLE throttled; fallbacks fb-1 also unavailable",
+            f"{key} throttled; fallbacks fb-1 also unavailable",
         )
         story = fallback_story_of(exc)
-        assert "AKIAIOSFODNN7EXAMPLE" not in story
+        assert key not in story
         assert "also unavailable" in story
 
     def test_story_read_survives_hostile_exception_attr(self) -> None:
@@ -547,7 +576,13 @@ class TestFallbackStorySafety:
     def test_budgeted_append_without_story_just_caps(self) -> None:
         from kiro_crew.llm_helpers import append_fallback_story
 
-        assert append_fallback_story("E" * 5000, AcpError("x"), budget=2000) == "E" * 2000
+        text = "word " * 1000
+        assert append_fallback_story(text, AcpError("x"), budget=2000) == text[:1999] + "\u2026"
+
+    def test_budgeted_append_of_one_run_with_no_space_keeps_only_the_mark(self) -> None:
+        from kiro_crew.llm_helpers import append_fallback_story
+
+        assert append_fallback_story("E" * 5000, AcpError("x"), budget=2000) == "\u2026"
 
     def test_negative_and_zero_budgets_mean_empty_not_unbounded(self) -> None:
         """A negative slice drops characters from the END — a negative budget
@@ -568,11 +603,12 @@ class TestFallbackStorySafety:
         from kiro_crew.llm_helpers import FALLBACK_STORY_ATTR, append_fallback_story
 
         exc = AcpError("boom")
-        setattr(exc, FALLBACK_STORY_ATTR, "s" * 500)
-        out = append_fallback_story("E" * 400, exc, budget=500)
+        setattr(exc, FALLBACK_STORY_ATTR, "s s " * 125)
+        error = "word " * 80
+        out = append_fallback_story(error, exc, budget=500)
         assert len(out) == 500
-        assert out.startswith("E" * 250)  # error floor = budget // 2
-        assert "sss" in out  # the story is still present, truncated
+        assert out.startswith(error[:249] + "\u2026")  # error floor = budget // 2
+        assert "s s" in out  # the story is still present, truncated
 
     @pytest.mark.asyncio
     async def test_probe_never_raises_on_hostile_marker_read(self) -> None:

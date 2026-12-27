@@ -1,14 +1,8 @@
 """Tests for the subagent startup watchdog (subagent.py).
 
-Covers ``SubagentManager._is_startup_stalled`` (which a wedged, never-started
-subagent trips) and ``_force_reap(reason="startup_timeout")`` (the clear
-"failed to start" error + tombstone cause it produces).
-
-A subagent whose ``_run_inner`` wedges before launching its runtime (no pid)
-and before its first turn must not sit for the full 1800s deadline and then
-surface a misleading "Reaped after 1800s [turn 0/100]" error. The startup
-watchdog reaps it after a short window with an accurate "Failed to start"
-message, while never touching an agent that is merely awaiting spawn approval.
+A subagent wedged before its runtime starts (no pid) and before its first turn is reaped
+after a short window with "Failed to start", not after the 1800s deadline with
+"Reaped after 1800s [turn 0/100]". An agent awaiting spawn approval is never touched.
 """
 
 from __future__ import annotations
@@ -41,39 +35,57 @@ def _info(**overrides) -> SubagentInfo:
 # ── _is_startup_stalled ──────────────────────────────────────────────
 
 
-def test_stalled_true_when_execution_started_but_no_runtime_or_turn():
+_NOW = 1_000.0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        # Entered _run_inner 200s ago, never launched a runtime, never took a turn.
+        pytest.param(
+            {"_exec_started": _NOW - 200, "_pid": None, "turns": 0},
+            True,
+            id="test_stalled_true_when_execution_started_but_no_runtime_or_turn",
+        ),
+        # An agent awaiting spawn approval never entered _run_inner: with
+        # ``_exec_started`` None it must never trip the watchdog, even though it
+        # has been registered (``started``) far longer than the window.
+        pytest.param(
+            {"started": _NOW - 5_000, "_exec_started": None, "_pid": None, "turns": 0},
+            False,
+            id="test_stalled_false_when_awaiting_approval",
+        ),
+        # A runtime pid means startup is over; a slow first turn must not be reaped.
+        pytest.param(
+            {"_exec_started": _NOW - 600, "_pid": 4242, "turns": 0},
+            False,
+            id="test_stalled_false_when_runtime_launched",
+        ),
+        pytest.param(
+            {
+                "_exec_started": _NOW - 600,
+                "_first_stream_started": _NOW - 590,
+                "_pid": None,
+                "turns": 0,
+            },
+            False,
+            id="test_stalled_false_after_first_provider_stream_begins",
+        ),
+        pytest.param(
+            {"_exec_started": _NOW - 600, "_pid": None, "turns": 1},
+            False,
+            id="test_stalled_false_when_a_turn_was_produced",
+        ),
+        pytest.param(
+            {"_exec_started": _NOW - 30, "_pid": None, "turns": 0},
+            False,
+            id="test_stalled_false_within_startup_window",
+        ),
+    ],
+)
+def test_is_startup_stalled(overrides, expected):
     mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    # entered _run_inner 200s ago, never launched a runtime, never took a turn
-    info = _info(_exec_started=now - 200, _pid=None, turns=0)
-    assert mgr._is_startup_stalled(info, now) is True
-
-
-def test_stalled_false_when_awaiting_approval():
-    """An agent awaiting spawn approval never entered _run_inner.
-
-    ``_exec_started`` is None, so it must NEVER trip the watchdog even though
-    it has been registered (``started``) far longer than the window.
-    """
-    mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    info = _info(started=now - 5_000, _exec_started=None, _pid=None, turns=0)
-    assert mgr._is_startup_stalled(info, now) is False
-
-
-def test_stalled_false_when_runtime_launched():
-    mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    # runtime pid assigned -> past startup; a slow first turn must not be reaped
-    info = _info(_exec_started=now - 600, _pid=4242, turns=0)
-    assert mgr._is_startup_stalled(info, now) is False
-
-
-def test_stalled_false_after_first_provider_stream_begins():
-    mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    info = _info(_exec_started=now - 600, _first_stream_started=now - 590, _pid=None, turns=0)
-    assert mgr._is_startup_stalled(info, now) is False
+    assert mgr._is_startup_stalled(_info(**overrides), _NOW) is expected
 
 
 @pytest.mark.asyncio
@@ -120,20 +132,6 @@ async def test_recovery_execution_resets_the_first_stream_marker():
     await mgr._run_inner(info, "subagent:a1b2c3d4")
 
     assert marker_at_acquire == [None]
-
-
-def test_stalled_false_when_a_turn_was_produced():
-    mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    info = _info(_exec_started=now - 600, _pid=None, turns=1)
-    assert mgr._is_startup_stalled(info, now) is False
-
-
-def test_stalled_false_within_startup_window():
-    mgr = _make_manager(startup_timeout=120)
-    now = 1_000.0
-    info = _info(_exec_started=now - 30, _pid=None, turns=0)
-    assert mgr._is_startup_stalled(info, now) is False
 
 
 # ── _force_reap(reason="startup_timeout") ────────────────────────────
@@ -212,6 +210,24 @@ class TestFirstPromptSilent:
     def test_inside_window_is_not_silent(self):
         assert self._check(self._silent(last_activity=self.NOW - 60.0)) is False
 
+    def test_a_slow_first_answer_is_not_silent_before_nine_minutes(self):
+        """A model that reasons before it answers may send nothing for minutes, and
+        the window is the same for every model: 539 s of silence is no wedge, 541 s is."""
+        assert self._check(self._silent(last_activity=self.NOW - 301.0)) is False
+        assert self._check(self._silent(last_activity=self.NOW - 539.0)) is False
+        assert self._check(self._silent(last_activity=self.NOW - 541.0)) is True
+
+    def test_the_window_ends_a_sweep_before_the_turns_stale_window(self):
+        """At its stale window the turn's own watchdog cancels and re-sends a prompt that
+        got no frame, and the completion that brings disarms this check: a first prompt
+        no frame answers is reaped here first, with this error, one reaper sweep early."""
+        from kiro_crew.acp.session_handle_watchdog import WatchdogSettings
+        from kiro_crew.subagent_manager.monitoring import _FIRST_PROMPT_SILENT_SECS
+        from kiro_crew.subagent_parts.run_limits import _REAPER_INTERVAL
+
+        stale = WatchdogSettings().stale_window_secs
+        assert _FIRST_PROMPT_SILENT_SECS + _REAPER_INTERVAL <= stale
+
     def test_no_pid_is_left_to_the_startup_watchdog(self):
         assert self._check(self._silent(_pid=None)) is False
 
@@ -225,8 +241,9 @@ class TestFirstPromptSilent:
 
         mgr = _make_manager()
         mgr._drain_queue = MagicMock()
-        # Clock last moved at the gate grant, 400 s ago: a long session/new.
-        info = self._silent(last_activity=self.NOW - 400.0)
+        # Clock last moved at the gate grant, past the window: a long session/new.
+        info = self._silent()
+        assert mgr._monitor._is_first_prompt_silent(info, self.NOW) is True
         monkeypatch.setattr(
             subagent_mod, "time", SimpleNamespace(time=lambda: self.NOW, monotonic=lambda: 0.0)
         )
@@ -344,17 +361,10 @@ async def test_force_reap_midrun_tool_parked_keeps_deadline_message():
 
 @pytest.mark.asyncio
 async def test_spawn_with_approval_marks_awaiting_flag_while_parked():
-    """The pre-execution spawn gate must set ``_awaiting_approval`` for the
-    duration of the human approval wait.
+    """The spawn gate sets ``_awaiting_approval`` for the whole human approval wait.
 
-    This is the production wire that ``_force_reap``'s approval-parked branch
-    depends on: without it, a run reaped while parked on an unanswered spawn
-    approval has ``_awaiting_approval`` False and falls through to the generic
-    deadline message — the exact bug this task fixes. The unit tests above
-    hand-set the flag, so only this test catches a regression that stops the
-    gate from setting it. It also pins ``_exec_started is None`` at the wait,
-    which is what makes the reap branch distinguish "never started" from a
-    mid-run tool prompt.
+    The tests above hand-set the flag, so only this one catches the gate not setting it.
+    ``_exec_started is None`` at the wait is what tells "never started" from a mid-run prompt.
     """
     mgr = _make_manager(startup_timeout=120)
 

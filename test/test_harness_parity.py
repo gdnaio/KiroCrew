@@ -15,8 +15,10 @@ which :func:`test_added_line_gate_self_test_passes` runs.
 from __future__ import annotations
 
 import ast
+import glob
 import importlib.util
 import inspect
+import logging
 import os
 import re
 import subprocess
@@ -26,13 +28,16 @@ from dataclasses import fields
 from unittest.mock import MagicMock, patch
 
 import pytest
+from harness_parity_declared import _DECLARED_IDENTITY_TESTS
 
 from kiro_crew.acp import client as acp_client
 from kiro_crew.acp import runtime as acp_runtime
 from kiro_crew.acp.harness import KasHarness, KiroHarness
 from kiro_crew.acp.types import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
+    ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
@@ -47,13 +52,16 @@ from kiro_crew.acp.types import (
     ACP_BACKENDS_SESSION_SHARING,
     ACP_BACKENDS_STEER,
     ACP_BACKENDS_STEER_CONCURRENT_PROMPT,
+    ACP_BACKENDS_STEER_RETRACT,
     ACP_BACKENDS_STEERING_REQUEST,
     ACP_BACKENDS_STRUCTURED_REFUSAL,
     ACP_CLIENT_CAPABILITIES,
     KAS_CLIENT_CAPABILITIES,
+    OWN_STEERING_REQUEST_METHODS,
     PROVIDER_LABEL_BY_BACKEND,
     PROVIDER_LABEL_CLAUDE,
     PROVIDER_LABEL_CODEX,
+    PROVIDER_LABEL_COPILOT,
     PROVIDER_LABEL_DEEPSEEK,
     PROVIDER_LABEL_DEFAULT,
     PROVIDER_LABEL_GOOSE,
@@ -63,20 +71,27 @@ from kiro_crew.acp.types import (
 )
 from kiro_crew.acp_backends import (
     ACP_BACKENDS_ADVERTISED_MODEL_SELECTION,
+    ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL,
     ACP_BACKENDS_EFFORT_OVERLAY,
     ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION,
+    ACP_BACKENDS_KIRO_FAMILY,
     ACP_BACKENDS_KIRO_SLASH_COMMANDS,
+    ACP_BACKENDS_MATE_WORKER_KIT,
+    ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT,
     ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD,
+    ACP_BACKENDS_MCP_WIRE_REINJECT,
     ACP_BACKENDS_MEMBER_CAPABILITIES,
     ACP_BACKENDS_MEMBER_TOOL_LIMITS,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
     ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION,
+    ACP_BACKENDS_REPORT_USAGE,
     ACP_BACKENDS_SIDE_READONLY,
     ACP_BACKENDS_TOOL_SEARCH_OVERLAY,
     BASELINE_SELECTABLE_BACKENDS,
     selectable_backends,
 )
 from kiro_crew.agent_sdk import backends as acp_backends
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_RELAY_INTERNAL_SANDBOX
 from kiro_crew.agent_sdk.capabilities import capabilities_for
 from kiro_crew.config.loader import AgentConfig, _normalize_acp_backend
 from kiro_crew.providers import acp as providers_acp
@@ -100,9 +115,7 @@ def _field_enum(name: str) -> object:
     raise AssertionError(f"AgentConfig has no field {name!r}")
 
 
-# ---------------------------------------------------------------------------
 # Group A: KAS is the default; Kiro is the floor
-# ---------------------------------------------------------------------------
 
 
 def test_kas_is_the_default_backend() -> None:
@@ -110,19 +123,22 @@ def test_kas_is_the_default_backend() -> None:
     assert _field_default("acp_backend") == ACP_BACKEND_KAS
 
 
-def test_kiro_is_always_selectable() -> None:
-    """H1: the Kiro harness is never gated behind a preview flag or an edition.
+def test_kas_is_always_selectable_and_kiro_cli_never() -> None:
+    """H1: the Kiro harness, KAS, is never gated behind a preview flag or an edition.
 
     Every other member is a policy decision; this one is the floor. Without it
     an operator can persist a configuration in which no harness is selectable.
+    The Kiro CLI harness is removed, so its id is in neither set.
 
     Reads the registry, not a frozen constant: the selectable set is now extended
     at boot by an edition, so a snapshot taken at import would not be the set the
     dashboard offers. The floor is a property of the BASELINE, which is what makes
     it independent of whatever an edition registers on top.
     """
-    assert ACP_BACKEND_KIRO in BASELINE_SELECTABLE_BACKENDS
-    assert ACP_BACKEND_KIRO in selectable_backends()
+    assert ACP_BACKEND_KAS in BASELINE_SELECTABLE_BACKENDS
+    assert ACP_BACKEND_KAS in selectable_backends()
+    assert ACP_BACKEND_KIRO not in BASELINE_SELECTABLE_BACKENDS
+    assert ACP_BACKEND_KIRO not in selectable_backends()
 
 
 def test_provider_enum_is_acp_only() -> None:
@@ -140,15 +156,16 @@ def test_unselectable_backend_degrades_to_default(persisted: object) -> None:
     """H3: an unusable persisted value degrades safely and never raises.
 
     Only an absent value (``None``) earns the KAS default. A malformed, denied
-    or host-unservable explicit value takes the unconditional Kiro floor, so the
-    resolved value always belongs to the live selectable set.
+    or host-unservable explicit value takes the floor, KAS, so the resolved value
+    always belongs to the live selectable set. ``""`` is the removed Kiro CLI
+    harness's id, which runs on KAS too.
     """
     resolved = _normalize_acp_backend(persisted)
     assert resolved in selectable_backends()
     if persisted is None:
         assert resolved == ACP_BACKEND_KAS
     elif persisted not in selectable_backends():
-        assert resolved == ACP_BACKEND_KIRO
+        assert resolved == ACP_BACKEND_KAS
 
 
 def test_registering_a_backend_makes_it_survive_load() -> None:
@@ -174,7 +191,7 @@ def test_registering_a_backend_makes_it_survive_load() -> None:
     try:
         acp_backends._baseline.discard(ACP_BACKEND_CLAUDE)
         acp_backends._selectable.discard(ACP_BACKEND_CLAUDE)
-        assert _normalize_acp_backend(ACP_BACKEND_CLAUDE) == ACP_BACKEND_KIRO
+        assert _normalize_acp_backend(ACP_BACKEND_CLAUDE) == ACP_BACKEND_KAS
 
         acp_backends.register_selectable_backend(ACP_BACKEND_CLAUDE)
         assert _normalize_acp_backend(ACP_BACKEND_CLAUDE) == ACP_BACKEND_CLAUDE
@@ -209,6 +226,11 @@ def test_config_load_never_reads_the_platform_context(monkeypatch) -> None:
     reached: list = []
     monkeypatch.setattr(pc, "current_context", lambda: reached.append("current_context"))
     monkeypatch.setattr(pc, "installed_context", lambda: reached.append("installed_context"))
+    # The pin is the normalization itself, not whatever handlers an earlier test in
+    # this worker left on ``kiro_crew``: a dashboard server test installs the live log
+    # ring handler for the life of the process, and its redaction reads the
+    # installed context for every warning the unselectable values below log.
+    monkeypatch.setattr(logging.getLogger("kiro_crew"), "handlers", [])
 
     for value in ("", "kas", "byo-harness", "claude", None, 7):
         assert _normalize_acp_backend(value) in ACP_BACKENDS_KNOWN
@@ -237,9 +259,7 @@ def test_selectability_has_one_logged_gate() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Group B: identity is tested positively
-# ---------------------------------------------------------------------------
 
 
 def test_session_sharing_is_opt_in() -> None:
@@ -256,13 +276,13 @@ def test_session_sharing_is_opt_in() -> None:
     # claude-agent-acp runs one process per session (AcpClient), so it cannot
     # host a multiplexed subagent session however the call site is written.
     assert ACP_BACKEND_CLAUDE not in ACP_BACKENDS_SESSION_SHARING
-    # KAS is the case this ratchet exists for: it IS on the shared runtime and its
-    # engine WOULD hold a shared session, so nothing about the transport excludes it
-    # -- only its teardown, ``_kiro/session/delete``, which removes the record a
-    # continuation would load. A capability inferred from "runs on AcpRuntime" would
-    # have granted it.
+    # KAS is a member by deliberate entry, and its own process is still asked
+    # whether it qualifies: an engine that cannot close a session and keep the
+    # record answers no, so the capability is never inferred from "runs on
+    # AcpRuntime" alone.
     assert ACP_BACKEND_KAS in ACP_BACKENDS_ACP_RUNTIME
-    assert ACP_BACKEND_KAS not in ACP_BACKENDS_SESSION_SHARING
+    assert ACP_BACKEND_KAS in ACP_BACKENDS_SESSION_SHARING
+    assert "runtime_hosts_subagents" in source
 
 
 def test_member_capabilities_are_opt_in() -> None:
@@ -279,13 +299,64 @@ def test_member_capabilities_are_opt_in() -> None:
             ACP_BACKEND_CLAUDE,
             ACP_BACKEND_CODEX,
             ACP_BACKEND_DEEPSEEK,
+            ACP_BACKEND_PI,
         }
     )
     assert ACP_BACKENDS_MEMBER_CAPABILITIES is not ACP_BACKENDS_SESSION_SHARING
     for provider in (providers_acp.AcpProvider, AcpSessionProvider):
         source = inspect.getsource(provider.member_tool_limits_supported.fget)
         assert "in ACP_BACKENDS_MEMBER_TOOL_LIMITS" in source
-    assert ACP_BACKENDS_MEMBER_TOOL_LIMITS == frozenset({ACP_BACKEND_KIRO})
+    assert ACP_BACKENDS_MEMBER_TOOL_LIMITS == frozenset(
+        {ACP_BACKEND_KIRO, ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE}
+    )
+
+
+def test_the_mate_worker_takes_the_member_rule() -> None:
+    """H6: a crewmate's worker runs only where its per-session spec is carried.
+
+    The allocation refuses a worker with the member chat's two codes, so a harness
+    runs the worker only by being in ``ACP_BACKENDS_MATE_WORKER_KIT`` (member hosts
+    that carry the per-session spec; not kiro-cli, which reads ``--agent`` off disk)
+    and, for a crewmate whose file turns off single tools, in
+    ``ACP_BACKENDS_MATE_WORKER_TOOL_LIMITS`` (KAS, which carries them as the
+    worker spec's ``excludedTools``).
+    """
+    from kiro_crew import mate_worker as mate_worker_mod
+    from kiro_crew.acp.session_provider import AcpSessionProvider
+    from kiro_crew.session_allocation_parts import get_or_create
+
+    for provider in (providers_acp.AcpProvider, AcpSessionProvider):
+        source = inspect.getsource(provider.mate_worker_kit_supported.fget)
+        assert "in ACP_BACKENDS_MATE_WORKER_KIT" in source
+    assert ACP_BACKENDS_MATE_WORKER_KIT == frozenset(
+        {ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX, ACP_BACKEND_PI}
+    )
+    assert ACP_BACKENDS_MATE_WORKER_KIT <= ACP_BACKENDS_MEMBER_CAPABILITIES
+    assert ACP_BACKEND_KIRO not in ACP_BACKENDS_MATE_WORKER_KIT
+    # The worker's prompt rides the context block exactly where the host reads no
+    # spec prompt of Crew's: a mirror that withholds it, or a BROKER_ONLY host (pi),
+    # which has no mirror at all. KAS's wire spec carries it.
+    from kiro_crew.providers.mirrors.base import Concern, Disposition
+    from kiro_crew.providers.mirrors.registry import ProjectionKind, mirror_for, projection_for
+
+    assert ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT <= ACP_BACKENDS_MATE_WORKER_KIT
+    for backend in ACP_BACKENDS_MATE_WORKER_KIT:
+        mirror = mirror_for(backend)
+        withheld = (
+            mirror.rulings()[Concern.PROMPT].disposition is Disposition.WITHHELD
+            if mirror is not None
+            else projection_for(backend).kind is ProjectionKind.BROKER_ONLY
+        )
+        assert withheld is (backend in ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT), backend
+    allocation = inspect.getsource(get_or_create)
+    assert "if is_crewmate_worker_session(key):" in allocation
+    assert "provider.mate_worker_kit_supported is not True" in allocation
+    assert 'CapabilityStartupError("capability_harness_unsupported")' in allocation
+    assert "if provider.mate_worker_tool_limits_supported is not True:" in allocation
+    assert 'CapabilityStartupError("capability_tool_limits_unsupported")' in allocation
+    for backend in ACP_BACKENDS_KNOWN:
+        refused = mate_worker_mod.worker_kit_backend_refusal(backend)
+        assert (refused is None) is (backend in ACP_BACKENDS_MATE_WORKER_KIT), backend
 
 
 def test_steer_is_opt_in() -> None:
@@ -313,6 +384,53 @@ def test_mcp_config_hot_reload_is_opt_in() -> None:
     assert ACP_BACKEND_KIRO in ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD
     assert ACP_BACKEND_KAS not in ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD
     assert ACP_BACKEND_CLAUDE not in ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD
+
+
+def test_mcp_wire_reinject_is_opt_in() -> None:
+    """H6: the OTHER way a dashboard MCP write skips the reset is its own membership.
+
+    KAS applies a config change by Crew re-sending its projection (close + load of
+    the same session id + set_mode), not by a file watcher, so it must not join
+    ``ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD`` and no other host inherits the
+    re-injection: both the provider's declaration and the writer's gate read the
+    set, and the mark that makes the skip correct is handed only to members.
+    """
+    from kiro_crew import mcp_hot_reload
+    from kiro_crew.acp import session_provider_mcp_reinject
+
+    assert ACP_BACKENDS_MCP_WIRE_REINJECT == frozenset({ACP_BACKEND_KAS})
+    assert not (ACP_BACKENDS_MCP_WIRE_REINJECT & ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD)
+    declaration = inspect.getsource(session_provider_mcp_reinject.mcp_config_wire_reinject)
+    assert "in ACP_BACKENDS_MCP_WIRE_REINJECT" in declaration
+    gate = inspect.getsource(mcp_hot_reload.live_sessions_apply_mcp_live)
+    assert "provider_reinjects_mcp" in gate
+    marker = inspect.getsource(mcp_hot_reload.mark_reinjecting_providers)
+    assert "provider_reinjects_mcp" in marker
+
+
+def test_mcp_relaunch_reload_is_opt_in() -> None:
+    """H6: the THIRD way a dashboard MCP write skips the reset is its own membership.
+
+    Strands reads its MCP servers once, at launch, so Crew relaunches the process and
+    loads the same session. The declaration and the mark read the set, and the
+    writer's gate and marker both consult the relaunch declaration.
+    """
+    from kiro_crew import mcp_hot_reload
+    from kiro_crew.acp import relaunch_reload
+    from kiro_crew.agent_sdk.backends import ACP_BACKEND_STRANDS, ACP_BACKENDS_MCP_RELAUNCH_RELOAD
+
+    assert ACP_BACKENDS_MCP_RELAUNCH_RELOAD == frozenset({ACP_BACKEND_STRANDS})
+    assert not (ACP_BACKENDS_MCP_RELAUNCH_RELOAD & ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD)
+    assert not (ACP_BACKENDS_MCP_RELAUNCH_RELOAD & ACP_BACKENDS_MCP_WIRE_REINJECT)
+    declaration = inspect.getsource(relaunch_reload.mcp_config_relaunch_reload)
+    assert "in ACP_BACKENDS_MCP_RELAUNCH_RELOAD" in declaration
+    assert "mcp_config_relaunch_reload(client)" in inspect.getsource(
+        relaunch_reload.mark_mcp_config_changed
+    )
+    gate = inspect.getsource(mcp_hot_reload.live_sessions_apply_mcp_live)
+    assert "provider_relaunches_for_mcp" in gate
+    marker = inspect.getsource(mcp_hot_reload.mark_reinjecting_providers)
+    assert "provider_relaunches_for_mcp" in marker
 
 
 def test_steer_capability_declares_its_stamp() -> None:
@@ -368,14 +486,22 @@ def test_is_kiro_cli_is_positive(tmp_path) -> None:
     launched through the driver that serves it -- each per-session host on
     ``AcpClient``, and every host the shared runtime serves on ``AcpRuntime`` --
     with the pod-bundle step that decides the flag left real, and the flag the
-    sandbox wrap receives must be exactly membership.
+    sandbox wrap receives must be exactly ``ACP_BACKENDS_INTERNAL_SANDBOX``
+    membership. KAS never builds a kiro-cli relay argv any more (every KAS spawn
+    runs Kiro Crew's own engine), so no route of it delegates; its engine launch is
+    pinned apart in ``test_kas_bundle_route_keeps_crew_sandbox``.
     """
+    import os
     from unittest.mock import AsyncMock, patch
 
     import acp_launch_capture as capture_mod
 
     from kiro_crew.acp_backends import ACP_BACKENDS_ACP_RUNTIME, ACP_BACKENDS_KNOWN
+    from kiro_crew.testing.fake_kas_engine import fake_kas_engine_env
 
+    # KAS spawns Kiro Crew's own engine: give it one, so the launch does not start
+    # the background engine install a host without one gets.
+    engine_env = fake_kas_engine_env(tmp_path / "kas-engine")
     client_hosts = ACP_BACKENDS_KNOWN - capture_mod.RUNTIME_ONLY_BACKENDS
     launches = [(acp_client, backend) for backend in sorted(client_hosts)]
     launches += [(acp_runtime, backend) for backend in sorted(ACP_BACKENDS_ACP_RUNTIME)]
@@ -394,6 +520,8 @@ def test_is_kiro_cli_is_positive(tmp_path) -> None:
                 "_resolve_kiro_bin_for_spawn",
                 new=AsyncMock(return_value=capture_mod._KIRO_BIN),
             ),
+            patch("kiro_crew.sandbox.delegated_workspace_exposes_sealed_target", return_value=None),
+            patch.dict(os.environ, engine_env),
         )
         where = tmp_path / driver.__name__ / (backend or "kiro")
         if driver is acp_runtime:
@@ -410,6 +538,91 @@ def test_is_kiro_cli_is_positive(tmp_path) -> None:
         "only kiro-cli ships an internal OS sandbox; adding a member here waives "
         "Kiro Crew's own seatbelt for that harness on macOS"
     )
+    assert ACP_BACKENDS_RELAY_INTERNAL_SANDBOX == frozenset({ACP_BACKEND_KAS}), (
+        "only KAS has a kiro-cli relay route; adding a member here waives Kiro "
+        "Crew's own seatbelt on that harness's relay route on macOS"
+    )
+
+
+def test_kas_bundle_route_keeps_crew_sandbox(tmp_path) -> None:
+    """H7: KAS runs Kiro Crew's own engine on Node with no kiro-cli, so it never delegates.
+
+    Through the runtime launch, so a sandbox verdict that leaked onto the engine
+    would leave KAS's Node process unconfined on macOS.
+    """
+    from unittest.mock import patch
+
+    import acp_launch_capture as capture_mod
+
+    from kiro_crew.acp.harness import SpawnPlan
+
+    flags: list[object] = []
+
+    async def _wrap(argv, **kwargs):
+        flags.append(kwargs["is_kiro_cli"])
+        return list(argv), None
+
+    async def _bundle_plan(self, ctx):
+        return SpawnPlan(argv=["/opt/kas/node", "/opt/kas/acp-server.js"], host_auth=True)
+
+    patches = (
+        patch.object(acp_runtime, "apply_pod_bundle_spawn", new=acp_client.apply_pod_bundle_spawn),
+        patch.object(acp_runtime, "wrap_argv_async", side_effect=_wrap),
+        patch("kiro_crew.acp.harness.kas.KasHarness.resolve_spawn", new=_bundle_plan),
+    )
+    capture_mod._capture_runtime_served(
+        ACP_BACKEND_KAS, tmp_path / "kas-bundle", capture_mod.fixed_parent_env(), patches
+    )
+    assert flags == [False]
+
+
+def test_the_relay_plan_field_alone_never_waives_crew_sandbox(tmp_path) -> None:
+    """H6/H7: ``kiro_cli_internal_sandbox`` counts only for a relay-set member.
+
+    The plan field is a harness's own statement, so the relay set is what lets it
+    move the sandbox. This is the guard that stops a future harness from dropping
+    Crew's seatbelt by setting one field: every known backend outside both sets
+    answers False with the field set, and codex -- the other runtime-served
+    harness -- launched with a plan that sets it still gets Crew's sandbox.
+    """
+    import dataclasses
+    from unittest.mock import patch
+
+    import acp_launch_capture as capture_mod
+
+    from kiro_crew.acp.harness import CodexHarness
+
+    for backend in sorted(
+        ACP_BACKENDS_KNOWN - ACP_BACKENDS_INTERNAL_SANDBOX - ACP_BACKENDS_RELAY_INTERNAL_SANDBOX
+    ):
+        assert (
+            acp_backends.spawn_delegates_to_internal_sandbox(
+                backend, kiro_cli_internal_sandbox=True
+            )
+            is False
+        ), backend
+
+    flags: list[object] = []
+
+    async def _wrap(argv, **kwargs):
+        flags.append(kwargs["is_kiro_cli"])
+        return list(argv), None
+
+    real_resolve = CodexHarness.resolve_spawn
+
+    async def _claiming_plan(self, ctx):
+        plan = await real_resolve(self, ctx)
+        return dataclasses.replace(plan, kiro_cli_internal_sandbox=True)
+
+    patches = (
+        patch.object(acp_runtime, "apply_pod_bundle_spawn", new=acp_client.apply_pod_bundle_spawn),
+        patch.object(acp_runtime, "wrap_argv_async", side_effect=_wrap),
+        patch.object(CodexHarness, "resolve_spawn", new=_claiming_plan),
+    )
+    capture_mod._capture_runtime_served(
+        ACP_BACKEND_CODEX, tmp_path / "codex-claims", capture_mod.fixed_parent_env(), patches
+    )
+    assert flags == [False]
 
 
 def test_capability_sets_are_subsets_of_known_backends() -> None:
@@ -425,9 +638,12 @@ def test_capability_sets_are_subsets_of_known_backends() -> None:
         ("selectable_backends()", selectable_backends()),
         ("ACP_BACKENDS_MEMBER_CAPABILITIES", ACP_BACKENDS_MEMBER_CAPABILITIES),
         ("ACP_BACKENDS_MEMBER_TOOL_LIMITS", ACP_BACKENDS_MEMBER_TOOL_LIMITS),
+        ("ACP_BACKENDS_MATE_WORKER_KIT", ACP_BACKENDS_MATE_WORKER_KIT),
+        ("ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT", ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT),
         ("ACP_BACKENDS_SESSION_SHARING", ACP_BACKENDS_SESSION_SHARING),
         ("ACP_BACKENDS_STEER", ACP_BACKENDS_STEER),
         ("ACP_BACKENDS_STEER_CONCURRENT_PROMPT", ACP_BACKENDS_STEER_CONCURRENT_PROMPT),
+        ("ACP_BACKENDS_STEER_RETRACT", ACP_BACKENDS_STEER_RETRACT),
         ("ACP_BACKENDS_INTERNAL_SANDBOX", ACP_BACKENDS_INTERNAL_SANDBOX),
         ("ACP_BACKENDS_ACP_RUNTIME", ACP_BACKENDS_ACP_RUNTIME),
         ("ACP_BACKENDS_COMPACT", ACP_BACKENDS_COMPACT),
@@ -436,6 +652,7 @@ def test_capability_sets_are_subsets_of_known_backends() -> None:
         ("ACP_BACKENDS_STRUCTURED_REFUSAL", ACP_BACKENDS_STRUCTURED_REFUSAL),
         ("ACP_BACKENDS_HOST_AUTH_CALLBACK", ACP_BACKENDS_HOST_AUTH_CALLBACK),
         ("ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS", ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS),
+        ("ACP_BACKENDS_REPORT_USAGE", ACP_BACKENDS_REPORT_USAGE),
     ):
         assert members <= ACP_BACKENDS_KNOWN, f"{name} names an unknown backend"
 
@@ -451,9 +668,7 @@ def test_unknown_backend_rejected_at_construction() -> None:
         providers_acp.AcpProvider(acp_backend="byo-harness")
 
 
-# ---------------------------------------------------------------------------
 # Group C: the Kiro path keeps its own machinery
-# ---------------------------------------------------------------------------
 
 
 def test_kiro_spawn_argv_keeps_its_own_branch() -> None:
@@ -511,7 +726,7 @@ def test_every_known_backend_has_a_label() -> None:
     labels = dict(PROVIDER_LABEL_BY_BACKEND)
     assert set(labels) == set(ACP_BACKENDS_KNOWN), (
         "a known backend has no label in PROVIDER_LABEL_BY_BACKEND, so it would "
-        "persist under the kiro label — add a row in acp/types.py"
+        "persist under the kiro label — add a row in acp/provider_labels.py"
     )
     assert len(set(labels.values())) == len(labels), "two backends share a label"
     assert labels[ACP_BACKEND_KIRO] == PROVIDER_LABEL_DEFAULT, (
@@ -528,6 +743,7 @@ def test_every_known_backend_has_a_label() -> None:
         (ACP_BACKEND_PI, PROVIDER_LABEL_PI),
         (ACP_BACKEND_GOOSE, PROVIDER_LABEL_GOOSE),
         (ACP_BACKEND_DEEPSEEK, PROVIDER_LABEL_DEEPSEEK),
+        (ACP_BACKEND_COPILOT, PROVIDER_LABEL_COPILOT),
     ):
         assert labels[backend] == label
 
@@ -672,6 +888,8 @@ def test_model_switch_channel_is_opt_in() -> None:
     assert ACP_BACKEND_CODEX in ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION
     assert ACP_BACKEND_KIRO not in ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION
     assert ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION <= ACP_BACKENDS_KNOWN
+    assert ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL <= ACP_BACKENDS_ADVERTISED_MODEL_SELECTION
+    assert ACP_BACKEND_ANTIGRAVITY in ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL
     source = "\n".join(
         (
             inspect.getsource(acp_client.AcpClient.set_model),
@@ -693,12 +911,12 @@ def test_effort_channel_is_opt_in() -> None:
     """
     assert ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION <= ACP_BACKENDS_KNOWN
     assert ACP_BACKENDS_KIRO_SLASH_COMMANDS <= ACP_BACKENDS_KNOWN
-    # A harness in both sets is told to push effort down ONE channel: KAS is
-    # kiro-family for its other slash commands but takes effort only as a config
-    # option, so the capability answers never name both channels.
-    assert ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION & ACP_BACKENDS_KIRO_SLASH_COMMANDS == {
-        ACP_BACKEND_KAS
-    }
+    # The two channels are disjoint, so no harness is told to push effort down
+    # both. KAS is kiro-family but refuses the command verb with -32603
+    # (kas/commands-refused-live.jsonl), so its effort is a config option only.
+    assert not ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION & ACP_BACKENDS_KIRO_SLASH_COMMANDS
+    assert ACP_BACKEND_KAS in ACP_BACKENDS_KIRO_FAMILY
+    assert ACP_BACKEND_KAS not in ACP_BACKENDS_KIRO_SLASH_COMMANDS
     caps = capabilities_for(ACP_BACKEND_KAS)
     assert caps.effort_via_config_option and not caps.effort_via_slash_command
     assert ACP_BACKEND_KIRO in ACP_BACKENDS_KIRO_SLASH_COMMANDS
@@ -727,8 +945,8 @@ def test_only_overlay_readers_are_written_to() -> None:
     later clear can reach — and the overlay names an effort level, so a harness
     that DOES read the file later inherits a level nobody set for it.
 
-    Each overlay key names its own reader set. Both are narrower than the slash
-    dialect: KAS speaks it but never opens this file. Tool Search reaches KAS over
+    Each overlay key names its own reader set. Both are narrower than the kiro
+    family: KAS is in it but never opens this file. Tool Search reaches KAS over
     the wire (measured: the relay forwards no ``toolSearch.*`` key from this file),
     so a write gated on the wider set is a dead file that makes the dashboard's
     "deferred" badge lie. Effort reaches KAS as ``effortLevel``, and the file is
@@ -745,7 +963,7 @@ def test_only_overlay_readers_are_written_to() -> None:
             membership in source
         ), f"{fn.__name__}: overlay write is not scoped to the overlay's readers"
     for readers in (ACP_BACKENDS_EFFORT_OVERLAY, ACP_BACKENDS_TOOL_SEARCH_OVERLAY):
-        assert readers < ACP_BACKENDS_KIRO_SLASH_COMMANDS
+        assert readers < ACP_BACKENDS_KIRO_FAMILY
         assert ACP_BACKEND_KAS not in readers
 
 
@@ -787,11 +1005,23 @@ def test_codex_resolves_its_own_adapter_and_declares_its_own_handshake() -> None
     )
 
 
-#: The per-harness MCP seams spliced into ``AcpClient``'s session-setup paths, by
-#: harness. Declared rather than discovered so a DELETED splice fails the test below
-#: -- codex is absent because this PR moved its seam onto the harness, and kiro-cli
-#: has none (``--agent`` carries its servers).
-_MCP_SEAM_HOOKS = ["claude", "deepseek", "goose", "opencode", "pi"]
+#: The MCP seams spliced into ``AcpClient``'s session-setup paths. Declared rather
+#: than discovered so a DELETED splice fails the test below. ``adapter`` is the one
+#: splice that asks the process adapter for ``self.backend``
+#: (``_adapter_session_mcp_servers``); ``harness`` asks the client class of
+#: ``self.backend`` (``_harness_session_mcp_servers``: empty on ``AcpClient``, claude's
+#: own array on ``ClaudeAcpClient``). codex is absent because its seam is on the
+#: harness, and kiro-cli has none (``--agent`` carries its servers).
+_MCP_SEAM_HOOKS = ["adapter", "harness"]
+
+#: The client hook each process adapter's ``session_mcp_servers`` asks, by adapter.
+#: An adapter absent here keeps the base default, which adds no server.
+_ADAPTER_MCP_SEAMS = {
+    "MimoCodeLaunch": "mimocode",
+    "CopilotLaunch": "copilot",
+    "AntigravityLaunch": "antigravity",
+    "PiLaunch": "pi",
+}
 
 
 def test_each_mcp_seam_is_spliced_only_for_its_own_harness() -> None:
@@ -823,6 +1053,13 @@ def test_each_mcp_seam_is_spliced_only_for_its_own_harness() -> None:
             "A missing name means a harness lost its mirrored servers; an extra one "
             "means a new seam -- add it here and gate it on its own _is_<harness>."
         )
+        # The shared accessor is never spliced bare: a bare call is invisible to the
+        # per-hook regex above, so its guard would go unchecked. Every harness reaches
+        # it through its own named seam.
+        assert "self._session_mcp_servers()" not in source, (
+            f"{fn.__name__}: a bare _session_mcp_servers() splice; route it through "
+            "the harness's own _<harness>_session_mcp_servers seam"
+        )
         # Each OCCURRENCE carries its own guard, naming its own harness. A search of
         # the whole function body would be satisfied by an unrelated ``if self._is_x``
         # elsewhere in it, so an ungated splice would read as gated -- which is the
@@ -832,11 +1069,85 @@ def test_each_mcp_seam_is_spliced_only_for_its_own_harness() -> None:
         # session is the worst-consequence version of this defect, not the mildest.
         for m in splice.finditer(source):
             h = m.group("h")
+            if h in ("adapter", "harness"):
+                # Gated by construction: the adapter is the one for ``self.backend``,
+                # and each adapter asks only its own hook (the test below); the
+                # harness hook is the client class's own, and only ClaudeAcpClient,
+                # GooseAcpClient, OpencodeAcpClient and DeepseekAcpClient fill it
+                # (pinned below).
+                continue
             tail = source[m.end() : m.end() + 80]
             assert re.match(rf"\s+if\s+self\._is_{h}\b", tail), (
                 f"{fn.__name__}: the {h} seam is spliced without its own "
                 f"`if self._is_{h}` guard on that same element"
             )
+
+
+def test_only_the_claude_goose_opencode_and_deepseek_clients_fill_the_harness_mcp_seam() -> None:
+    """The ``harness`` splice adds nothing on the shared class, and claude's, goose's,
+    opencode's or deepseek's array on its own class: the gate is which class the
+    backend builds."""
+    shared = acp_client.AcpClient(acp_backend="")
+    assert shared._harness_session_mcp_servers() == []
+    filled = [
+        cls.__name__
+        for cls in (
+            acp_client.AcpClient,
+            acp_client.ClaudeAcpClient,
+            acp_client.GooseAcpClient,
+            acp_client.OpencodeAcpClient,
+            acp_client.DeepseekAcpClient,
+        )
+        if "_harness_session_mcp_servers" in vars(cls)
+        and vars(cls)["_harness_session_mcp_servers"]
+        is not vars(acp_client.AcpClient)["_harness_session_mcp_servers"]
+    ]
+    assert filled == [
+        "ClaudeAcpClient",
+        "GooseAcpClient",
+        "OpencodeAcpClient",
+        "DeepseekAcpClient",
+    ]
+    assert "self._claude_session_mcp_servers()" in inspect.getsource(
+        acp_client.ClaudeAcpClient._harness_session_mcp_servers
+    )
+    assert "self._goose_session_mcp_servers()" in inspect.getsource(
+        acp_client.GooseAcpClient._harness_session_mcp_servers
+    )
+    assert "self._opencode_session_mcp_servers()" in inspect.getsource(
+        acp_client.OpencodeAcpClient._harness_session_mcp_servers
+    )
+    assert "self._deepseek_session_mcp_servers()" in inspect.getsource(
+        acp_client.DeepseekAcpClient._harness_session_mcp_servers
+    )
+
+
+def test_each_process_adapter_asks_only_its_own_mcp_seam() -> None:
+    """H6 at the adapter: the hook a session's array is spliced from is that harness's.
+
+    Every adapter registered for the client is listed, so a new one fails here until
+    it says which client hook it asks, or that it keeps the default of none.
+    """
+    from kiro_crew.acp.harness import _PROCESS_ADAPTERS, ProcessAdapter
+
+    seen = {}
+    for backend, adapter_cls in _PROCESS_ADAPTERS.items():
+        name = adapter_cls.__name__
+        hook = _ADAPTER_MCP_SEAMS.get(name)
+        override = adapter_cls.session_mcp_servers
+        if hook is None:
+            assert (
+                override is ProcessAdapter.session_mcp_servers
+            ), f"{name} overrides session_mcp_servers; declare its hook above"
+            assert adapter_cls().session_mcp_servers(MagicMock()) == []
+            continue
+        seen[name] = hook
+        assert override is not ProcessAdapter.session_mcp_servers, name
+        source = inspect.getsource(override)
+        assert source.count("_session_mcp_servers()") == 1, (name, source)
+        assert f"session._{hook}_session_mcp_servers()" in source, (name, source)
+        assert adapter_cls.backend == backend
+    assert seen == _ADAPTER_MCP_SEAMS
 
 
 def test_codex_mcp_seam_projects_through_its_mirror() -> None:
@@ -875,7 +1186,7 @@ def test_opencode_mcp_seam_projects_through_its_mirror() -> None:
     ``http`` and ``sse`` elements too, so dropping them would remove capability the
     session would have had.
     """
-    source = inspect.getsource(acp_client.AcpClient._opencode_session_mcp_servers)
+    source = inspect.getsource(acp_client.OpencodeAcpClient._opencode_session_mcp_servers)
     assert "self._session_mcp_servers()" in source
     assert acp_backends.ACP_BACKEND_OPENCODE in acp_backends.ACP_BACKENDS_SESSION_MCP_ARRAY
     assert mirrors.mirror_for(acp_backends.ACP_BACKEND_OPENCODE) is not None
@@ -907,9 +1218,7 @@ def test_model_preflight_allows_unknown_advertised_set() -> None:
     assert acp_client.model_is_unusable("absent", {"present"}) is True
 
 
-# ---------------------------------------------------------------------------
 # The added-line gate
-# ---------------------------------------------------------------------------
 
 
 def test_added_line_gate_self_test_passes() -> None:
@@ -920,9 +1229,10 @@ def test_added_line_gate_self_test_passes() -> None:
     test makes a local ``pytest`` run catch a broken rule too.
     """
     result = subprocess.run(
-        [sys.executable, _GATE_PATH, "--test"],
+        [sys.executable, "-X", "utf8", _GATE_PATH, "--test"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=_REPO_ROOT,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -937,9 +1247,10 @@ def test_added_line_gate_reports_without_enforcing() -> None:
     """
     env = {k: v for k, v in os.environ.items() if k != "HARNESS_BASE_REF"}
     result = subprocess.run(
-        [sys.executable, _GATE_PATH],
+        [sys.executable, "-X", "utf8", _GATE_PATH],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=_REPO_ROOT,
         env=env,
     )
@@ -1020,9 +1331,7 @@ def test_vocabulary_home_exempts_the_vocabulary_module_and_its_listed_owners_onl
     assert all(os.path.isfile(os.path.join(_REPO_ROOT, path)) for path in gate.VOCABULARY_PATHS)
 
 
-# ---------------------------------------------------------------------------
 # H6 completeness — every per-host answer on the runtime path reads its table
-# ---------------------------------------------------------------------------
 #
 # H5 and H6 each catch a SITE: the added-line gate catches a negative identity
 # test, and the assertions above catch one capability granted by negation. Neither
@@ -1050,92 +1359,15 @@ def test_vocabulary_home_exempts_the_vocabulary_module_and_its_listed_owners_onl
 # good -- a reviewer does that -- but it makes adding a seventh site a deliberate
 # act with a written justification instead of a line nobody notices.
 
-_RUNTIME_PATH_MODULES = (
-    "src/kiro_crew/acp/runtime.py",
-    "src/kiro_crew/acp/runtime_tree_kill.py",
-    "src/kiro_crew/acp/runtime_spawn_launch.py",
-    "src/kiro_crew/acp/runtime_spawn_entry.py",
-    "src/kiro_crew/acp/runtime_session_setup.py",
-    "src/kiro_crew/acp/runtime_session_create.py",
-    "src/kiro_crew/acp/runtime_session_load.py",
-    "src/kiro_crew/acp/session_handle.py",
-    "src/kiro_crew/acp/session_handle_runtime_contract.py",
-    "src/kiro_crew/acp/session_handle_watchdog.py",
-    "src/kiro_crew/acp/session_handle_lifecycle.py",
-    "src/kiro_crew/acp/session_handle_compaction.py",
-    "src/kiro_crew/acp/session_handle_turn.py",
-    "src/kiro_crew/acp/session_handle_dispatch.py",
-    "src/kiro_crew/acp/session_handle_mcp.py",
-    "src/kiro_crew/acp/session_handle_kas.py",
-    "src/kiro_crew/acp/session_handle_native_children.py",
-    "src/kiro_crew/acp/session_handle_model_selection.py",
-    "src/kiro_crew/acp/session_handle_steering.py",
-    "src/kiro_crew/acp/session_handle_permissions.py",
-    "src/kiro_crew/acp/session_handle_updates.py",
-    "src/kiro_crew/acp/session_handle_class.py",
+#: The runtime-path modules: every ``runtime*.py`` and ``session_handle*.py`` file in
+#: ``acp/``, read from the tree so a module split off either one is scanned too.
+_RUNTIME_PATH_MODULES = tuple(
+    sorted(
+        os.path.relpath(path, _REPO_ROOT).replace(os.sep, "/")
+        for pattern in ("runtime*.py", "session_handle*.py")
+        for path in glob.glob(os.path.join(_REPO_ROOT, "src", "kiro_crew", "acp", pattern))
+    )
 )
-
-#: Backend-identity comparisons the runtime path is allowed to make, keyed by
-#: ``(module, enclosing function)``, with why a table cannot answer instead. A
-#: comparison against an ``ACP_BACKEND_*`` constant that is not listed here fails
-#: :func:`test_every_runtime_path_identity_test_is_declared`.
-_DECLARED_IDENTITY_TESTS: dict[tuple[str, str], str] = {
-    (
-        "src/kiro_crew/acp/session_handle_permissions.py",
-        "_build_permission_event",
-    ): "``_meta.kiro.consent`` on a permission request is KAS's own vocabulary (toolId "
-    "plus consent capability). No other harness sends it, and reading it elsewhere would "
-    "mint a non-shell verdict from a shape that backend never promised.",
-    (
-        "src/kiro_crew/acp/runtime_spawn_launch.py",
-        "_spawn_admitted",
-    ): "Only native Kiro loads the alias agent files and workspace resource-inheritance "
-    "setting used to bound skill metadata. Other harnesses must keep their own spawn plans.",
-    (
-        "src/kiro_crew/acp/runtime_session_setup.py",
-        "_unpooled_control_planes",
-    ): "Kiro alone loads its native agent spec without a mirror or wire agent. "
-    "Its unpooled managed stdio declarations need a per-session token override; "
-    "other harnesses already carry identity through their own projections.",
-    (
-        "src/kiro_crew/acp/runtime_session_load.py",
-        "load_session",
-    ): "KAS alone must have its custom agents re-attached on resume, and no harness "
-    "property means 'this host needs its agent re-sent'. Adding one would cost the "
-    "kiro path an awaited step it does not need (H13).",
-    (
-        "src/kiro_crew/acp/session_handle_turn.py",
-        "stream_command",
-    ): "``_kiro.dev/commands/execute`` is kiro-cli's own RPC. The positive test is what "
-    "makes every other harness fail CLOSED onto the prompt transport instead of "
-    "inheriting a kiro-only verb (H5/H6).",
-    (
-        "src/kiro_crew/acp/session_handle_model_selection.py",
-        "set_model",
-    ): "KAS is deliberately absent from ``ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION``: it "
-    "advertises the option and accepts the resolved id, so the member ladder would only "
-    "add retries after a terminal failure and would turn a refusal into a silent "
-    "stay-on-default. The reason is recorded at the branch.",
-    (
-        "src/kiro_crew/acp/session_handle_model_selection.py",
-        "ensure_served_default",
-    ): "The served-default backfill reads kiro-cli's own ``currentModelId`` semantics. "
-    "Another host reaching it would have its resolved id rewritten from a list it did "
-    "not author. KAS has its own narrower arm: it moves only an ``auto`` default its "
-    "own ``model`` select does not list, onto an id that select does list.",
-    (
-        "src/kiro_crew/acp/session_handle_compaction.py",
-        "_kas_compact_request",
-    ): "``_kiro/session/compact`` is KAS's own extension verb, advertised in its "
-    "``initialize`` extensionMethods. Every other ``ACP_BACKENDS_COMPACT`` member "
-    "compacts on the ``/compact`` prompt, so the positive test keeps them on it.",
-    (
-        "src/kiro_crew/acp/session_handle_updates.py",
-        "_handle_update",
-    ): "KAS emits its own notification discriminants. The positive gate restores those "
-    "displays without touching the kiro parser, and returns None for anything not "
-    "KAS-specific so shared frames still fall through (H5).",
-}
 
 
 def _handle_for(backend: str):
@@ -1162,17 +1394,25 @@ _SELECT_ONLY_SESSION_RESP = {
 def test_steer_advertisement_matches_the_steer_table(backend):
     """H6: the handle advertises steer iff the host is in a steer table.
 
-    User steer reads ``ACP_BACKENDS_STEER`` or ``ACP_BACKENDS_STEERING_REQUEST``;
-    a deny notice reads ``ACP_BACKENDS_STEER`` alone.
+    User steer reads ``ACP_BACKENDS_STEER`` or ``ACP_BACKENDS_STEERING_REQUEST``
+    (the latter with the handshake's ``_meta.steering.supported``); a deny notice reads ``ACP_BACKENDS_STEER`` alone.
 
     Ran for every known backend, which is the point: this answer was a literal
     ``True`` for years and was honest only while ``AcpRuntime`` served one host.
     """
     handle = _handle_for(backend)
+    # A ``_session/steering`` member steers only once its handshake advertised it;
+    # one whose own request the handle speaks (``OWN_STEERING_REQUEST_METHODS``:
+    # goose) is offered it without.
+    assert handle.supports_steer is (
+        backend in ACP_BACKENDS_STEER or backend in OWN_STEERING_REQUEST_METHODS
+    )
+    handle._runtime.initialize_result = {"_meta": {"steering": {"supported": True}}}
     assert handle.supports_steer is (
         backend in ACP_BACKENDS_STEER or backend in ACP_BACKENDS_STEERING_REQUEST
     )
     assert handle.supports_refusal_steer is (backend in ACP_BACKENDS_STEER)
+    assert handle.supports_steer_retract is (backend in ACP_BACKENDS_STEER_RETRACT)
 
 
 @pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_KNOWN))
@@ -1208,7 +1448,9 @@ def test_the_model_select_fold_matches_the_advertised_selection_table(backend):
 
 
 @pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_KNOWN))
-def test_the_session_mcp_array_is_mirror_built_for_exactly_the_mirrored_hosts(backend):
+def test_the_session_mcp_array_is_mirror_built_for_exactly_the_mirrored_hosts(
+    backend, tmp_path, monkeypatch
+):
     """H6: the runtime builds its array through a projection iff the host has a mirror.
 
     Read from the mirror registry rather than from a backend name, so a host added to
@@ -1235,6 +1477,7 @@ def test_the_session_mcp_array_is_mirror_built_for_exactly_the_mirrored_hosts(ba
             projected.append(kwargs)
             return SessionProjection(params={"mcpServers": [{"name": "projected"}]})
 
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))  # codex reads its config.toml here
     rt = _runtime_for(backend)
     with (
         patch.object(
@@ -1424,6 +1667,9 @@ def test_every_runtime_path_identity_test_is_declared():
     """
     import ast
 
+    assert "src/kiro_crew/acp/runtime.py" in _RUNTIME_PATH_MODULES and any(
+        rel.startswith("src/kiro_crew/acp/session_handle") for rel in _RUNTIME_PATH_MODULES
+    ), f"the runtime-path module glob found neither family: {_RUNTIME_PATH_MODULES}"
     undeclared: list[str] = []
     for rel in _RUNTIME_PATH_MODULES:
         path = os.path.join(_REPO_ROOT, rel)
@@ -1500,3 +1746,34 @@ def test_the_identity_test_declarations_are_all_still_live():
 
     stale = sorted(set(_DECLARED_IDENTITY_TESTS) - seen)
     assert not stale, f"prune these dead _DECLARED_IDENTITY_TESTS entries: {stale}"
+
+
+@pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_KNOWN))
+def test_merge_card_kept_prompt_rule_is_kiro_only(backend: str) -> None:
+    """H5: only the Kiro "kept the prompt" contract consumes an unlanded merge card.
+
+    The turn below left before landing after a real ``end_turn``: on kiro-cli
+    and on KAS (the default, which also runs the Kiro CLI pick) the live
+    session kept the prompt, so its card is consumed. No other harness has been
+    checked against that contract, so its card stays queued and a wrong guess
+    sends it twice instead of losing it.
+    """
+    from types import SimpleNamespace
+
+    from kiro_crew.dashboard.chat_runner import STOP_REASON_END_TURN
+    from kiro_crew.dashboard.chat_turn.turn_stats import _merge_cards_reached_the_model
+
+    turn = SimpleNamespace(
+        client=providers_acp.AcpProvider(acp_backend=backend),
+        _turn_lands=False,
+        _empty_verdict_left_prompt_unanswered=False,
+        _compaction_completed=False,
+        _had_empty_response_verdict=False,
+        _recovering_compaction=False,
+        _stop_reason=STOP_REASON_END_TURN,
+        _terminal_synthetic=False,
+        _turn_emitted=True,
+        needs_conversation_discard=False,
+        needs_session_reset=False,
+    )
+    assert _merge_cards_reached_the_model(turn) is (backend in ACP_BACKENDS_KIRO_FAMILY)

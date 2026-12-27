@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -97,4 +97,39 @@ def test_wall_clock_outside_datetime_range_is_refused_without_creating_a_job(cal
     assert result == (
         "Error: 9999-12-31 23:59 in America/Los_Angeles is outside the supported date range"
     )
+    assert jobs == []
+
+
+def test_relative_at_time_past_year_2100_is_refused_without_creating_a_job(call_tool):
+    # "in 999999999 hours" parses to a time ~116,000 years out. The dashboard
+    # route and the CLI refuse it at the schema's year-2100 ceiling for ``at``;
+    # the tool must too, rather than save a job no page can render.
+    result, jobs = call_tool({"at_time": "in 999999999 hours"})
+
+    assert result == "Error: resolved time is outside the supported range (0 to 4102444800)"
+    assert jobs == []
+
+
+def test_relative_at_time_inside_the_range_still_saves(call_tool):
+    result, jobs = call_tool({"at_time": "in 2 hours"})
+
+    assert "Added job" in result
+    assert len(jobs) == 1
+
+
+def test_past_local_clock_time_is_refused_in_utc_on_a_host_with_no_zone_data(
+    call_tool, monkeypatch
+):
+    # With no zone data every ZoneInfo lookup fails, UTC included.
+    def no_zone(key):
+        raise ZoneInfoNotFoundError(f"No time zone found with key {key}")
+
+    monkeypatch.setattr("kiro_crew.mcp_cron.ZoneInfo", no_zone)
+    monkeypatch.setattr("kiro_crew.cron_service.schedule.ZoneInfo", no_zone)
+    try:
+        result, jobs = call_tool({"at_time": "2020-06-01 09:00", "timezone": "local"})
+    except ZoneInfoNotFoundError as exc:
+        pytest.fail(f"cron_add raised {exc!r}")
+
+    assert result == "Error: resolved time 09:00 AM UTC is in the past"
     assert jobs == []

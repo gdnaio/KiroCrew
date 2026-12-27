@@ -19,6 +19,9 @@ from kiro_crew.workflows import agent_exec, agent_pool, service
 from kiro_crew.workflows.library import WorkflowDefinitionLibrary
 from kiro_crew.workflows.registry import RunHandle
 
+# These tests start runs; a new install starts with Task Runner off.
+pytestmark = pytest.mark.usefixtures("task_runner_on")
+
 SCRIPT = 'META = {"name": "lease"}\nasync def workflow(ctx):\n    return await ctx.agent("work")\n'
 PARENT = "dashboard:private-workflow-parent"
 
@@ -296,9 +299,7 @@ async def test_unreadable_canonical_identity_never_falls_back(private_parent, da
     assert result["code"] == "workflow_memory_unavailable"
     assert result["error"].startswith(f"Workflow memory is unavailable: {reason}")
     assert "No Global fallback was used." in result["error"]
-    assert ("start a chat with no crewmate picked" in result["error"]) is (
-        damage == "member-on-global"
-    )
+    assert ("start a chat with no Bot picked" in result["error"]) is (damage == "member-on-global")
     assert not sessions.acquired
     assert svc.list_runs() == []
 

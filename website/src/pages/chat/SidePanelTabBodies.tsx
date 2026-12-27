@@ -4,41 +4,56 @@
  * `TabBody` renders a terminal, Browser, MCP app, file or working-tree diff,
  * folder, artifact or turn-diff tab: through `FileTabBody` (the editor with the
  * file-browser rail), `HydratingFileTab` (a restored file tab before its first
- * read) or the shared viewers. `McpAppTabBody` and `AppPanelTabBody` render the
- * cross-slot app frames, and `AppPanelTabsErrorNotice` reports a failed app list
- * at panel level. `SidePanel.tsx` decides which tabs mount and which one shows,
+ * read, and the file pop-out window's first read) or the shared viewers.
+ * `McpAppTabBody` and `AppPanelTabBody` render the cross-slot app frames, and
+ * `AppPanelTabsErrorNotice` reports a failed app list at panel level. `SidePanel.tsx` decides which tabs mount and which one shows,
  * and renders the category views itself; this module never imports it.
  */
-import { useState, useRef, useEffect, Suspense, lazy } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import { Hash, Pen, Columns2 } from 'lucide-react'
 import DiffPanel from '../../components/DiffPanel'
+import PagedFileDiff from '../../components/largeDiff/PagedFileDiff'
 import DetailPanel from '../../components/DetailPanel'
 import MarkdownPanel, { type MarkdownPanelHandle } from '../../components/MarkdownPanel'
-import ArtifactPanel from '../../components/ArtifactPanel'
+import ArtifactPanel, { type ArtifactPanelHandle } from '../../components/ArtifactPanel'
 import FolderPanel from './FolderPanel'
 import FileBrowserRail from './FileBrowserRail'
-import WebPreviewPanel from '../../components/WebPreviewPanel'
-import CliPanel from '../../components/CliPanel'
+import PreviewTabBody from '../../components/PreviewTabBody'
+import CliPanel from '../../components/LazyCliPanel'
 import { countLines } from '../../components/FileChangeChips'
+import { pathBasename } from '../../utils/pathBasename'
 import { useQueryClient } from '@tanstack/react-query'
 import type { PanelTab } from '../../hooks/usePanelTabs'
 import { usePanelTerminalsPending } from '../../hooks/usePanelTabs'
 import { usePanelTabDescriptors, useInstalledApps, panelTabDescriptor } from '../../hooks/panelTabRegistry'
+import { isPermissionRefusal } from '../../api/apiError'
 import AppHost from '../../components/AppHost'
+import ErrorBoundary from '../../components/ErrorBoundary'
 import { scrollMemoryKeyFor } from '../../hooks/useScrollMemory'
 import { usePersistedBool } from '../../hooks/usePersistedBool'
+import { useGatewayConnecting } from '../../hooks/useConnected'
 import { ContentSkeleton } from '../../components/ui'
 import ErrorNotice from '../../components/ErrorNotice'
-import ErrorBoundary from '../../components/ErrorBoundary'
-import { fetchFileRead, fileReadQueryKey, FILE_READ_STALE_MS, isPartialRead } from '../../utils/fileReadQuery'
+import { lazyRetry } from '../../components/lazyRetry'
+import { fetchFileRead, fileReadFailureMessage, fileReadQueryKey, FILE_READ_STALE_MS, partialReadCause, type PartialCause } from '../../utils/fileReadQuery'
 import { errMessage } from '../../utils/thunkError'
 import { useAppSelector } from '../../store'
 import { mcpAppKey } from '../../store/chatSlice'
 import McpAppFrame from '../../components/McpAppFrame'
 import { dashboardPreviewTargetFromRef } from '../../utils/dashboardPreview'
+import { DocumentPanelTabs } from './DocumentPanelTabs'
+import { openFilePopout } from '../../utils/filePopout'
 import { i18nT } from '../../i18n/t'
 
-const DashboardPreviewPanel = lazy(() => import('./DashboardPreviewPanel'))
+// A chunk that fails to load shows its notice in the tab, with Try Again, never
+// the route's card over the host page.
+// No hand-off: the side panel's other tabs and the host page can hold unsaved edits.
+const DashboardPreviewPanel = lazyRetry(() => import('./DashboardPreviewPanel'), {
+  layout: 'page',
+  title: () => i18nT('pages.membersPage.dashboard_unavailable'),
+  scope: 'dashboard-preview',
+  askAgent: false,
+})
 
 /** Body renderer for terminal + document tabs. Module-scope (NOT nested inside
  *  SidePanel): a nested component definition would produce a new component
@@ -50,13 +65,25 @@ const DashboardPreviewPanel = lazy(() => import('./DashboardPreviewPanel'))
  *  query and mounts the app's declared `entry` through the ESM `AppHost` — the
  *  same in-process host `ui.pages` use, so no app code crosses the boundary and
  *  no iframe is involved. Renders nothing while the app is absent (disabled /
- *  uninstalled); `active` is forwarded so a hidden body can pause work. */
+ *  uninstalled); `active` is forwarded so a hidden body can pause work.
+ *
+ *  An edition tab (`registerPanelTabs`) carries its own `component` and has no
+ *  app record: it renders that component in its own ErrorBoundary instead. The
+ *  side panel mounts it from the active chat's own loop, not the cross-slot list. */
 function AppPanelTabBody({ kind, active, slot }: { kind: string; active: boolean; slot: string }) {
   const descriptors = usePanelTabDescriptors()
   // The shared, guarded `['apps']` observer rather than a second inline `useQuery`:
   // see `useInstalledApps` for why a hand-rolled copy breaks an unrelated consumer.
   const { apps } = useInstalledApps()
   const d = panelTabDescriptor(kind, descriptors)
+  if (d?.component) {
+    const Body = d.component
+    return (
+      <ErrorBoundary scope={`edition-panel-tab-${d.tabId}`} retryOnly>
+        <Body active={active} slot={slot} />
+      </ErrorBoundary>
+    )
+  }
   const app = d ? apps.find(a => a.name === d.appName) : undefined
   if (!d || !app) return null
   // The OWNING slot, not the active one: with cross-slot hosting this body may belong
@@ -86,7 +113,9 @@ function AppPanelTabBody({ kind, active, slot }: { kind: string; active: boolean
  */
 function AppPanelTabsErrorNotice() {
   const { isError, error } = useInstalledApps()
-  if (!isError) return null
+  // A caller refused the app list (a relay teammate, `relay_apps_teammate`) has no
+  // contributed tabs, and that is the answer rather than a failure (#32031).
+  if (!isError || isPermissionRefusal(error)) return null
   return (
     <div className="absolute left-0 right-0 top-0 z-10 p-4">
       <ErrorNotice message={errMessage(error)} askAgent />
@@ -105,12 +134,23 @@ function AppPanelTabsErrorNotice() {
  *  read as a broken render, so say what happened instead. (A page reload cannot
  *  reach this: `serializeBucket` drops app tabs precisely because the payload
  *  never persists.) */
-function McpAppTabBody({ tab, slot }: { tab: PanelTab; slot: string }) {
+function McpAppTabBody({ tab, slot, mayStart = false }: {
+  tab: PanelTab
+  slot: string
+  /** The host lets this chat's apps start now. Only a tab bound to one render
+   *  (`appSpoolId`, the Bots page's) asks: a frame it already runs goes on. */
+  mayStart?: boolean
+}) {
   const sk = tab.slot || slot
   const payload = useAppSelector(s =>
     tab.appToolCallId && sk ? s.chat.mcpApps?.[mcpAppKey(sk, tab.appToolCallId)] : undefined,
   )
-  if (!payload) {
+  // A later render under the call id waits until the host opens the tab on it.
+  const [running, setRunning] = useState<string>()
+  const runs = !!payload && (!tab.appSpoolId || (tab.appSpoolId === payload.spool_id && (mayStart || running === payload.spool_id)))
+  const next = runs ? payload.spool_id : undefined
+  if (next !== running) setRunning(next)
+  if (!runs) {
     return (
       <div className="flex items-center justify-center h-full px-6">
         <div className="text-[13px] text-muted text-center max-w-[280px]">
@@ -132,11 +172,13 @@ function McpAppTabBody({ tab, slot }: { tab: PanelTab; slot: string }) {
  * and file-open host it stays mounted through tree-read failures so its notice,
  * toggle, and Refresh escape hatch remain reachable.
  */
-function FileTabBody({ tab, active, projectDir, scrollMemoryKey, onContentChange, onDiskContent, onDiffModeChange, onFileSave, onFileOpen, onFolderOpen, onAddToContext, onClose, onSubmitComments, connected = true, onRevealConsumed }: {
+function FileTabBody({ tab, active, slot, projectDir, scrollMemoryKey, onContentChange, onDiskContent, onDiffModeChange, onFileSave, onFileOpen, onFolderOpen, onAddToContext, onClose, onPanelHandle, onSubmitComments, connected = true, connecting = false, onRevealConsumed }: {
   tab: PanelTab
   /** Is this the visible tab? Background file tabs stay mounted, so the panel
    *  needs this to keep its Cmd+F handler off a document the user cannot see. */
   active: boolean
+  /** The panel's chat: the pop-out's chat for a tab that names none of its own. */
+  slot: string
   projectDir?: string
   /** Cross-remount scroll identity (slot + tab id) — see `useScrollMemory`. */
   scrollMemoryKey?: string
@@ -144,33 +186,43 @@ function FileTabBody({ tab, active, projectDir, scrollMemoryKey, onContentChange
   /** Disk-originated content (file watch / Refresh): the panel routes it here
    *  so the tab's saved baseline moves with the buffer it just replaced, and the
    *  binary verdict of that read moves with both. */
-  onDiskContent: (c: string, binary?: boolean, partial?: boolean) => void
+  onDiskContent: (c: string, binary?: boolean, partial?: PartialCause | false) => void
   onDiffModeChange: (diffMode: boolean) => void
   onFileSave: (fp: string, c: string) => Promise<void>
-  onFileOpen?: (p: string, opts?: { diffMode?: boolean; line?: number; replaceId?: string; canReplace?: () => boolean }) => void
+  onFileOpen?: (p: string, opts?: { diffMode?: boolean; line?: number; endLine?: number; replaceId?: string; canReplace?: () => boolean }) => void
   /** The header path menu's "Show folder in side panel" target. */
   onFolderOpen?: (p: string) => void
   /** Right-click "Add to context" on a rail row. */
   onAddToContext?: (absPath: string, kind: 'file' | 'dir') => void
   onClose: () => void
+  /** Receives this tab's close/navigate guard (`null` on unmount), so the tab
+   *  strip's × closes through the same prompts as the panel's own close. */
+  onPanelHandle?: (tabId: string, handle: MarkdownPanelHandle | null) => void
   onSubmitComments?: (m: string, count?: number) => void | boolean | Promise<void | boolean>
   connected?: boolean
+  connecting?: boolean
   onRevealConsumed: () => void
 }) {
   const [railOpen, setRailOpen] = usePersistedBool('mc-files-rail-open', false)
   const railUsable = !!projectDir && !!onFileOpen
   // The rail re-targets this tab in place, so the panel's own dirty guard has to
   // approve the navigation the way it approves a close.
-  const panelRef = useRef<MarkdownPanelHandle>(null)
+  const panelRef = useRef<MarkdownPanelHandle | null>(null)
+  const tabId = tab.id
+  const setPanelRef = useCallback((handle: MarkdownPanelHandle | null) => {
+    panelRef.current = handle
+    onPanelHandle?.(tabId, handle)
+  }, [onPanelHandle, tabId])
   return (
     <MarkdownPanel
-      ref={panelRef}
+      ref={setPanelRef}
       embedded
       active={active}
       filePath={tab.path || ''}
       content={tab.content || ''}
       binary={tab.binary}
       partial={tab.partial}
+      placeholder={tab.placeholder}
       scrollMemoryKey={scrollMemoryKey}
       onContentChange={onContentChange}
       onDiskContent={onDiskContent}
@@ -183,14 +235,20 @@ function FileTabBody({ tab, active, projectDir, scrollMemoryKey, onContentChange
       liveWatch
       onSubmitComments={tab.kind === 'wtdiff' ? undefined : onSubmitComments}
       connected={connected}
+      connecting={connecting}
       revealLine={tab.revealLine}
       onRevealConsumed={onRevealConsumed}
       onFolderOpen={onFolderOpen}
+      onFileOpen={onFileOpen ? (p, opts) => onFileOpen(p, opts?.line != null ? { line: opts.line, endLine: opts.endLine } : undefined) : undefined}
+      // A working-tree diff tab is a view of the plain file tab's path; the pop-out
+      // window shows that file, so only the file tab offers it.
+      onPopout={tab.kind === 'file' ? () => openFilePopout(tab.path || '', tab.slot || slot) : undefined}
       railOpen={railUsable && railOpen}
       onRailToggle={railUsable ? () => setRailOpen(v => !v) : undefined}
       browserRail={railUsable ? (
         <FileBrowserRail
           projectDir={projectDir}
+          active={active}
           onAddToContext={onAddToContext}
           onOpenFolder={onFolderOpen}
           selectedPath={tab.path || null}
@@ -238,7 +296,12 @@ function FileTabBody({ tab, active, projectDir, scrollMemoryKey, onContentChange
  * this placeholder and that page ask for costs one GET and yields one answer
  * rather than two racing reads of the same file.
  */
-function HydratingFileTab({ path, onDiskContent }: { path: string; onDiskContent: (c: string, binary?: boolean, partial?: boolean) => void }) {
+export function HydratingFileTab({ path, slot, onDiskContent }: {
+  path: string
+  /** The chat the read is made for (the file pop-out window's); a restored tab passes none. */
+  slot?: string | null
+  onDiskContent: (c: string, binary?: boolean, partial?: PartialCause | false, placeholder?: boolean) => void
+}) {
   const [error, setError] = useState<string | null>(null)
   const qc = useQueryClient()
   // Held in a ref so a new callback identity from the parent's render does not
@@ -256,21 +319,19 @@ function HydratingFileTab({ path, onDiskContent }: { path: string; onDiskContent
         // unmounting stops this consumer without cancelling the shared read.
         const r = await qc.fetchQuery({
           queryKey: fileReadQueryKey(path),
-          queryFn: ({ signal }) => fetchFileRead(path, signal),
+          queryFn: ({ signal }) => fetchFileRead(path, signal, slot),
           staleTime: FILE_READ_STALE_MS,
         })
         if (ac.signal.aborted) return
-        if (r.ok) { applyRef.current(r.text, r.binary, isPartialRead(r)); return }
+        if (r.ok) { applyRef.current(r.text, r.binary, partialReadCause(r)); return }
         if (r.status === 404) {
-          applyRef.current(i18nT('pages.chatPage.file_not_found_on_disk_it_may_have_been_moved_or'), false)
+          applyRef.current(i18nT('pages.chatPage.file_not_found_on_disk_it_may_have_been_moved_or'), false, false, true)
           return
         }
         // The same sentence the chip click reports for a failed read: a human
         // line naming the file, with the status as the detail -- a bare "HTTP
         // 500" is a code machines produce, not something a reader can act on.
-        setError(i18nT('pages.chatPage.could_not_read_file_reason', {
-          path, reason: i18nT('pages.chatPage.http_status', { status: r.status }),
-        }))
+        setError(fileReadFailureMessage(path, r))
       } catch (e) {
         if (!ac.signal.aborted) {
           setError(i18nT('pages.chatPage.could_not_read_file_reason', {
@@ -280,7 +341,7 @@ function HydratingFileTab({ path, onDiskContent }: { path: string; onDiskContent
       }
     })()
     return () => ac.abort()
-  }, [path, qc])
+  }, [path, slot, qc])
   if (error !== null) {
     return (
       <div data-testid="file-tab-hydration-failed" className="h-full p-4">
@@ -296,15 +357,21 @@ function HydratingFileTab({ path, onDiskContent }: { path: string; onDiskContent
   return <div data-testid="file-tab-hydrating" className="h-full p-4"><ContentSkeleton rows={8} /></div>
 }
 
-function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDiskContent, onDiffModeChange, onRevealConsumed, onPathChange, onFileSave, onFileOpen, onFolderOpen, onAddToContext, onSubmitComments, connected = true, onTerminalSendToChat, diffLineNumbers, setDiffLineNumbers, diffSideBySide, setDiffSideBySide }: {
+function TabBody({ tab, active, slot, browserFollowKeys, browserFollowTitles, projectDir, onClose, onPanelHandle, onContentChange, onDiskContent, onDiffModeChange, onRevealConsumed, onPathChange, onFileSave, onFileOpen, onFolderOpen, onAddToContext, onSubmitComments, connected = true, onTerminalSendToChat, diffLineNumbers, setDiffLineNumbers, diffSideBySide, setDiffSideBySide }: {
   tab: PanelTab; active: boolean; slot: string
+  /** More sessions the Preview tab's agent browser shows (`SidePanel.browserFollowKeys`). */
+  browserFollowKeys?: readonly string[]
+  /** Their titles, by key (`SidePanel.browserFollowTitles`). */
+  browserFollowTitles?: Readonly<Record<string, string>>
   /** The chat's project directory — the file-browser rail's tree root. */
   projectDir?: string
   onClose: () => void
+  /** A file, working-tree diff or artifact tab's close guard; see `FileTabBody`. */
+  onPanelHandle?: (tabId: string, handle: MarkdownPanelHandle | ArtifactPanelHandle | null) => void
   onContentChange: (c: string) => void
   /** Disk-originated content (file watch / Refresh): restamps the tab's saved
    *  baseline alongside the buffer, so a re-open still treats the tab clean. */
-  onDiskContent: (c: string, binary?: boolean, partial?: boolean) => void
+  onDiskContent: (c: string, binary?: boolean, partial?: PartialCause | false, placeholder?: boolean) => void
   onDiffModeChange: (diffMode: boolean) => void
   /** Drop the tab's one-shot line-reveal target once the panel has acted on it. */
   onRevealConsumed: () => void
@@ -312,7 +379,7 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
    *  so the strip label tracks where the user actually is. */
   onPathChange: (p: string) => void
   onFileSave: (fp: string, c: string) => Promise<void>
-  onFileOpen?: (p: string, opts?: { diffMode?: boolean; line?: number; replaceId?: string; canReplace?: () => boolean }) => void
+  onFileOpen?: (p: string, opts?: { diffMode?: boolean; line?: number; endLine?: number; replaceId?: string; canReplace?: () => boolean }) => void
   /** Open a directory as a folder tab: the file tab header's "Show folder in
    *  side panel" row. */
   onFolderOpen?: (p: string) => void
@@ -328,9 +395,13 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
   // `app` kind, its body renders from the cross-slot `allAppTabs` list so a chat
   // switch cannot remount its `AppHost`. The tab loop in `SidePanel.tsx` returns null for both.
   const terminalsPending = usePanelTerminalsPending()
+  const connecting = useGatewayConnecting()
+  const tabId = tab.id
+  const setArtifactRef = useCallback((handle: ArtifactPanelHandle | null) => { onPanelHandle?.(tabId, handle) }, [onPanelHandle, tabId])
   // A restored shell may be gone: connecting before the ruling would spawn a new one.
-  if (tab.kind === 'terminal') return terminalsPending ? null : <CliPanel sessionId={tab.sessionId ?? ''} cwd={tab.cwd} visible={active} onSendToChat={onTerminalSendToChat} />
-  if (tab.kind === 'browser') return <WebPreviewPanel sessionKey={slot} active={active} />
+  if (tab.kind === 'terminal') return terminalsPending ? null : <CliPanel sessionId={tab.sessionId ?? ''} cwd={tab.cwd} remoteSlot={tab.remoteSlot} chatSlot={slot || undefined} visible={active} onSendToChat={onTerminalSendToChat} />
+  // The Preview tab: the local dev-server preview, or the agent's browser big.
+  if (tab.kind === 'browser') return <PreviewTabBody sessionKey={slot} active={active} followKeys={browserFollowKeys} followTitles={browserFollowTitles} />
   if (tab.kind === 'app') return <McpAppTabBody tab={tab} slot={slot} />
   // Cross-remount scroll identity for document bodies. Same slot+id key shape
   // as the app-frame list: the tab id is unique within a slot and stable in
@@ -343,13 +414,13 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
     // MarkdownPanel showing the current working-tree diff. Nothing is known
     // about a restored tab until a read lands, so it gets the self-hydrating
     // placeholder rather than an editor over an empty buffer.
-    if (tab.content === undefined) {
-      return <HydratingFileTab path={tab.path || ''} onDiskContent={onDiskContent} />
-    }
-    return (
+    const fileBody = (docActive: boolean) => tab.content === undefined
+      ? <HydratingFileTab path={tab.path || ''} onDiskContent={onDiskContent} />
+      : (
       <FileTabBody
         tab={tab}
-        active={active}
+        active={docActive}
+        slot={slot}
         projectDir={projectDir}
         scrollMemoryKey={scrollMemoryKey}
         onContentChange={onContentChange}
@@ -360,15 +431,23 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
         onFolderOpen={onFolderOpen}
         onAddToContext={onAddToContext}
         onClose={onClose}
+        onPanelHandle={onPanelHandle}
         onSubmitComments={onSubmitComments}
         connected={connected}
+        connecting={connecting}
         onRevealConsumed={onRevealConsumed}
       />
     )
+    // Edition tabs beside the document (`registerDocumentPanelTabs`); a working-tree
+    // diff is a view of the file, not the document, so it gets none.
+    if (tab.kind === 'wtdiff') return fileBody(active)
+    return <DocumentPanelTabs target={{ kind: 'file', path: tab.path || '' }} active={active} slot={slot} revealKey={tab.revealLine?.nonce}>{fileBody}</DocumentPanelTabs>
   }
   if (tab.kind === 'folder') {
     return (
+      // Keyed by chat: tab bodies are keyed by tab id only, so two chats' `folder:/x` tabs would share one Back list.
       <FolderPanel
+        key={slot}
         path={tab.path || ''}
         projectDir={projectDir}
         onClose={onClose}
@@ -381,13 +460,13 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
   if (tab.kind === 'artifact') {
     // A crewmate's staged dashboard rides the artifact tab (see `dashboardPreviewRef`).
     const previewTarget = dashboardPreviewTargetFromRef(tab.artifactSlug)
-    // A local boundary: a failed chunk load must not reach the route boundary and
-    // unmount the host page (and any unsaved form on it).
-    if (previewTarget) return <ErrorBoundary scope="dashboard-preview" retryOnly><Suspense fallback={null}><DashboardPreviewPanel target={previewTarget} /></Suspense></ErrorBoundary>
+    if (previewTarget) return <DashboardPreviewPanel target={previewTarget} />
     return (
+      <DocumentPanelTabs target={{ kind: 'artifact', slug: tab.artifactSlug || '', artifactKind: tab.artifactKind || 'markdown' }} active={active} slot={slot}>
+      {(docActive: boolean) => (
       <ArtifactPanel
         embedded
-        active={active}
+        active={docActive}
         slug={tab.artifactSlug || ''}
         kind={tab.artifactKind || 'markdown'}
         content={tab.content || ''}
@@ -395,7 +474,29 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
         onClose={onClose}
         onSubmitComments={onSubmitComments}
         connected={connected}
+        connecting={connecting}
+        ref={setArtifactRef}
       />
+      )}
+      </DocumentPanelTabs>
+    )
+  }
+  if (tab.kind === 'diff' && tab.snapshotSlot) {
+    // A chat edit held as stored whole sides: the gateway's paged diff against
+    // that chat's snapshot, whose own header names the file, counts the change
+    // and opens the editor.
+    return (
+      <div className="w-full h-full flex flex-col overflow-hidden" data-testid="snapshot-diff-tab">
+        <PagedFileDiff
+          path={tab.path || ''}
+          slot={tab.snapshotSlot}
+          change={tab.snapshotChange}
+          initialBase="snapshot"
+          options={{ diffStyle: diffSideBySide ? 'split' : 'unified', disableLineNumbers: !diffLineNumbers }}
+          autoLineByLine={active}
+          className="flex-1"
+        />
+      </div>
     )
   }
   if (tab.kind === 'diff') {
@@ -414,7 +515,7 @@ function TabBody({ tab, active, slot, projectDir, onClose, onContentChange, onDi
             <button className="text-[12px] text-text-strong truncate hover:text-accent cursor-pointer transition-colors bg-transparent border-none p-0" onClick={() => { onFileOpen?.(tab.path || '') }} title={i18nT('pages.chat.sidePanel.open_in_editor_2', { path: tab.path || '' })}>
               {/* Bare filename: the tab title carries '- Diff', which would
                   read redundantly next to the Turn Diff badge here. */}
-              {(tab.path || '').split('/').pop() || tab.title}
+              {pathBasename(tab.path || '') || tab.title}
             </button>
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent font-medium shrink-0">{i18nT('pages.chat.sidePanel.turn_diff')}</span>
             {(added > 0 || removed > 0) && <span className="text-[11px] font-mono font-semibold shrink-0">{added > 0 && <span className="text-ok">+{added}</span>}{removed > 0 && <span className="text-danger ml-1.5">-{removed}</span>}</span>}

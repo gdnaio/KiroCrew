@@ -7,7 +7,8 @@ service is installed, and the per-platform installed signal.
 
 from __future__ import annotations
 
-from unittest.mock import patch
+import os
+from unittest.mock import MagicMock, patch
 
 import pytest
 from service_helpers import (  # noqa: F401 -- fixtures are found by name
@@ -18,11 +19,13 @@ from service_helpers import (  # noqa: F401 -- fixtures are found by name
     _fake_systemctl,
     _no_host_env_file,
     _no_host_unit_files,
+    _posix_installer_path,
     _restart_settle_without_waiting,
 )
 
+from conftest import requires_symlinks
 from kiro_crew.service import controller
-from kiro_crew.service.common import RESTART_REFUSED, SERVICE_NAME, Platform
+from kiro_crew.service.common import LAUNCHD_LABEL, RESTART_REFUSED, SERVICE_NAME, Platform
 
 
 class TestControllerDispatch:
@@ -36,6 +39,24 @@ class TestControllerDispatch:
             rc = controller.install_service()
         assert rc == 2
 
+    @pytest.mark.parametrize("verb", ["install_service", "uninstall_service", "service_status"])
+    @pytest.mark.parametrize(
+        "os_name,named,not_named",
+        [
+            ("win32", "windows-install.md#running-the-gateway-without-the-desktop-app", "tmux"),
+            ("linux", "tmux/screen", "desktop app"),
+        ],
+    )
+    def test_unsupported_names_the_route_this_os_has(
+        self, monkeypatch, capsys, verb, os_name, named, not_named
+    ):
+        monkeypatch.setattr(controller, "current_platform", lambda: Platform.UNSUPPORTED)
+        monkeypatch.setattr(controller.sys, "platform", os_name)
+        assert getattr(controller, verb)() == 2
+        err = capsys.readouterr().err
+        assert named in err
+        assert not_named not in err
+
     def test_install_systemd_returns_0(self):
         from kiro_crew.service import controller
         from kiro_crew.service import linux as svc_linux
@@ -46,12 +67,24 @@ class TestControllerDispatch:
                 return_value=Platform.SYSTEMD,
             ),
             patch.object(svc_linux, "install") as mock_install,
+            patch.object(svc_linux, "enable_service_account_linger", return_value=None),
         ):
             rc = controller.install_service()
         assert rc == 0
         mock_install.assert_called_once()
 
-    def test_install_systemd_prints_linger_warning(self, capsys):
+    @pytest.mark.parametrize(
+        "outcome,shown",
+        [
+            ((True, "linger turned on for tester, ..."), "   linger turned on for tester"),
+            (
+                (False, "could not turn linger on for tester (denied): ..."),
+                "   Warning: could not turn",
+            ),
+        ],
+        ids=["turned-on", "warning"],
+    )
+    def test_install_systemd_prints_the_linger_outcome(self, outcome, shown, capsys):
         from kiro_crew.service import apparmor, controller
         from kiro_crew.service import linux as svc_linux
 
@@ -61,15 +94,11 @@ class TestControllerDispatch:
                 return_value=Platform.SYSTEMD,
             ),
             patch.object(svc_linux, "install", return_value=apparmor.ProfileOutcome(False, "")),
-            patch.object(
-                svc_linux,
-                "linger_warning_for_service_account",
-                return_value="linger is off for tester: ...",
-            ),
+            patch.object(svc_linux, "enable_service_account_linger", return_value=outcome),
         ):
             rc = controller.install_service()
         assert rc == 0
-        assert "linger is off for tester" in capsys.readouterr().out
+        assert shown in capsys.readouterr().out
 
     def test_install_systemd_silent_when_linger_ok(self, capsys):
         from kiro_crew.service import apparmor, controller
@@ -81,11 +110,32 @@ class TestControllerDispatch:
                 return_value=Platform.SYSTEMD,
             ),
             patch.object(svc_linux, "install", return_value=apparmor.ProfileOutcome(False, "")),
-            patch.object(svc_linux, "linger_warning_for_service_account", return_value=None),
+            patch.object(svc_linux, "enable_service_account_linger", return_value=None),
         ):
             rc = controller.install_service()
         assert rc == 0
         assert "linger" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("plat", [Platform.SYSTEMD, Platform.LAUNCHD])
+    def test_install_success_says_how_to_open_the_dashboard(self, plat, capsys):
+        """A service never opens a browser, so the success block must name
+        ``kirocrew token`` -- the one command that prints the sign-in link."""
+        from kiro_crew.service import apparmor, controller
+        from kiro_crew.service import linux as svc_linux
+        from kiro_crew.service import macos as svc_macos
+
+        with (
+            patch("kiro_crew.service.controller.current_platform", return_value=plat),
+            patch.object(svc_linux, "install", return_value=apparmor.ProfileOutcome(False, "")),
+            patch.object(svc_linux, "enable_service_account_linger", return_value=None),
+            patch.object(svc_macos, "install"),
+            patch.object(controller, "_print_headless_auth_warning"),
+        ):
+            rc = controller.install_service()
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Open:   kirocrew token" in out
+        assert out.index("Open:") < out.index("Status:")
 
     def test_uninstall_unsupported_returns_2(self):
         from kiro_crew.service import controller
@@ -131,10 +181,42 @@ class TestControllerDispatch:
                 return_value=Platform.SYSTEMD,
             ),
             patch.object(svc_linux, "is_active", return_value=True),
-            patch.object(svc_linux, "stop") as mock_stop,
+            patch.object(svc_linux, "stop", return_value=[]) as mock_stop,
         ):
             assert controller.stop_service() is True
         mock_stop.assert_called_once()
+
+    def test_stop_service_raises_when_systemd_refuses_the_stop(self):
+        from kiro_crew.service import controller
+        from kiro_crew.service import linux as svc_linux
+
+        with (
+            patch(
+                "kiro_crew.service.controller.current_platform",
+                return_value=Platform.SYSTEMD,
+            ),
+            patch.object(svc_linux, "is_active", return_value=True),
+            patch.object(svc_linux, "stop", return_value=["sudo systemctl stop kirocrew"]),
+        ):
+            with pytest.raises(controller.ServiceStopRefused) as excinfo:
+                controller.stop_service()
+        assert excinfo.value.hints == ["sudo systemctl stop kirocrew"]
+
+    def test_linux_stop_names_each_refused_scope_and_tries_them_all(self):
+        from kiro_crew.service import linux as svc_linux
+
+        calls: list[bool] = []
+
+        def systemctl(*args, user=False, **_kwargs):
+            calls.append(user)
+            return MagicMock(returncode=0 if user else 1)
+
+        with (
+            patch.object(svc_linux, "_running_scopes", return_value=[False, True]),
+            patch.object(svc_linux, "_systemctl", side_effect=systemctl),
+        ):
+            assert svc_linux.stop() == [f"sudo systemctl stop {SERVICE_NAME}"]
+        assert calls == [False, True]
 
     def test_stop_service_routes_to_macos(self):
         from kiro_crew.service import controller
@@ -440,6 +522,127 @@ class TestControllerDispatch:
         assert rc == 1
         assert "simulated failure" in captured.err
 
+    @pytest.mark.parametrize("existing", ["absent", "unit"])
+    def test_install_systemd_ctrl_c_at_the_sudo_prompt_is_a_cancel(
+        self, monkeypatch, tmp_path, capsys, existing
+    ):
+        """Ctrl+C at the password prompt of the unit write, over an absent or existing
+        unit, ends the install with one line on stderr and exit 1, and no later step
+        runs."""
+        from kiro_crew.service import linux as svc_linux
+
+        monkeypatch.setenv("USER", "tester")
+        monkeypatch.setattr(svc_linux.os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(svc_linux, "_SYSTEMD_BOOTED_DIR", tmp_path)
+        monkeypatch.setattr(svc_linux.selinux, "blocks_system_unit", lambda _p: (False, "allowed"))
+        calls = []
+
+        def _run(argv, *_a, **_k):
+            calls.append(list(argv))
+            if argv[:2] == ["sudo", "install"]:
+                raise KeyboardInterrupt
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(controller, "current_platform", return_value=Platform.SYSTEMD),
+            patch("kiro_crew.service.common.shutil.which", return_value="/usr/local/bin/kirocrew"),
+            patch("kiro_crew.service.linux.subprocess.run", side_effect=_run),
+        ):
+            if existing == "unit":
+                svc_linux.UNIT_PATH.parent.mkdir()
+                svc_linux.UNIT_PATH.write_text(
+                    svc_linux.render_unit(headless=False), encoding="utf-8"
+                )
+            try:
+                rc = controller.install_service(headless=False)
+            except KeyboardInterrupt:
+                # Raised through, it would end the whole pytest session.
+                pytest.fail("Ctrl+C at the sudo prompt escaped install_service")
+
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Cancelled: nothing was installed or changed." in err
+        assert calls[-1][:2] == ["sudo", "install"], calls
+        assert calls[-1][-2] == "/dev/stdin", calls  # piped: no staging file to leave
+
+    @pytest.mark.parametrize(
+        "left",
+        [
+            "written",
+            "mode",
+            pytest.param("dangling", marks=requires_symlinks),
+            pytest.param("linked", marks=requires_symlinks),
+        ],
+    )
+    def test_install_systemd_ctrl_c_after_the_unit_write_is_not_reported_as_nothing_changed(
+        self, monkeypatch, tmp_path, capsys, left
+    ):
+        """A Ctrl+C after `sudo install` wrote the unit, changed only its mode, or removed
+        a dangling link, is raised unchanged and never reported as "nothing changed", and
+        no later step runs. Over a linked unit, which `sudo install` may write past and which
+        is never followed before the prompt, it is raised even when nothing changed."""
+        from kiro_crew.service import linux as svc_linux
+
+        monkeypatch.setenv("USER", "tester")
+        monkeypatch.setattr(svc_linux.os, "geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(svc_linux, "_SYSTEMD_BOOTED_DIR", tmp_path)
+        monkeypatch.setattr(svc_linux.selinux, "blocks_system_unit", lambda _p: (False, "allowed"))
+        calls = []
+
+        def _run(argv, *_a, **_k):
+            calls.append(list(argv))
+            if argv[:2] == ["sudo", "install"]:
+                if left == "written":
+                    os.makedirs(os.path.dirname(argv[-1]), exist_ok=True)
+                    with open(argv[-1], "w", encoding="utf-8") as dst:
+                        dst.write(_k["input"])  # install reads the piped text
+                elif left == "mode":
+                    os.chmod(argv[-1], 0o644)  # same inode, same bytes
+                elif left == "dangling":
+                    os.unlink(argv[-1])  # install unlinks the old entry before it creates one
+                raise KeyboardInterrupt
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(controller, "current_platform", return_value=Platform.SYSTEMD),
+            patch("kiro_crew.service.common.shutil.which", return_value="/usr/local/bin/kirocrew"),
+            patch("kiro_crew.service.linux.subprocess.run", side_effect=_run),
+        ):
+            if left == "mode":
+                # This install's own unit, already in place but read-only. Not 0640: a
+                # Windows st_mode keeps only the write bit, so 0640 and 0644 read the same.
+                unit = svc_linux.UNIT_PATH
+                unit.parent.mkdir()
+                unit.write_text(svc_linux.render_unit(headless=False), encoding="utf-8")
+                os.chmod(unit, 0o444)
+            elif left == "dangling":
+                # A linked unit whose source was moved away: the link stays, its target is gone.
+                svc_linux.UNIT_PATH.parent.mkdir()
+                svc_linux.UNIT_PATH.symlink_to(tmp_path / "moved-away.service")
+            elif left == "linked":
+                source = tmp_path / "linked-source.service"
+                source.write_text(svc_linux.render_unit(headless=False), encoding="utf-8")
+                svc_linux.UNIT_PATH.parent.mkdir()
+                svc_linux.UNIT_PATH.symlink_to(source)
+                path_type = type(svc_linux.UNIT_PATH)
+                real_stat = path_type.stat
+
+                def _stat(path, *, follow_symlinks=True):
+                    # The target may sit on a stalled mount: following it can hang the prompt.
+                    if follow_symlinks and path == svc_linux.UNIT_PATH:
+                        pytest.fail("the unit link was followed before the sudo prompt")
+                    return real_stat(path, follow_symlinks=follow_symlinks)
+
+                monkeypatch.setattr(path_type, "stat", _stat)
+            with pytest.raises(KeyboardInterrupt):
+                controller.install_service(headless=False)
+
+        err = capsys.readouterr().err
+        assert "nothing was installed or changed" not in err
+        assert calls[-1][:2] == ["sudo", "install"], calls
+        assert calls[-1][-1] == str(svc_linux.UNIT_PATH), calls
+        assert calls[-1][-2] == "/dev/stdin", calls  # piped: no staging file to leave
+
     def test_install_routes_to_macos(self, capsys):
         from kiro_crew.service import controller
         from kiro_crew.service import macos as svc_macos
@@ -504,11 +707,49 @@ class TestControllerDispatch:
                 "kiro_crew.service.controller.current_platform",
                 return_value=Platform.LAUNCHD,
             ),
-            patch.object(svc_macos, "uninstall") as mock_un,
+            patch.object(svc_macos, "uninstall", return_value=None) as mock_un,
         ):
             rc = controller.uninstall_service()
         assert rc == 0
         mock_un.assert_called_once()
+
+    def test_uninstall_macos_exits_1_when_bootout_leaves_agent_loaded(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A refused bootout leaves the agent running, as on Linux: say so on
+        stderr and exit 1, never the success headline."""
+        from kiro_crew.service import controller
+        from kiro_crew.service import macos as svc_macos
+
+        plist_path = tmp_path / f"{LAUNCHD_LABEL}.plist"
+        plist_path.write_text("<plist/>")
+        monkeypatch.setattr(svc_macos, "PLIST_PATH", plist_path)
+        monkeypatch.setattr(svc_macos, "LIVE_PROGRAM", tmp_path / "kirocrew-live")
+
+        gui, user = svc_macos._legacy_domains()
+
+        def _print(argv, **_kw):
+            if argv[-1] == f"{user}/{LAUNCHD_LABEL}":
+                return MagicMock(returncode=0, stdout="state = running\n", stderr="")
+            return MagicMock(returncode=113, stdout="", stderr="Could not find service")
+
+        with (
+            patch(
+                "kiro_crew.service.controller.current_platform",
+                return_value=Platform.LAUNCHD,
+            ),
+            patch.object(svc_macos, "_bootout", return_value=False),
+            patch("kiro_crew.service.macos.subprocess.run", side_effect=_print),
+        ):
+            rc = controller.uninstall_service()
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "did not unload" in captured.err
+        # The hand-run command names the domain that holds the job.
+        assert f"launchctl bootout {user}/{LAUNCHD_LABEL}" in captured.err
+        assert "stopped and removed" not in captured.out
+        # The rest of the teardown still ran.
+        assert not plist_path.exists()
 
     def test_status_routes_to_systemd_active(self, capsys):
         """status() returns 0 when the unit is UP, prints the systemctl output."""
@@ -576,7 +817,7 @@ class TestControllerDispatch:
                 return_value=Platform.LAUNCHD,
             ),
             patch.object(svc_macos, "status", return_value='"PID" = 1234;\n'),
-            patch.object(svc_macos, "is_active", return_value=True),
+            patch.object(svc_macos, "is_up", return_value=True),
         ):
             rc = controller.service_status()
         assert rc == 0
@@ -592,10 +833,32 @@ class TestControllerDispatch:
                 return_value=Platform.LAUNCHD,
             ),
             patch.object(svc_macos, "status", return_value=""),
-            patch.object(svc_macos, "is_active", return_value=False),
+            patch.object(svc_macos, "is_up", return_value=False),
         ):
             rc = controller.service_status()
         assert rc == 1
+
+    def test_status_on_macos_reads_a_loaded_agent_with_no_pid_as_down(self, capsys):
+        """A crashed or KeepAlive-throttled agent is still loaded, so ``is_active``
+        counts it; ``status`` must exit 1 for it, as Linux does for auto-restart."""
+        from kiro_crew.service import controller
+
+        loaded_no_pid = MagicMock(
+            returncode=0,
+            stdout='{\n\t"LastExitStatus" = 256;\n\t"Label" = "dev.kirocrew.gateway";\n}\n',
+            stderr="",
+        )
+        with (
+            patch(
+                "kiro_crew.service.controller.current_platform",
+                return_value=Platform.LAUNCHD,
+            ),
+            patch("kiro_crew.service.macos.subprocess.run", return_value=loaded_no_pid),
+        ):
+            rc = controller.service_status()
+            assert controller.is_service_active() is True
+        assert rc == 1
+        assert '"LastExitStatus" = 256;' in capsys.readouterr().out
 
     def test_status_unsupported_returns_2(self):
         from kiro_crew.service import controller
@@ -846,7 +1109,7 @@ class TestSandboxProfileControllerDispatch:
             rc = controller.install_launcher_profile("/x")
 
         assert rc == 1
-        assert "⚠️" in capsys.readouterr().out
+        assert "Warning:" in capsys.readouterr().out
 
     def test_status_exit_code_is_the_answer(self):
         from kiro_crew.service import apparmor, controller
@@ -885,6 +1148,26 @@ class TestInstalledUnitPath:
         monkeypatch.setattr(controller, "current_platform", lambda: Platform.LAUNCHD)
         monkeypatch.setattr(controller.macos, "PLIST_PATH", plist)
         assert controller.installed_unit_path() == plist
+
+    @pytest.mark.parametrize(
+        "system_id, ours",
+        [("kirocrew.service", True), ("other.service", False)],
+        ids=["our-unit", "alias-of-another-unit"],
+    )
+    def test_system_unit_is_ours_only_when_its_canonical_id_is(
+        self, monkeypatch, tmp_path, system_id, ours
+    ):
+        # The system unit file is stat'ed through any symlink, so an alias of a
+        # stopped unrelated unit looks installed; only the manager's Id says.
+        unit = tmp_path / "kirocrew.service"
+        monkeypatch.setattr(controller.linux, "UNIT_PATH", unit)
+        run = _fake_systemctl(system=_DEAD, system_id=system_id)
+        with patch("kiro_crew.service.linux.subprocess.run", side_effect=run):
+            assert controller.unit_is_ours(unit) is ours
+
+    def test_a_non_system_definition_is_ours_as_returned(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(controller.linux, "UNIT_PATH", tmp_path / "kirocrew.service")
+        assert controller.unit_is_ours(tmp_path / "user.service") is True
 
     def test_absent_definition_is_not_installed(self, monkeypatch, tmp_path):
         monkeypatch.setattr(controller, "current_platform", lambda: Platform.SYSTEMD)

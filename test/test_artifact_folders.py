@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from kiro_crew import mcp_core
 from kiro_crew.artifacts import (
     ArtifactFolderStore,
     ArtifactNotFoundError,
@@ -179,6 +180,33 @@ class TestFolderCrud:
         assert folders.get(a["id"])["order"] == 5
         assert folders.get(b["id"])["order"] == 1
 
+    def test_create_after_deletes_lands_last(
+        self, folders: ArtifactFolderStore, store: ArtifactStore
+    ) -> None:
+        """Deleting A and B leaves C and D at orders 2 and 3; E must follow both."""
+        made = {name: folders.create(name) for name in ("A", "B", "C", "D")}
+        for name in ("A", "B"):
+            folders.delete(made[name]["id"], delete_contents=False, artifact_store=store)
+        folders.create("E")
+        listed = folders.list()
+        assert [f["name"] for f in listed] == ["C", "D", "E"]
+        assert listed[-1]["order"] == 4
+
+    def test_resolve_path_after_deletes_lands_last(
+        self, folders: ArtifactFolderStore, store: ArtifactStore
+    ) -> None:
+        made = {name: folders.create(name) for name in ("A", "B", "C", "D")}
+        for name in ("A", "B"):
+            folders.delete(made[name]["id"], delete_contents=False, artifact_store=store)
+        folders.resolve_path("E", create_missing=True)
+        assert [f["name"] for f in folders.list()] == ["C", "D", "E"]
+
+    def test_create_reads_a_non_integer_order_as_zero(self, tmp_path: Path) -> None:
+        path = tmp_path / "af.json"
+        path.write_text(json.dumps([{"id": "x1", "name": "Odd", "order": "first"}]))
+        created = ArtifactFolderStore(path=path).create("Next")
+        assert created["order"] == 1
+
     def test_persists_across_reload(self, tmp_path: Path) -> None:
         path = tmp_path / "af.json"
         s1 = ArtifactFolderStore(path=path)
@@ -222,6 +250,29 @@ class TestResolvePath:
         a = folders.create("Reports")
         assert folders.resolve_path("reports") == a["id"]
 
+    def test_a_pasted_name_and_an_agents_path_are_one_folder(
+        self, folders: ArtifactFolderStore
+    ) -> None:
+        """A name copied from macOS is decomposed; the MCP tools send a path composed."""
+        pasted = folders.create("Cafe\u0301")
+        assert pasted["name"] == "Caf\u00e9"
+        leaf = folders.resolve_path("Caf\u00e9/Reports", create_missing=True)
+        assert folders.get(leaf)["parent_id"] == pasted["id"]
+
+    @pytest.mark.parametrize("ids", [["old"], ["old", "twin"]])
+    def test_a_decomposed_name_on_disk_is_found_unless_its_composed_twin_is_there(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ids: list[str]
+    ) -> None:
+        """Where both exist, an agent's path keeps the folder it reached before."""
+        names = {"old": "Cafe\u0301", "twin": "Caf\u00e9"}
+        rows = [{"id": i, "name": names[i], "order": n} for n, i in enumerate(ids)]
+        path = tmp_path / "artifact_folders.json"
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        assert ArtifactFolderStore(path=path).resolve_path("Caf\u00e9") == ids[-1]
+        listing = {"folders": [{**row, "path": row["name"]} for row in rows]}
+        monkeypatch.setattr(mcp_core, "_get", lambda _path: listing)
+        assert mcp_core._resolve_artifact_folder_id("Caf\u00e9") == (ids[-1], None)
+
     def test_missing_path_raises_without_create(self, folders: ArtifactFolderStore) -> None:
         with pytest.raises(ArtifactNotFoundError):
             folders.resolve_path("A/B/C")
@@ -234,7 +285,7 @@ class TestResolvePath:
         assert len(folders.list()) == 3
 
     def test_mkdir_p_idempotent_for_long_segments(self, folders: ArtifactFolderStore) -> None:
-        # A >100-char segment is truncated by _clean_name on create; the lookup
+        # A >100-char segment is truncated by clean_name on create; the lookup
         # must normalize through the same truncation, or every repeat resolve of
         # the same long path would mint a duplicate folder.
         long_seg = "x" * 150
@@ -242,7 +293,16 @@ class TestResolvePath:
         assert folders.resolve_path(long_seg, create_missing=True) == first
         # The truncated stored name also resolves to the same folder.
         assert folders.resolve_path(long_seg[:100], create_missing=True) == first
-        assert len(folders.list()) == 1
+        assert [f["name"] for f in folders.list()] == ["x" * 100]
+
+    def test_mkdir_p_idempotent_when_the_cut_lands_on_a_space(
+        self, folders: ArtifactFolderStore
+    ) -> None:
+        # The 100-character cut ends on the space before "tail".
+        long_seg = "a" * 99 + " tail"
+        first = folders.resolve_path(long_seg, create_missing=True)
+        assert folders.resolve_path(long_seg, create_missing=True) == first
+        assert [f["name"] for f in folders.list()] == ["a" * 99]
 
     def test_breadcrumb(self, folders: ArtifactFolderStore) -> None:
         leaf = folders.resolve_path("X/Y", create_missing=True)

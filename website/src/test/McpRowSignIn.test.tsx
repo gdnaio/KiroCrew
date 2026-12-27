@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { useEffect } from 'react'
+import { render, screen, fireEvent, act, cleanup } from '@testing-library/react'
 
 /* ── Mocks: must run before importing the component ── */
 
@@ -25,6 +26,7 @@ import { queryClient } from '../api/queryClient'
 
 import { ApiError } from '../api/client'
 import McpRowSignIn from '../pages/overview/McpRowSignIn'
+import { McpStagedEditsProvider, useSetMcpStagedEdits } from '../pages/connections/mcpStagedEditsContext'
 
 const VALID_RETURN = 'http://127.0.0.1:52100/?code=abc123'
 
@@ -34,6 +36,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  // A test that ends on the relay's delivered state leaves the 60s delivery-timeout timer armed.
+  // Unmount first so the component's effect cleanup clears it; draining it on a live tree would
+  // fire the probe and the dead-end state updates outside any act scope.
+  cleanup()
   vi.runOnlyPendingTimers()
   vi.useRealTimers()
   vi.restoreAllMocks()
@@ -106,6 +112,14 @@ describe('McpRowSignIn', () => {
     expect(link).toHaveAttribute('href', 'https://mcp.notion.com/authorize')
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    // The address itself is on screen too, so a press that opens nothing
+    // still leaves a link to open or copy.
+    const shown = screen.getByRole('link', { name: 'https://mcp.notion.com/authorize' })
+    expect(shown).toHaveAttribute('href', 'https://mcp.notion.com/authorize')
+    expect(shown).toHaveAttribute('target', '_blank')
+    // A long address scrolls inside the row: neither box around it grows to its width.
+    expect(shown.parentElement).toHaveClass('max-w-full')
+    expect(shown.parentElement!.parentElement).toHaveClass('max-w-full')
     // The relay disclosure is present alongside the authorize link.
     expect(screen.getByRole('button', { name: /connection error after authorizing/ })).toBeInTheDocument()
   })
@@ -167,11 +181,73 @@ describe('McpRowSignIn', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/Could not start the sign-in/)
   })
 
+  it('names the refused endpoint and the oauth_endpoints.json remedy when the gate rejects the URL', async () => {
+    mockApi.connectionsMintServer.mockResolvedValue({ ok: true, slug: 'docsServer', state: 'minting', token: 't1' })
+    mockApi.connectionsMintServerState.mockResolvedValue({
+      slug: 'docsServer',
+      state: 'failed',
+      reason: 'mint_url_rejected',
+      rejected_endpoint: 'idp.example/oauth2/authorize',
+    })
+
+    render(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" />)
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+    await tickPolls(1)
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'The approval address from idp.example/oauth2/authorize looked like it carried a credential',
+    )
+    expect(screen.getByText(/add it to oauth_endpoints\.json/)).toHaveTextContent('idp.example/oauth2/authorize')
+    expect(screen.getByRole('link', { name: /Documentation/ })).toHaveAttribute(
+      'href',
+      expect.stringContaining('connecting-remote-oauth-mcp-server.md#if-the-host-is-not-recognized'),
+    )
+    expect(screen.getByRole('button', { name: /Try again/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Ask the agent/ })).toBeInTheDocument()
+  })
+
+  it('keeps the unnamed refusal, with no remedy link, when the backend could not name the endpoint', async () => {
+    mockApi.connectionsMintServer.mockResolvedValue({ ok: true, slug: 'docsServer', state: 'minting', token: 't1' })
+    mockApi.connectionsMintServerState.mockResolvedValue({ slug: 'docsServer', state: 'failed', reason: 'mint_url_rejected' })
+
+    render(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" />)
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+    await tickPolls(1)
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/containing credential-like data/)
+    expect(screen.queryByRole('link', { name: /Documentation/ })).not.toBeInTheDocument()
+  })
+
+  it('withholds "Ask the agent" while the MCP table holds staged edits', async () => {
+    // Stands in for McpTab publishing its unapplied scope/tool edits.
+    function StagedEdits() {
+      const setStaged = useSetMcpStagedEdits()
+      useEffect(() => { setStaged(true) }, [setStaged])
+      return null
+    }
+    mockApi.connectionsMint.mockRejectedValue(new Error('boom'))
+    render(
+      <McpStagedEditsProvider>
+        <StagedEdits />
+        <McpRowSignIn target={{ slug: 'notion' }} serverName="notion" />
+      </McpStagedEditsProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent(/Could not start the sign-in/)
+    expect(screen.queryByRole('button', { name: /Ask the agent/ })).not.toBeInTheDocument()
+    expect(screen.getByText(/Apply or discard your MCP server edits/)).toBeInTheDocument()
+  })
+
   describe('relay affordance', () => {
-    async function reachAuthorize() {
+    async function reachAuthorize(errorSlotId?: string) {
       mockApi.connectionsMint.mockResolvedValue({ ok: true, slug: 'notion', state: 'minting', token: 't1' })
       mockApi.connectionsMintState.mockResolvedValue({ slug: 'notion', state: 'waiting', oauth_url: 'https://mcp.notion.com/authorize' })
-      render(<McpRowSignIn target={{ slug: 'notion' }} serverName="notion" />)
+      render(<>
+        <McpRowSignIn target={{ slug: 'notion' }} serverName="notion" errorSlotId={errorSlotId} />
+        <div id="slot" data-testid="slot" />
+      </>)
       fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
       await tickPolls(1)
       screen.getByRole('link', { name: /Authorize notion/ })
@@ -229,11 +305,11 @@ describe('McpRowSignIn', () => {
       expect(screen.queryByLabelText('Return address')).not.toBeInTheDocument()
     })
 
-    it('shows the generic relay failure INLINE for a bad pasted URL (retryable in place)', async () => {
-      // A bad pasted URL is retryable in the same input — it stays inline and does
-      // NOT tear down to the error phase.
+    it.each([undefined, 'slot'])('keeps the input after a generic relay failure, its error in the slot when there is one (%s)', async slotId => {
+      // A bad pasted URL is retryable in the same input — it does NOT tear down
+      // to the error phase.
       mockApi.mcpOAuthRelay.mockRejectedValue(new Error('network'))
-      await reachAuthorize()
+      await reachAuthorize(slotId)
 
       const input = screen.getByLabelText('Return address')
       fireEvent.change(input, { target: { value: VALID_RETURN } })
@@ -241,7 +317,8 @@ describe('McpRowSignIn', () => {
       await flush()
 
       expect(screen.getByRole('alert')).toHaveTextContent(/Could not complete the connection/)
-      // Still inline — the input remains, no error-phase Try again.
+      expect(screen.getByTestId('slot').contains(screen.getByRole('alert'))).toBe(slotId === 'slot')
+      // The input remains, no error-phase Try again.
       expect(screen.getByLabelText('Return address')).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: /Try again/ })).not.toBeInTheDocument()
     })
@@ -326,6 +403,34 @@ describe('McpRowSignIn', () => {
       expect(screen.queryByRole('link', { name: /Authorize notion/ })).not.toBeInTheDocument()
     })
 
+    it('says a sign-in that was not saved, back on Sign in, until the next sign-in', async () => {
+      mockApi.connectionsMintServer.mockResolvedValue({ ok: true, slug: 'oauth-demo', state: 'minting', token: 't1' })
+      mockApi.connectionsMintServerState
+        .mockResolvedValueOnce({ slug: 'oauth-demo', state: 'waiting', oauth_url: 'https://oauth.example.com/authorize' })
+        .mockResolvedValue({ slug: 'oauth-demo', state: 'granted', not_saved: true })
+      mockApi.mcpProbe.mockResolvedValue([
+        { name: 'oauth-demo', status: 'needs_auth', tools: [], authChallenge: true, authGrantPresent: false },
+      ])
+
+      render(<McpRowSignIn target={{ server: 'oauth-demo' }} serverName="oauth-demo" />)
+      fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+      await tickPolls(1)
+      expect(screen.getByRole('link', { name: /Authorize oauth-demo/ })).toBeInTheDocument()
+
+      await tickPolls(1)
+      expect(mockApi.mcpProbe).toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: /Sign in/ })).toBeInTheDocument()
+      const line = screen.getByTestId('mcp-row-sign-in-not-saved')
+      expect(line.textContent).toBe('Nothing was connected: MCP sign-ins are not saved. Chats ask you to sign in when they need it.')
+      expect(line).toHaveAttribute('role', 'status')
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+      await flush()
+      expect(screen.getByRole('status')).toHaveTextContent(/Preparing/)
+      expect(screen.queryByTestId('mcp-row-sign-in-not-saved')).toBeNull()
+    })
+
     it('routes an authorize-phase mint failure to the error phase', async () => {
       mockApi.connectionsMint.mockResolvedValue({ ok: true, slug: 'notion', state: 'minting', token: 't1' })
       mockApi.connectionsMintState
@@ -358,5 +463,61 @@ describe('McpRowSignIn', () => {
       // Authorize: caption present, naming the Probe MCP servers control.
       expect(screen.getByText(/Use Probe MCP servers above to refresh this row/)).toBeInTheDocument()
     })
+  })
+})
+
+describe('McpRowSignIn on Kiro Agent (KAS) chats (#24693)', () => {
+  const NOTE = "Chats on Kiro Agent don't use a sign-in made here. Sign in from the chat, with its Authorize card."
+  const AGAIN_NOTE = "Chats on Kiro Agent don't use this sign-in yet. Sign in again to save it for them."
+
+  it('says the chat signs in itself, and keeps the control and its flow', async () => {
+    mockApi.connectionsMintServer.mockResolvedValue({ ok: true, slug: 'docsServer', state: 'minting', token: 't1' })
+    mockApi.connectionsMintServerState.mockResolvedValue({ slug: 'docsServer', state: 'minting' })
+
+    render(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" again kasChatNote="chat" />)
+
+    expect(screen.getByTestId('mcp-sign-in-kas-chat-note')).toHaveTextContent(NOTE)
+    fireEvent.click(screen.getByRole('button', { name: /Sign in again/ }))
+    await flush()
+    expect(mockApi.connectionsMintServer).toHaveBeenCalledWith('docsServer')
+    // The line stays through the flow, not only beside the idle button.
+    expect(screen.getByTestId('mcp-sign-in-kas-chat-note')).toBeInTheDocument()
+  })
+
+  it('says to sign in again when the held grant is one KAS chats lack', () => {
+    render(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" again kasChatNote="again" />)
+
+    expect(screen.getByTestId('mcp-sign-in-kas-chat-note')).toHaveTextContent(AGAIN_NOTE)
+    expect(screen.getByRole('button', { name: /Sign in again/ })).toBeInTheDocument()
+  })
+
+  it('shows no line by default', () => {
+    render(<McpRowSignIn target={{ slug: 'linear' }} serverName="linear" />)
+
+    expect(screen.getByRole('button', { name: /Sign in/ })).toBeInTheDocument()
+    expect(screen.queryByTestId('mcp-sign-in-kas-chat-note')).toBeNull()
+  })
+
+  it('keeps an in-flight sign-in when the line flips', async () => {
+    mockApi.connectionsMintServer.mockResolvedValue({ ok: true, slug: 'docsServer', state: 'minting', token: 't1' })
+    mockApi.connectionsMintServerState.mockResolvedValue({
+      slug: 'docsServer',
+      state: 'waiting',
+      oauth_url: 'https://docs.example.com/authorize',
+    })
+
+    const { rerender } = render(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" kasChatNote="chat" />)
+    fireEvent.click(screen.getByRole('button', { name: /Sign in/ }))
+    await flush()
+    await tickPolls(1)
+    expect(screen.getByRole('link', { name: /Authorize docsServer/ })).toBeInTheDocument()
+
+    // The harness changes and the next MCP list repaints the row.
+    rerender(<McpRowSignIn target={{ server: 'docsServer' }} serverName="docsServer" />)
+    await flush()
+
+    expect(screen.queryByTestId('mcp-sign-in-kas-chat-note')).toBeNull()
+    expect(screen.getByRole('link', { name: /Authorize docsServer/ })).toBeInTheDocument()
+    expect(mockApi.connectionsMintServer).toHaveBeenCalledTimes(1)
   })
 })

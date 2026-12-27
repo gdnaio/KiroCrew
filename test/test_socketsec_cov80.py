@@ -110,9 +110,6 @@ class TestGetPeerPid:
     def test_a_non_unix_socket_has_no_peer_pid(self) -> None:
         assert socketsec.get_peer_pid(_FailingSock(family=socket.AF_INET)) is None
 
-    def test_an_object_with_no_socket_at_all(self) -> None:
-        assert socketsec.get_peer_pid(object()) is None
-
     def test_the_windows_dispatch_goes_through_the_pipe_handle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -187,10 +184,10 @@ class TestCheckPeerIsSelf:
 
 
 class TestCheckServerIsSelf:
-    def test_posix_has_no_squatter_question_to_answer(self) -> None:
-        """On POSIX the endpoint lives in a 0700 directory, so no other principal
-        can create a socket at that path."""
-        assert socketsec.check_server_is_self(object()) is socketsec.PeerCredResult.MATCH
+    def test_posix_without_a_socket_is_unverifiable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On POSIX the listener's uid is read; an object with no socket has none."""
+        monkeypatch.setattr(pc, "IS_WINDOWS", False)
+        assert socketsec.check_server_is_self(object()) is socketsec.PeerCredResult.UNVERIFIABLE
 
     def test_no_pipe_handle_is_unverifiable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(pc, "IS_WINDOWS", True)

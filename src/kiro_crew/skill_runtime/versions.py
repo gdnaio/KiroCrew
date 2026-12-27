@@ -66,7 +66,9 @@ def read_auto_skill_body(loader: SkillsLoader, name: str) -> str | None:
     missing or unreadable. Used by the API to render an old-vs-new diff for
     update candidates.
 
-    Refuses to follow a symlink anywhere on the path. This body is fed to the
+    Refuses a symlink at the skill directory or at ``SKILL.md``; a link higher
+    up is followed only when the file it resolves to stays inside the skills
+    tree and off a sensitive path. This body is fed to the
     update-merge turn UNREDACTED (redaction runs on the merge OUTPUT), so a
     swapped ``SKILL.md`` symlink pointing at credential storage would put
     those bytes into an LLM prompt. Resolve, then verify the real path is
@@ -102,9 +104,25 @@ def read_auto_skill_body(loader: SkillsLoader, name: str) -> str | None:
         # ``skill_file`` again would validate one path and read another.
         # safe_read_file re-checks is_sensitive_path and opens with
         # O_NOFOLLOW, closing a swap of the final component after our check.
-        return sk.safe_read_file(real)
-    except (OSError, PermissionError):
+        # Normalised like every other SKILL.md read: a leading BOM would hide
+        # the fence from the update path's frontmatter readers. Read off the
+        # owner module at call time, so a patch of it there is honoured.
+        return sk._body_reads._normalize_skill_text(sk.safe_read_file(real))
+    except OSError:
         return None
+
+
+# The frontmatter an approved update takes from the live skill, never the candidate.
+_LIVE_KEYS = frozenset(
+    {
+        "name",
+        "created_at",
+        "version",
+        "pinned",
+        "inject_on_trigger",
+        "disable-model-invocation",
+    }
+)
 
 
 def _rewrite_update_frontmatter(
@@ -115,37 +133,47 @@ def _rewrite_update_frontmatter(
     version: int,
     pinned: bool = False,
     pointer_only: bool = False,
+    user_only: bool = False,
 ) -> str:
     """Rebuild an update candidate's body as the new live SKILL.md.
 
     Keeps the candidate's description/triggers/source/body (the merged new
     content) but forces ``name`` to the live target, preserves the live
     ``created_at``, and stamps ``version``. Any ``name`` / ``created_at`` /
-    ``version`` / ``pinned`` / ``inject_on_trigger`` lines from the candidate
-    are dropped and re-emitted so the live skill's identity + history are
+    ``version`` / ``pinned`` / ``inject_on_trigger`` /
+    ``disable-model-invocation`` lines from the candidate are dropped and re-emitted so the live skill's identity + history are
     authoritative, not the candidate's. ``pinned`` is carried from the LIVE
     skill: a candidate never sets it, and losing it would drop the target's
     lifecycle exemption and expose a user-pinned skill to archival.
     ``pointer_only`` is carried the same way and for the same reason: a
     candidate never sets ``inject_on_trigger``, so dropping it would silently
     re-enable full-body injection on a skill the user had opted out — a
-    setting reverting itself behind an unrelated approval.
+    setting reverting itself behind an unrelated approval. ``user_only`` too:
+    without it the approval would offer the model a skill only the user may start.
     """
-    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", candidate_content, re.DOTALL)
+    # A leading BOM or CRLF fence is still frontmatter: missing it would carry
+    # the candidate's whole block into the body under the rebuilt one.
+    # The closer is any column-0 line starting with ---, as the loader reads it.
+    m = re.match(r"^\ufeff?---\r?\n(.*?)\r?\n---[^\n]*(?:\n|$)(.*)$", candidate_content, re.DOTALL)
     if m:
-        fm_lines = m.group(1).split("\n")
+        fm_lines = [ln.removesuffix("\r") for ln in m.group(1).split("\n")]
         body = m.group(2)
     else:
         fm_lines = []
         body = candidate_content
     kept: list[str] = []
     for ln in fm_lines:
-        if not ln.strip():
-            continue
-        key = ln.split(":", 1)[0].strip() if ":" in ln else ""
-        if key in ("name", "created_at", "version", "pinned", "inject_on_trigger"):
-            continue
+        # Only a column-0 line is a key. An indented line, or a blank one,
+        # belongs to a block-scalar value and is kept as the author wrote it.
+        if ln[:1] not in ("", " ", "\t"):
+            key = ln.split(":", 1)[0].strip() if ":" in ln else ""
+            if key in _LIVE_KEYS:
+                continue
         kept.append(ln)
+    # Leading blank lines belong to no value. Trailing ones are kept: a final
+    # ``|+`` block scalar keeps them as part of its text.
+    while kept and not kept[0].strip():
+        kept.pop(0)
     new_fm = [f"name: {target_name}"]
     new_fm.extend(kept)
     if created_at:
@@ -155,6 +183,8 @@ def _rewrite_update_frontmatter(
         new_fm.append("pinned: true")
     if pointer_only:
         new_fm.append("inject_on_trigger: false")
+    if user_only:
+        new_fm.append("disable-model-invocation: true")
     return "---\n" + "\n".join(new_fm) + "\n---\n\n" + body.strip() + "\n"
 
 

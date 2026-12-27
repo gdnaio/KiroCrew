@@ -15,6 +15,7 @@ import yaml  # type: ignore[import-untyped]
 
 from conftest import requires_symlinks
 from kiro_crew import seed as seed_mod
+from kiro_crew.identity_stores import store_mappings
 from kiro_crew.platform_compat import IS_POSIX
 from kiro_crew.pod import cli as pod_cli
 from kiro_crew.pod import runtime as rt
@@ -569,32 +570,12 @@ class TestBootAppliesTheScenario:
     def booted(self, tmp_path: Path, monkeypatch):
         """Run ``boot`` for a pod with SEED=<value>; return (rc, home, argv).
 
-        ``boot`` reaches two host-derived resolvers on every call, not just on
-        a real pod host: ``_seed_pod_os_home`` stages the OPERATOR's real
-        ``~/.local/share/kiro-cli`` / ``~/.local/share/amazon-q`` sign-in store
-        via ``_runtime_auth_store_mappings`` -> ``identity_stores.store_mappings
-        (sys.platform, Path.home(), os.environ)``, and
-        ``_probe_pod_child_bootstrap`` resolves and SPAWNS whatever real
-        kiro-cli ``kiro_cli.resolve_kiro_cli`` finds under ``Path.home()``
-        (``acp.client._resolve_kiro_bin`` defaults ``home=None`` to
-        ``Path.home()``). Both read the classmethod, not an
-        ``os.path.expanduser`` call, so pinning it here is what keeps every
-        test in this class from touching the operator's real credentials or
-        spawning their real CLI. ``HOME`` is pinned too because
-        ``build_pod_env`` copies ``os.environ.get("HOME", str(Path.home()))``
-        into the pod's own environment, and ``XDG_DATA_HOME`` is cleared
-        because ``identity_stores._source_root`` honours it as an override on
-        the *source* side of the mapping, which would otherwise still point at
-        a real store even under a fake home. ``KIROCREW_KIRO_BIN`` is cleared
-        because ``build_pod_env`` also inherits the operator's whole
-        ``os.environ`` and an override there is deliberately honoured by
-        ``find_kiro_cli_candidates`` ahead of every directory search. ``PATH``
-        is pinned to an empty directory for the same inheritance reason:
-        ``known_kiro_cli_dirs``'s inherited-PATH branch keeps every entry of
-        the REAL ``PATH`` verbatim (``env.augmented_path`` only APPENDS
-        home-templated extras), so a real kiro-cli install directory sitting
-        on the operator's actual ``PATH`` -- independent of ``home`` -- would
-        still resolve and get spawned even with ``Path.home()`` pinned.
+        ``boot``'s child probe spawns the real kiro-cli it finds, so every input
+        that could reach one is pinned: ``Path.home()`` (read by
+        ``resolve_kiro_cli``), ``HOME`` (copied by ``build_pod_env``),
+        ``XDG_DATA_HOME`` (a source-side override in ``identity_stores``),
+        ``KIROCREW_KIRO_BIN`` (honoured before any directory search) and ``PATH``
+        (kept verbatim by ``known_kiro_cli_dirs``), set to an empty directory.
         """
         monkeypatch.setattr(rt, "IS_MACOS", False)
         fake_host_home = tmp_path / "fake-host-home"
@@ -642,23 +623,15 @@ class TestBootAppliesTheScenario:
             rt.write_env_file(cfg, "wt", {"CHECKOUT": str(checkout), "SEED": seed_value})
             rc = rt.boot(cfg, "wt")
             home = cfg.home_dir("wt")
-            # The fake host home never had a kiro-cli sign-in store, so the
-            # child-viability probe must report PROBE_UNAVAILABLE (no real
-            # kiro-cli resolved) rather than finding and spawning the
-            # operator's real binary -- and the staged os-home's identity-
-            # store tree (``.local/share/...``, where the real store would
-            # have been copied to) must be empty, holding no files copied in
-            # from the fake host's non-existent store. The ``.aws/sso/cache``
-            # sibling is excluded: it is unconditionally created EMPTY by
-            # ``_seed_pod_os_home`` for the pod's OWN future grants and is not
-            # host-derived.
+            # Nothing host-derived is staged, so the pod's ``.local/share`` tree
+            # holds no files. ``.aws/sso/cache`` is excluded:
+            # ``_seed_pod_os_home`` always creates it empty for the pod's own grants.
             os_home = home / "os-home"
             staged_store_root = os_home / ".local" / "share"
             if staged_store_root.is_dir():
-                assert not any(p.is_file() for p in staged_store_root.rglob("*")), (
-                    f"pod os-home staged host-derived files under {staged_store_root}; "
-                    "the fake host home should have had nothing to copy"
-                )
+                assert not any(
+                    p.is_file() for p in staged_store_root.rglob("*")
+                ), f"pod os-home staged host-derived files under {staged_store_root}"
             return rc, home, captured
 
         return _run
@@ -680,12 +653,8 @@ class TestBootAppliesTheScenario:
     def test_the_child_probe_finds_no_real_host_kiro_cli(self, booted) -> None:
         """The fixture's fake host home must starve the child-viability probe.
 
-        An unpinned ``Path.home()`` here lets
-        ``_probe_pod_child_bootstrap`` resolve and spawn whatever kiro-cli is
-        really installed on the operator's machine. With the fake home in
-        place ``resolve_kiro_cli`` must find nothing under it, so the boot
-        reaches ``rc == 0`` via ``PROBE_UNAVAILABLE`` rather than by actually
-        launching a real binary.
+        ``resolve_kiro_cli`` finds nothing, so the boot reaches ``rc == 0`` via
+        ``PROBE_UNAVAILABLE`` without launching the operator's real binary.
         """
         from kiro_crew import kiro_cli as kiro_cli_mod
 
@@ -697,6 +666,39 @@ class TestBootAppliesTheScenario:
         rc, _, captured = booted("minimal")
         assert rc == 0
         assert "argv" in captured
+
+    def test_a_signed_in_host_boots_a_pod_with_no_identity_store(self, booted) -> None:
+        """The host holds a kiro-cli sign-in; the booted pod's home holds none of it."""
+        from kiro_crew._sqlite_compat import sqlite3
+
+        host_store = store_mappings(sys.platform, Path.home(), {})[0].source
+        host_store.mkdir(parents=True)
+        sqlite3.connect(host_store / "data.sqlite3").close()
+        (host_store / "token.json").write_text('{"accessToken": "host"}')
+
+        rc, home, _ = booted("minimal")
+
+        assert rc == 0
+        os_home = home / "os-home"
+        for staged in rt._staged_sign_in_dirs(os_home):
+            assert not os.path.lexists(staged), staged
+        assert list(os_home.rglob("data.sqlite3*")) == []
+        assert (host_store / "data.sqlite3").is_file(), "the host's own store is untouched"
+
+    def test_a_restart_removes_a_copy_an_earlier_release_staged(self, booted, capsys) -> None:
+        """An upgraded host: the pod home still holds the old copy until the next boot."""
+        _, home, _ = booted("minimal")
+        stale = rt._staged_sign_in_dirs(home / "os-home")[0]
+        stale.mkdir(parents=True)
+        (stale / "data.sqlite3").write_bytes(b"SQLite format 3\x00")
+        (stale / "data.sqlite3-wal").write_bytes(b"wal")
+        capsys.readouterr()
+
+        rc, _, _ = booted("minimal")  # `pod restart`, or the service manager's re-exec
+
+        assert rc == 0
+        assert not stale.exists()
+        assert "removed the old kiro-cli sign-in copy" in capsys.readouterr().out
 
     def test_the_seeded_config_is_sanitized(self, booted) -> None:
         _, home, _ = booted("minimal")
@@ -812,3 +814,25 @@ class TestUpRefusesAnUnknownScenario:
         )
         with pytest.raises(SystemExit):
             pod_cli._up(PodConfig.load(), args)
+
+
+class TestSeedEnablesInstances:
+    """`pod up --seed <dir>` can make the Remote Crew Set-up tab reachable.
+
+    The default `instances.enabled=false` makes `GET /api/instances` answer 403, and
+    the flag is restart-marked, so a seed `config.json` that sets it on is the way
+    for pod-e2e to reach the tab without changing the product default.
+    """
+
+    def test_sanitized_seed_config_keeps_instances_on(self, tmp_path: Path) -> None:
+        """A `--seed <dir>` whose config enables `instances` boots with it on.
+
+        `instances` is absent from `SEED_DISABLED_SECTIONS`, so the sanitizer leaves a
+        seeded enable alone; adding it there fails this rather than a pod-e2e timeout.
+        """
+        (tmp_path / "config.json").write_text(json.dumps({"instances": {"enabled": True}}))
+        sanitized = rt.sanitized_seed_config(tmp_path)
+        assert sanitized is not None
+        assert (
+            sanitized["instances"]["enabled"] is True
+        ), "a seeded instances.enabled=true must survive the pod seed floor"

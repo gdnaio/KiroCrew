@@ -32,19 +32,19 @@ marker fails closed.
 
 Platform coverage follows the ``stall_enrichment`` precedent -- Linux reads
 ``/proc`` directly and spawns no subprocess. macOS uses the ``ps`` snapshot in
-:mod:`kiro_crew.platform_compat`, which yields parent edges only, so every field
-that snapshot cannot carry is reported as ``None`` rather than guessed. Windows
-has neither source: the scan returns an empty roster whose ``degraded`` list
-says so.
+:mod:`kiro_crew.platform_compat` for parent edges and that module's libproc
+``phys_footprint`` reader for each node's ``rss_kb``; every other field is
+reported as ``None`` rather than guessed. Windows has neither source: the scan
+returns an empty roster whose ``degraded`` list says so.
 
 Environment exposure is a four-key allowlist (:data:`ENV_ALLOWLIST`) and nothing
 else, and it is omitted altogether unless a caller asks for it. Command lines go
 through the canonical credential redactor before they leave this module.
 
 The module is deliberately PURE: it imports no recorder and holds no background
-state. :func:`roster_diff` is the history hook the recorder drives and
-:class:`RateBaseline` is the rate equivalent; the caller owns the ring, the
-cadence and the storage.
+state. :func:`roster_diff` is the history hook for a caller that keeps earlier
+rosters and :class:`RateBaseline` is the rate equivalent; the caller owns the
+ring, the cadence and the storage.
 """
 
 from __future__ import annotations
@@ -545,9 +545,8 @@ def _allowlisted_env(proc_root: Path, pid: int, roster: Roster) -> dict[str, str
     :func:`kiro_crew.session_pid._env_value`: that helper returns ``None`` off
     Linux whatever ``proc_root`` says, unlike the cmdline and marker readers
     beside it, which honour an explicit root on every host. Routing through it
-    made this map come back EMPTY WITH NO NOTE on macOS and Windows, and made
-    this module's tests accidentally Linux-only -- caught by the macOS and
-    Windows CI shards, not locally.
+    would make this map come back EMPTY WITH NO NOTE on macOS and Windows, and
+    this module's fixture tests pass only on Linux.
 
     An unreadable environ is counted, never guessed, and is kept distinct from
     a key that is simply unset (which is just absent from the result).
@@ -577,9 +576,12 @@ def _allowlisted_env(proc_root: Path, pid: int, roster: Roster) -> dict[str, str
 def _classify(pid: int, cmdline: bytes, gateway_pid: int | None, owner: str | None) -> str:
     """The process kind, narrowest match first.
 
-    Every argv test is the reaper's own, reached through
-    :mod:`kiro_crew.session_pid` rather than spelled again here, so a fix to one
-    of those tests reaches this view too.
+    The reaper's own tests (gatewayd, the gateway markers, the test-runner command line, the
+    stubs, the marked launchers and the harness names) are reached through
+    :mod:`kiro_crew.session_pid` rather than spelled again here, so a fix to one of those
+    tests reaches this view too. The rest (the CLI subcommand read, the gateway entry tokens
+    and the browser, test-runner, cron and pod names) are this view's own: a kind is only a
+    label, and no orphan verdict, owner or kill reads it.
     """
     flat = cmdline.replace(b"\x00", b" ")
     basename = session_pid._work_orphan_basename(cmdline)
@@ -590,11 +592,14 @@ def _classify(pid: int, cmdline: bytes, gateway_pid: int | None, owner: str | No
         return "gatewayd"
     if any(marker in flat for marker in session_pid._GATEWAY_MARKERS):
         return "gateway"
+    # A managed MCP server runs the gateway's own CLI, so in its ``-m kiro_crew``
+    # form the entry tokens below match it too; its subcommand tells the two apart.
+    subcommand = _kirocrew_subcommand(cmdline)
+    if subcommand is not None and subcommand.startswith(b"mcp-"):
+        return "cron" if subcommand == b"mcp-cron" else "mcp-server"
     if any(token in flat for token in _GATEWAY_ENTRY_TOKENS):
         return "gateway"
-    if session_pid._BROWSER_DAEMON_ENTRY in flat or basename.startswith(
-        (b"chrome", b"chromium", b"headless")
-    ):
+    if basename.startswith((b"chrome", b"chromium", b"headless")):
         return "browser"
     if session_pid._work_sweep_cmdline_is_test_runner(cmdline) or basename in (
         b"vitest",
@@ -615,6 +620,44 @@ def _classify(pid: int, cmdline: bytes, gateway_pid: int | None, owner: str | No
             return "subagent"
         return "chat"
     return "other"
+
+
+def _kirocrew_subcommand(cmdline: bytes) -> bytes | None:
+    """The Kiro Crew CLI subcommand *cmdline* runs, else ``None``.
+
+    Read only where ``_kirocrew_mcp_invocation`` puts it: after a ``kirocrew`` program, or
+    after a Python interpreter's options as ``-m kiro_crew <sub>`` or ``<bin>/kirocrew <sub>``.
+    That is argv0's own command, or the command Crew's sandbox launcher script
+    (``kirocrew_sandbox_*``) runs; after a runtime swap the launcher's argv0 is the gateway's
+    own program, ``/proc/<pid>/exe``, and then only a ``-m kiro_crew <sub>`` is read. Any
+    other program, script or module, ``-c`` or ``-`` ends the read, so a ``kiro_crew`` in a
+    test runner's arguments or a path a browser opens is not read as a launch.
+    """
+    tokens = session_pid._without_dynamic_loader(session_pid._argv_tokens(cmdline))
+    by_pid = bool(tokens) and session_pid._names_a_running_program_by_pid(tokens[0])
+    index = 0
+    while index + 1 < len(tokens):
+        program = session_pid._basename_of(tokens[index])
+        if program == b"kirocrew" and not by_pid:
+            return tokens[index + 1]
+        if not program.startswith(b"python") and not (by_pid and index == 0):
+            return None
+        index += 1
+        while index + 1 < len(tokens) and tokens[index].startswith(b"-"):
+            if tokens[index] in (b"-", b"-c", b"-m"):
+                break
+            index += 2 if tokens[index] in (b"-X", b"-W") else 1
+        if index + 1 >= len(tokens) or tokens[index] in (b"-", b"-c"):
+            return None
+        if tokens[index] == b"-m":
+            launched = tokens[index + 1] == b"kiro_crew" and index + 2 < len(tokens)
+            return tokens[index + 2] if launched else None
+        script = session_pid._basename_of(tokens[index])
+        if script.startswith(session_pid._SANDBOX_LAUNCHER_MARKER):
+            index += 1  # the launcher runs the command after it
+        elif script != b"kirocrew" or by_pid:
+            return None
+    return None
 
 
 def _matches_family_cmdline(cmdline: bytes) -> bool:
@@ -725,6 +768,7 @@ def scan(
     tracked_owners_fn: Callable[[], dict[int, int]] | None = None,
     unreachable_orphan_fn: Callable[[int, bytes, set[int]], bool] | None = None,
     ps_snapshot_fn: Callable[[], dict[int, int] | None] | None = None,
+    footprint_fn: Callable[[int], int | None] | None = None,
     clk_tck: int | None = None,
 ) -> Roster:
     """One whole-family snapshot.
@@ -752,7 +796,12 @@ def scan(
         roster.degraded.append("windows: no /proc and no ps snapshot; all fields null")
         return roster
     if platform == "darwin":
-        return _scan_darwin(roster, owner_map=owner_map, ps_snapshot_fn=ps_snapshot_fn)
+        return _scan_darwin(
+            roster,
+            owner_map=owner_map,
+            ps_snapshot_fn=ps_snapshot_fn,
+            footprint_fn=footprint_fn,
+        )
     return _scan_linux(
         roster,
         prev=prev,
@@ -987,12 +1036,11 @@ def _scan_linux(
         return roster
 
     edges = _parent_edges(proc_root, pids)
-    # Read argv WHOLE, deliberately. An earlier revision cut it here to bound
-    # this transient whole-table map, and that cut is the same silent credential
-    # leak the retained fields had: a secret straddling it loses the pattern the
-    # redactor matches on. Two reviews weighed the pair and the memory concern
-    # was adjudicated disproportionate while the credential one was upheld, so
-    # the transient buffer stays unbounded and every cut happens AFTER redaction.
+    # Read argv WHOLE, deliberately. Cutting it here to bound this transient
+    # whole-table map is a silent credential leak: a secret straddling the cut
+    # loses the pattern the redactor matches on. The credential risk outweighs
+    # the memory one, so the transient buffer stays unbounded and every cut
+    # happens AFTER redaction.
     # What the roster RETAINS is still capped, by MAX_NODES and the field bounds.
     cmdlines = {pid: session_pid._pid_cmdline(pid, proc_root) for pid in edges}
     markers = {pid: session_pid._read_env_has_kirocrew_marker(pid, proc_root) for pid in edges}
@@ -1172,10 +1220,9 @@ def _build_linux_node(
     former = _as_str(past.get("former_owner"))
     if former is not None:
         # Bounded even though it arrives from a caller rather than from the
-        # process table. The Opus lane weighed this and dropped it, reasoning a
-        # recorder would only ever store an already-bounded owner label -- but
-        # that recorder does not exist yet, and one `_bounded` call is cheaper
-        # than depending on a module nobody has written behaving well.
+        # process table. A caller that keeps earlier rosters should only ever
+        # store an already-bounded owner label, but one `_bounded` call is
+        # cheaper than depending on every such caller behaving well.
         former = _bounded(former, MAX_OWNER_CHARS, roster, "former owner label")
     futex = threads.futex_wait or 0
     hint = bool(
@@ -1284,16 +1331,17 @@ def _as_float(value: object) -> float | None:
 def _darwin_parent_edges() -> dict[int, int] | None:
     """``{pid: ppid}`` on macOS, from the sanctioned ``ps`` snapshot.
 
-    Deliberately NOT ``acp.runtime._ps_process_table``, which the spec first
-    pointed at: the repo's agent-SDK import boundary is a blocking gate and
-    forbids application code from importing the ACP layer, so that helper is
-    unreachable from here however convenient it looks. CI caught it.
+    Deliberately NOT ``acp.runtime._ps_process_table``: the repo's agent-SDK
+    import boundary is a blocking gate and forbids application code from
+    importing the ACP layer, so that helper is unreachable from here however
+    convenient it looks.
     :func:`kiro_crew.platform_compat._posix_process_snapshot` sits in a
     sanctioned layer and answers the same question.
 
-    The trade is RSS: the ACP helper read ``rss=`` and this one reads
-    ``lstart=``, so macOS nodes report ``rss_kb`` as ``None``. Reported as a
-    missing field rather than papered over -- see the ``degraded`` note.
+    The trade is RSS: the ACP helper reads ``rss=`` and this one reads
+    ``lstart=``, so this snapshot carries no memory column at all. ``rss_kb``
+    comes from :func:`_darwin_footprint_bytes` instead, an in-process libproc
+    read that spawns nothing, so no second ``ps`` is needed to fill it.
     """
     from kiro_crew import platform_compat
 
@@ -1307,11 +1355,43 @@ def _darwin_parent_edges() -> dict[int, int] | None:
     return {pid: row.ppid for pid, row in snapshot.items()}
 
 
+def _darwin_footprint_bytes(pid: int) -> int | None:
+    """*pid*'s macOS ``phys_footprint`` in bytes, or ``None`` when unreadable.
+
+    The platform layer's own reader, the one the runtime ceilings and the
+    Sessions panel already judge memory by. Imported and looked up when called,
+    as :func:`_darwin_parent_edges` does, so a patch of that reader is the
+    reader this reaches.
+    """
+    from kiro_crew import platform_compat
+
+    return platform_compat.proc_phys_footprint_bytes_for_pid(pid)
+
+
+def _darwin_rss_kb(pid: int, reader: Callable[[int], int | None], roster: Roster) -> int | None:
+    """*pid*'s footprint in KiB, or ``None`` with the failure counted.
+
+    The failure scope is this one node. A pid that exited after the snapshot,
+    or one libproc refuses, keeps its place in the roster with ``rss_kb`` null;
+    it never fails the scan or costs any other node its figure.
+    """
+    try:
+        footprint = reader(pid)
+    except Exception:  # noqa: BLE001 -- one node's figure, never the roster
+        roster.note_repeated("darwin footprint reader raised; rss_kb null")
+        return None
+    if footprint is None:
+        roster.note_repeated("darwin footprint unreadable; rss_kb null")
+        return None
+    return footprint // 1024
+
+
 def _scan_darwin(
     roster: Roster,
     *,
     owner_map: Mapping[int, str] | None,
     ps_snapshot_fn: Callable[[], dict[int, int] | None] | None,
+    footprint_fn: Callable[[int], int | None] | None = None,
 ) -> Roster:
     """macOS family, from a ``ps`` snapshot of parent edges.
 
@@ -1319,6 +1399,10 @@ def _scan_darwin(
     so family membership here is descent from the gateway alone -- there is no
     argv to match and no same-uid ``environ`` to read. Every field it cannot
     carry stays ``None``, and ``degraded`` says which ones and why.
+
+    ``rss_kb`` is the exception: each node's libproc ``phys_footprint`` in KiB,
+    read through *footprint_fn* (the platform reader when ``None``) after the
+    node cap, so the reads are bounded by the roster and not by the host.
     """
     parents = (ps_snapshot_fn or _darwin_parent_edges)()
     if parents is None:
@@ -1326,7 +1410,13 @@ def _scan_darwin(
         return roster
     roster.degraded.append(
         "darwin: ps snapshot carries pid/ppid only; state, threads, env, fds, "
-        "cwd, cmdline, rss and cpu are null"
+        "cwd, cmdline and cpu are null"
+    )
+    # Same key, different measure: the footprint counts pages ps RSS leaves out,
+    # so say which one this is before anyone compares it with a Linux node.
+    roster.degraded.append(
+        "darwin: rss_kb is the libproc phys_footprint, not a resident set; it "
+        "counts compressed and swapped pages, so it reads higher than ps RSS"
     )
     # Without the marker there is no ownership evidence, so no node here can earn
     # the orphan verdict -- and a reparented process is not a gateway descendant,
@@ -1348,6 +1438,7 @@ def _scan_darwin(
             f"node cap {MAX_NODES} reached: {len(family) - MAX_NODES} member(s) omitted"
         )
         family = family[:MAX_NODES]
+    read_footprint = footprint_fn or _darwin_footprint_bytes
     for pid in family:
         label = (owner_map or {}).get(pid)
         roster.nodes[pid] = ProcNode(
@@ -1355,6 +1446,7 @@ def _scan_darwin(
             ppid=parents.get(pid),
             kind="gateway" if pid == root else "other",
             owner=None if label is None else _bounded(label, MAX_OWNER_CHARS, roster, "owner"),
+            rss_kb=_darwin_rss_kb(pid, read_footprint, roster),
             family_reason="descendant",
         )
     return roster

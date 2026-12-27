@@ -17,19 +17,24 @@ each section takes are the section tests' subject.
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 import urllib.error
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
+from default_data_home_helpers import default_data_home  # noqa: F401
 
-from kiro_crew import _llama_lib_path, cli_doctor
+from kiro_crew import _llama_lib_path, cli_doctor, loopback_http
+from kiro_crew.agent_sdk import kiro_cli_release
+from kiro_crew.agent_sdk.backends import ACP_BACKEND_KAS, ACP_BACKEND_KIRO
 from kiro_crew.config.loader import KiroCrewConfig
-from kiro_crew.doctor_checks import access, install
+from kiro_crew.doctor_checks import access, agents, install, mcp, services
 from kiro_crew.platform import PlatformCompositionError
+from kiro_crew.service import live_target
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="the frozen report describes a Linux host"
@@ -41,6 +46,7 @@ pytestmark = pytest.mark.skipif(
 _SECTIONS = (
     "_doctor_headless_auth",
     "_doctor_claude_backend",
+    "_doctor_codex_backend",
     "_doctor_agent_auth",
     "_doctor_effective_model",
     "_doctor_member_dispatchability",
@@ -48,15 +54,19 @@ _SECTIONS = (
     "render_doctor_section",
     "_doctor_managed_service_policy",
     "_doctor_data_home",
+    "_doctor_data_home_owner",
     "_doctor_cron_script_sources",
     "_doctor_skill_currency",
     "_doctor_deprecated_agent_specs",
     "_doctor_path_launcher",
+    "_doctor_service_launch",
     "_doctor_trust_root",
     "_doctor_signing_key",
     "_doctor_name_grant_platform_scope",
     "_doctor_strict_identity",
     "_doctor_mcp_gateway_daemon",
+    "_doctor_mcp_share_refused",
+    "_doctor_dropped_mcp_servers",
     "_doctor_unresolved_mcp_refs",
     "_doctor_backend_ability_cards",
     "_doctor_selected_backend_projection",
@@ -69,6 +79,7 @@ _SECTIONS = (
     "_doctor_masked_credential_aliases",
     "_doctor_memory_pressure",
     "_doctor_runtime_tmpfs",
+    "_doctor_temp_directories",
     "_doctor_cli_installer_residue",
     "_doctor_cron_health",
     "_doctor_task_store",
@@ -81,6 +92,7 @@ _SECTIONS = (
     "_doctor_model_url_reachable",
     "_doctor_discord",
     "_doctor_whatsapp",
+    "_doctor_kiro_chat_delegate",
 )
 
 #: The sections that take the shared ``issues`` list, so a marker can add to it.
@@ -89,6 +101,7 @@ _TAKES_ISSUES = frozenset(_SECTIONS) - {
     "_doctor_agent_auth",
     "_doctor_data_home",
     "_doctor_path_launcher",
+    "_doctor_service_launch",
     "_doctor_trust_root",
     "_doctor_name_grant_platform_scope",
     "_doctor_strict_identity",
@@ -102,11 +115,22 @@ _TAKES_ISSUES = frozenset(_SECTIONS) - {
 #: Sections defined in a family AFTER the move. The facade forwards only the names
 #: it held before, so these are stubbed on their family module.
 _FAMILY_ONLY = {
+    "_doctor_codex_backend": agents,
     "_doctor_signing_key": access,
+    "_doctor_kiro_chat_delegate": services,
+    "_doctor_service_launch": install,
+    "_doctor_dropped_mcp_servers": mcp,
 }
 
 _GATED_OFF = frozenset({"kirocrew-computer"})
 _KIRO = "/opt/kiro/bin/kiro-cli"
+#: What follows a kiro-cli version inside the tested range.
+_TESTED = " (tested range 2.27.0 to 3.x)"
+#: The Connectivity row of a Kiro CLI role: the version the launcher answers.
+_KIRO_ROWS = f"  kiro-cli:    ✅ kiro-cli 3.1.0{_TESTED}\n"
+#: The Connectivity row of the default host: KAS runs Kiro Crew's own engine, so
+#: the row names that engine and never spawns kiro-cli.
+_ENGINE_ROWS = "  engine:      ⏭  no KAS bundle installed (see the KAS backend section)\n"
 
 
 #: Where a section's signature puts the shared ``issues`` list, for the ones that do
@@ -116,10 +140,12 @@ _ISSUES_POSITION = {
     "_doctor_member_dispatchability": 1,
     "_doctor_member_memory_bindings": 1,
     "_doctor_deprecated_agent_specs": 1,
+    "_doctor_mcp_share_refused": 1,
     "_doctor_mcp_tools": 1,
     "_doctor_mcp_governance": 1,
     "_doctor_discord": 3,
     "_doctor_whatsapp": 1,
+    "_doctor_kiro_chat_delegate": 1,
 }
 
 
@@ -137,7 +163,7 @@ class _Host:
         self.calls: list[tuple[str, tuple, dict]] = []
         self.issue_from: set[str] = set()
         self.which: dict[str, str] = {}
-        self.runs: dict[tuple[str, ...], subprocess.CompletedProcess] = {}
+        self.runs: dict[tuple[str, ...], subprocess.CompletedProcess | BaseException] = {}
         self.urls: dict[str, object] = {}
         self.home = tmp_path / "datahome"
         self.home.mkdir()
@@ -153,13 +179,17 @@ class _Host:
         self.install()
 
     def install(self) -> None:
+        from kiro_crew.doctor_checks import confinement
+
         mp = self.mp
         for var in (
             "KIROCREW_PROJECT_DIR",
             "SSH_CONNECTION",
             "SSH_CLIENT",
             "KIROCREW_PORT",
+            "KIROCREW_BIND",
             "LLAMA_CPP_LIB_PATH",
+            "KIRO_CHAT_LOG_FILE",
         ):
             mp.delenv(var, raising=False)
         mp.setattr(cli_doctor, "__file__", str(self.tmp / "pkg" / "src" / "kiro_crew" / "x.py"))
@@ -168,13 +198,32 @@ class _Host:
         mp.setattr(cli_doctor, "data_home", lambda: self.home)
         mp.setattr(cli_doctor, "warm_backend", lambda timeout=None: None)
         mp.setattr(cli_doctor, "_mc_version", "9.9.9")
+        mp.setattr(live_target, "selected_version", lambda: ("9.9.9", None))
         mp.setattr(cli_doctor, "MIN_NODE_VERSION", (20, 0, 0))
         mp.setattr(KiroCrewConfig, "load", classmethod(lambda cls: self.cfg))
-        mp.setattr(KiroCrewConfig, "load_credentials", lambda cfg: dict(self.creds))
+        mp.setattr(KiroCrewConfig, "load_credentials", lambda cfg, **kw: dict(self.creds))
+        # The memory index is on by default; its row must not depend on whether this
+        # interpreter has the optional usearch extra.
+        usearch = ModuleType("usearch")
+        usearch.index = ModuleType("usearch.index")  # type: ignore[attr-defined]
+        mp.setitem(sys.modules, "usearch", usearch)
+        mp.setitem(sys.modules, "usearch.index", usearch.index)  # type: ignore[attr-defined]
+        # A test run from an agent's shell is itself confined: pin the vantage.
+        mp.setattr(confinement, "_doctor_vantage_confined", lambda: False)
         mp.setattr(cli_doctor, "resolve_kiro_cli", lambda: self.kiro)
+        # The engine KAS runs: none installed, whatever an engine root on this
+        # host or an earlier test in this worker holds.
+        mp.setattr(cli_doctor.kas_bundle, "installed_bundle", lambda *a, **k: None)
+        mp.setattr(cli_doctor.kas_bundle, "installed_engine_label", lambda: None)
         mp.setattr(cli_doctor.shutil, "which", lambda name, **_kw: self.which.get(name))
+        mp.setattr(cli_doctor.gateway_lock, "lock_holder", self._lock_holder)
+        mp.setattr(
+            cli_doctor, "derive_capability", lambda: SimpleNamespace(managed_by=self.managed_by)
+        )
         mp.setattr(cli_doctor.subprocess, "run", self._run)
         mp.setattr(cli_doctor.urllib.request, "urlopen", self._urlopen)
+        mp.setattr(loopback_http, "loopback_urlopen", self._urlopen)
+        mp.setattr(services, "_direct_urlopen", self._urlopen)
         mp.setattr(cli_doctor, "current_context", lambda: self.ctx)
         mp.setattr(cli_doctor, "_agent_spec_model_problems", self._model_pins)
         mp.setattr(cli_doctor, "_doctor_gated_off_mcps", lambda: _GATED_OFF)
@@ -209,12 +258,14 @@ class _Host:
             cli_doctor, "dump_first_stack_lines", lambda p, max_lines=5: ['File "loop.py", 1']
         )
         mp.setattr(cli_doctor, "attribute_dump", lambda p, base: self.attribution)
+        mp.setattr(cli_doctor, "dump_fired_at", lambda p: "2026-11-07T18:28:28Z")
         mp.setattr(cli_doctor, "describe", lambda a: ["surface: cron", "job: nightly"])
         mp.setattr(cli_doctor, "job_pause_state_from_disk", lambda job_id: self.paused)
         mp.setattr(cli_doctor, "machine_hostname", lambda: "devbox")
+        # A test host that is itself a Session Manager shell must not change the report.
+        mp.setattr("kiro_crew.dashboard.urls.is_ssm_session", lambda: False)
         mp.setattr(cli_doctor, "is_local_only", lambda host, has_slack: self.local)
         import kiro_crew._sqlite_compat as sqlite_compat
-        import kiro_crew.browser_cli.install as browser_install
         import kiro_crew.channels as channels
 
         mp.setattr(sqlite_compat, "fts5_available", lambda: self.fts5)
@@ -222,19 +273,6 @@ class _Host:
         # the host's real data never decides.
         mp.setattr(install, "_tz_probe_offset", lambda: self.tz_offset)
         mp.setattr(install, "_tz_data_from_system", lambda: True)
-        # The browser-bootstrap rows resolve through the patched ``shutil.which``;
-        # pin the writability probe too, so the host's real files never decide.
-        mp.setattr(
-            browser_install,
-            "bootstrap_tool_provenance",
-            lambda path: {
-                "path": path,
-                "real_path": path,
-                "writable_at": "",
-                "own_toolchain": False,
-                "shared_write": False,
-            },
-        )
         mp.setattr(channels, "channel_readiness", lambda cfg, creds: tuple(self.readiness))
         import kiro_crew.doctor_checks.resources as resources
 
@@ -242,11 +280,23 @@ class _Host:
         # marker goes on the family that defines it. The real section reads the
         # host's process table, which no frozen report can pin.
         mp.setattr(resources, "_doctor_acp_runtimes", self._marker("_doctor_acp_runtimes"))
+        # Same reason: the real section reads the host's kernel limits and cgroup tree.
+        mp.setattr(resources, "_doctor_task_ceilings", self._marker("_doctor_task_ceilings"))
+        import kiro_crew.doctor_checks.scratch as scratch
+
+        # Same reason: the real section walks the scratch root under the data home.
+        mp.setattr(scratch, "_doctor_unowned_scratch", self._marker("_doctor_unowned_scratch"))
         import kiro_crew.doctor_checks.workload as workload
 
         # Same reason: added after the move. The real section walks the host's
         # ledger stores, which no frozen report can pin.
         mp.setattr(workload, "_doctor_ledger_backlog", self._marker("_doctor_ledger_backlog"))
+        # Same reason: it reads the session tree checkpoint's marker under the data home.
+        mp.setattr(
+            workload,
+            "_doctor_session_tree_checkpoint",
+            self._marker("_doctor_session_tree_checkpoint"),
+        )
         mp.setitem(sys.modules, "faiss", None)
         mp.setitem(sys.modules, "amazon_transcribe", None)
         mp.setitem(sys.modules, "amazon_transcribe.client", None)
@@ -261,6 +311,8 @@ class _Host:
             mp.setattr(cli_doctor, name, self._marker(name))
 
         self.kiro: str | None = _KIRO
+        self.gateway_pid: int | str | None = None
+        self.managed_by = "wheel"
         self.ctx = SimpleNamespace(
             profile="standalone",
             jail=SimpleNamespace(
@@ -286,7 +338,7 @@ class _Host:
         self.dump_age = 0.0
         self.stalls = 0
         self.superseded = False
-        self.attribution = SimpleNamespace(is_cron=False, job=None)
+        self.attribution = SimpleNamespace(is_cron=False, job=None, host_pause_secs=None)
         self.paused: str | None = None
         self.local = True
         self.fts5 = True
@@ -301,15 +353,24 @@ class _Host:
 
         return marker
 
-    def _model_pins(self, project_dir=None, provider="acp"):
-        self.calls.append(("_agent_spec_model_problems", (), {"project_dir": project_dir}))
+    def _lock_holder(self, home):
+        if self.gateway_pid == "indeterminate":
+            raise cli_doctor.gateway_lock.LockProbeError("probe could not answer")
+        return SimpleNamespace(pid=self.gateway_pid)
+
+    def _model_pins(self, project_dir=None, provider="acp", cfg=None):
+        kwargs = {"project_dir": project_dir, "cfg": cfg}
+        self.calls.append(("_agent_spec_model_problems", (), kwargs))
         return self.pins
 
     def _run(self, argv, *args, **kwargs):
         key = tuple(str(part) for part in argv)
         if key not in self.runs:
             raise AssertionError(f"doctor spawned an unpinned command: {key}")
-        return self.runs[key]
+        answer = self.runs[key]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
     def _urlopen(self, req, timeout=None):
         url = req.full_url if hasattr(req, "full_url") else str(req)
@@ -330,6 +391,10 @@ class _Host:
         except SystemExit as exc:
             code = exc.code
         out = capsys.readouterr().out
+        # The project_dir remedy lines shell-quote the file they name, which adds quotes
+        # once the run root holds a character the shell reads, such as "(".
+        project_dir_file = str(self.home / "project_dir")
+        out = out.replace(shlex.quote(project_dir_file), project_dir_file)
         out = out.replace(str(self.tmp), "<TMP>")
         out = out.replace(sys.executable, "<PYTHON>").replace(sys.version.split()[0], "<PYVER>")
         return out, code
@@ -369,13 +434,10 @@ Dependencies
   kiro-cli:    ✅ /opt/kiro/bin/kiro-cli
   <<_doctor_headless_auth>>
   <<_doctor_claude_backend>>
+  <<_doctor_codex_backend>>
   <<_doctor_agent_auth>>
   git:         ✅ /usr/bin/git
   node:        ✅ /usr/bin/node (v22.3.0)
-  browser npm: ⏹ not found (the browser install needs Node.js with npm)
-  browser node: ✅ /usr/bin/node
-               These rows resolve from this shell's PATH; the gateway logs the npm and Node it
-               actually ran at install time.
 
 Project
   source dir:  ✅ <TMP>/checkout (Kiro Crew source checkout)
@@ -399,15 +461,19 @@ Configuration
   <<render_doctor_section>>
   <<_doctor_managed_service_policy>>
   <<_doctor_data_home>>
+  <<_doctor_data_home_owner>>
   <<_doctor_cron_script_sources>>
   <<_doctor_skill_currency>>
   <<_doctor_deprecated_agent_specs>>
   <<_doctor_path_launcher>>
+  <<_doctor_service_launch>>
   <<_doctor_trust_root>>
   <<_doctor_signing_key>>
   <<_doctor_name_grant_platform_scope>>
   <<_doctor_strict_identity>>
   <<_doctor_mcp_gateway_daemon>>
+  <<_doctor_mcp_share_refused>>
+  <<_doctor_dropped_mcp_servers>>
   <<_doctor_unresolved_mcp_refs>>
   <<_doctor_backend_ability_cards>>
   <<_doctor_selected_backend_projection>>
@@ -420,7 +486,10 @@ Configuration
   <<_doctor_masked_credential_aliases>>
   <<_doctor_memory_pressure>>
   <<_doctor_acp_runtimes>>
+  <<_doctor_task_ceilings>>
   <<_doctor_runtime_tmpfs>>
+  <<_doctor_unowned_scratch>>
+  <<_doctor_temp_directories>>
   <<_doctor_cli_installer_residue>>
   <<_doctor_cron_health>>
   <<_doctor_task_store>>
@@ -438,7 +507,8 @@ Runtime
   deps:        ✅ websockets, slack_sdk, aiohttp available
   <<_doctor_import_path>>
   sqlite fts5: ✅ available
-  tz data:     ✅ current (America/Vancouver stays UTC-7 in winter)
+  tz data:     ✅ current (IANA tzdb 2026b or later)
+               Sample check on America/Vancouver, not your configured zone.
 
 Vector Memory (in-process embeddings)
   runtime:     ✅ vendored llama-cpp-python importable
@@ -446,9 +516,10 @@ Vector Memory (in-process embeddings)
                Install: PIP faiss-cpu
   model:       ✅ <TMP>/model.gguf
   embeddings:  ✅ always-on
+  index:       ✅ memory index 'on' (local backend)
 
 Speech-to-Text
-  status:      ⏹ disabled (enable from dashboard → Settings → Speech-to-Text)
+  status:      ⏹ disabled (enable from dashboard → Settings → Voice → Speech-to-Text)
   ffmpeg:      ✅ available
 
 Slack Integration
@@ -465,13 +536,19 @@ Other Channels
 Loop-stall Crash Dumps
   dumps:       ✅ no crash dumps found (healthy)
   dump dir:    <TMP>/dumps
+  <<_doctor_session_tree_checkpoint>>
 
 Connectivity
-  kiro-cli:    ✅ kiro-cli 1.2.3
+  engine:      ⏭  no KAS bundle installed (see the KAS backend section)
+  <<_doctor_kiro_chat_delegate>>
   gateway:     ⏹  not running
 
 ✅ Kiro Crew is ready!
 """
+
+#: The same host with the Kiro CLI backend selected for both roles: its
+#: Connectivity row asks the launcher for its version.
+_READY_KIRO = _READY.replace(_ENGINE_ROWS, _KIRO_ROWS)
 
 
 def _ready(host: _Host) -> None:
@@ -482,7 +559,7 @@ def _ready(host: _Host) -> None:
     (host.agents / "kirocrew.json").write_text("{}", encoding="utf-8")
     host.which.update(git="/usr/bin/git", node="/usr/bin/node")
     host.runs[("/usr/bin/node", "-v")] = _done("v22.3.0\n")
-    host.runs[(_KIRO, "--version")] = _done("kiro-cli 1.2.3\n")
+    host.runs[(_KIRO, "--version")] = _done("kiro-cli 3.1.0\n")
     (host.tmp / "dumps").mkdir()
     host.readiness = [
         SimpleNamespace(
@@ -517,11 +594,194 @@ def test_a_ready_host_prints_every_section_in_order_and_passes(host, capsys) -> 
     assert args[0] is host.cfg and args[1] == {} and args[2] == 8765
     args, _ = host.called("_agent_spec_model_problems")
     assert host.called("_agent_spec_model_problems")[1] == {
-        "project_dir": str(host.tmp / "checkout")
+        "project_dir": str(host.tmp / "checkout"),
+        "cfg": host.cfg,
     }
     # One issues list threads through every section that reports into it.
     lists = {id(_issues_arg(n, a)) for n, a, _k in host.calls if n in _TAKES_ISSUES}
     assert len(lists) == 1
+
+
+_LAUNCH_FAILURES = pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (subprocess.TimeoutExpired([_KIRO, "--version"], 5), "--version did not answer in 5s"),
+        (
+            FileNotFoundError(2, "No such file or directory"),
+            "cannot be launched (No such file or directory)",
+        ),
+        (PermissionError(13, "Permission denied"), "cannot be launched (Permission denied)"),
+    ],
+    ids=["hangs", "missing", "not-executable"],
+)
+
+
+def _run_with_launch_failure(host, capsys, failure: BaseException) -> tuple[str, int | None]:
+    host.runs[(_KIRO, "--version")] = failure
+    try:
+        return host.run(capsys)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        pytest.fail(f"doctor raised {exc!r} instead of printing the kiro-cli row")
+
+
+@pytest.mark.parametrize(
+    "member_backend", ["claude", ACP_BACKEND_KAS], ids=["claude-member", "kas-member"]
+)
+def test_a_kiro_cli_no_selected_route_runs_is_never_launched_and_doctor_passes(
+    host, capsys, member_backend: str
+) -> None:
+    """A launcher left on PATH that no role runs is reported, never executed.
+
+    No ``--version`` answer is pinned, so a spawn fails the run as an unpinned
+    command: a stale launcher that hangs cannot hold doctor for the timeout.
+    """
+    _ready(host)
+    host.cfg.agent.acp_backend = "claude"
+    host.cfg.agent.member_acp_backend = member_backend
+    host.runs.pop((_KIRO, "--version"), None)
+
+    out, code = host.run(capsys)
+
+    if member_backend == ACP_BACKEND_KAS:
+        # KAS crewmates run Crew's own engine: the engine row reports it, as on a
+        # KAS main, and kiro-cli is still never launched.
+        assert out == _READY
+    else:
+        row = "  kiro-cli:    ⏭  not probed (no selected backend runs it)\n"
+        assert out == _READY.replace(_ENGINE_ROWS, row)
+    assert code is None
+
+
+@pytest.mark.parametrize(
+    ("backend", "member_backend"),
+    [
+        (ACP_BACKEND_KIRO, "claude"),
+        ("claude", ACP_BACKEND_KIRO),
+        (ACP_BACKEND_KIRO, ACP_BACKEND_KAS),
+    ],
+)
+@_LAUNCH_FAILURES
+def test_a_kiro_cli_a_selected_route_runs_is_an_issue_and_doctor_still_summarizes(
+    host, capsys, backend, member_backend, failure, reason
+) -> None:
+    _ready(host)
+    host.cfg.agent.acp_backend = backend
+    host.cfg.agent.member_acp_backend = member_backend
+
+    out, code = _run_with_launch_failure(host, capsys, failure)
+
+    assert f"  kiro-cli:    ❌ {reason} (a selected backend runs it)\n" in out
+    assert out.endswith(f"❌ Fix these issues: kiro-cli {reason}\n")
+    assert code == 1
+
+
+@pytest.mark.parametrize("kas_bundle", [False, True])
+@_LAUNCH_FAILURES
+def test_a_kas_host_never_launches_kiro_cli_whatever_kas_bundle_says(
+    host, capsys, kas_bundle: bool, failure: BaseException, reason: str
+) -> None:
+    """KAS runs Kiro Crew's own engine, so a broken launcher is never asked."""
+    _ready(host)
+    host.cfg.agent.acp_backend = ACP_BACKEND_KAS
+    host.cfg.agent.member_acp_backend = "claude"
+    host.cfg.agent.kas_bundle = kas_bundle
+
+    out, code = _run_with_launch_failure(host, capsys, failure)
+
+    assert out == _READY
+    assert reason not in out
+    assert code is None
+
+
+def _kiro_roles(host: _Host) -> None:
+    host.cfg.agent.acp_backend = ACP_BACKEND_KIRO
+    host.cfg.agent.member_acp_backend = ACP_BACKEND_KIRO
+
+
+@pytest.mark.parametrize("version", ["4.0.0", "2.26.9"], ids=["newer", "older"])
+def test_a_kiro_cli_outside_the_tested_range_is_a_warning_row_and_doctor_passes(
+    host, capsys, version: str
+) -> None:
+    _ready(host)
+    _kiro_roles(host)
+    host.runs[(_KIRO, "--version")] = _done(f"kiro-cli {version}\n")
+
+    out, code = host.run(capsys)
+
+    # The row carries the notice a new chat shows, in the chat's own words.
+    notice = kiro_cli_release.kiro_cli_untested_version_notice(version)
+    assert notice.startswith(f"kiro-cli {version} is outside the tested range 2.27.0 to 3.x")
+    rows = f"  kiro-cli:    ✅ kiro-cli {version}{_TESTED}\n               ⚠  {notice}\n"
+    assert out == _READY_KIRO.replace(_KIRO_ROWS, rows)
+    assert code is None
+
+
+def test_a_kiro_cli_inside_the_tested_range_shows_the_range_and_no_warning(host, capsys) -> None:
+    _ready(host)
+    _kiro_roles(host)
+    host.runs[(_KIRO, "--version")] = _done("kiro-cli 3.6.0\n")
+
+    out, code = host.run(capsys)
+
+    assert out == _READY_KIRO.replace("kiro-cli 3.1.0", "kiro-cli 3.6.0")
+    assert code is None
+
+
+def test_a_kiro_cli_version_that_does_not_parse_keeps_the_bare_row(host, capsys) -> None:
+    _ready(host)
+    _kiro_roles(host)
+    host.runs[(_KIRO, "--version")] = _done("kiro-cli (dev build)\n")
+
+    out, code = host.run(capsys)
+
+    assert out == _READY_KIRO.replace(_KIRO_ROWS, "  kiro-cli:    ✅ kiro-cli (dev build)\n")
+    assert code is None
+
+
+def test_a_host_whose_roles_run_no_kas_relay_gets_no_engine_row(host, capsys) -> None:
+    _ready(host)
+    _kiro_roles(host)
+
+    out, _code = host.run(capsys)
+
+    assert f"  kiro-cli:    ✅ kiro-cli 3.1.0{_TESTED}\n  <<_doctor_kiro_chat_delegate>>\n" in out
+    assert "KAS engine" not in out
+    # Doctor has no reader of a relay engine kiro-cli unpacked: no route runs it.
+    assert not hasattr(kiro_cli_release, "kas_relay_engine_version")
+
+
+@pytest.mark.parametrize(
+    ("backend", "member_backend", "kas_bundle", "fatal"),
+    [
+        (ACP_BACKEND_KIRO, "claude", False, True),
+        ("claude", ACP_BACKEND_KIRO, False, True),
+        # The main role on Crew's own engine does not cover a Bot role on Kiro CLI.
+        (ACP_BACKEND_KAS, ACP_BACKEND_KIRO, True, True),
+        # KAS is not counted: it runs Crew's own engine, whatever kas_bundle says.
+        ("claude", ACP_BACKEND_KAS, False, False),
+    ],
+)
+def test_a_missing_kiro_cli_is_an_issue_only_when_a_selected_kiro_cli_role_runs_it(
+    host, capsys, backend, member_backend, kas_bundle, fatal
+) -> None:
+    _ready(host)
+    host.kiro = None
+    host.cfg.agent.acp_backend = backend
+    host.cfg.agent.member_acp_backend = member_backend
+    host.cfg.agent.kas_bundle = kas_bundle
+
+    out, code = host.run(capsys)
+
+    if fatal:
+        assert "  kiro-cli:    ❌ not found (a selected backend runs it)\n" in out
+        assert out.endswith("❌ Fix these issues: kiro-cli not found\n")
+        assert code == 1
+    else:
+        assert (
+            "  kiro-cli:    ⏭  not installed; not needed (KAS runs Kiro Crew's own engine bundle)\n"
+            in out
+        )
+        assert code is None
 
 
 def test_a_start_up_record_of_an_inherited_lib_path_leaves_the_report_unchanged(
@@ -544,17 +804,13 @@ Kiro Crew Doctor 👻
 Platform
   edition:     ❌ composition failed: companion missing
 Dependencies
-  kiro-cli:    ⏭  not found (the default agent backend)
-               Install kiro-cli per its docs, then: kiro-cli login
+  kiro-cli:    ⏭  not installed; not needed (no selected harness runs it)
   <<_doctor_claude_backend>>
+  <<_doctor_codex_backend>>
   <<_doctor_agent_auth>>
   git:         ❌ not found (needed for kirocrew update)
   node:        ❌ v18.19.0 < v20.0.0
                Fix: Node.js v18.19.0 is too old: Kiro Crew needs v20.0.0 or newer. Update Node.js: install 24 LTS from https://nodejs.org, or run `nvm install 24` / `mise use -g node@24`.
-  browser npm: ⏹ not found (the browser install needs Node.js with npm)
-  browser node: ✅ /usr/bin/node
-               These rows resolve from this shell's PATH; the gateway logs the npm and Node it
-               actually ran at install time.
 
 Project
   source dir:  ❌ stale — points to deleted <TMP>/gone
@@ -580,15 +836,19 @@ Configuration
   <<render_doctor_section>>
   <<_doctor_managed_service_policy>>
   <<_doctor_data_home>>
+  <<_doctor_data_home_owner>>
   <<_doctor_cron_script_sources>>
   <<_doctor_skill_currency>>
   <<_doctor_deprecated_agent_specs>>
   <<_doctor_path_launcher>>
+  <<_doctor_service_launch>>
   <<_doctor_trust_root>>
   <<_doctor_signing_key>>
   <<_doctor_name_grant_platform_scope>>
   <<_doctor_strict_identity>>
   <<_doctor_mcp_gateway_daemon>>
+  <<_doctor_mcp_share_refused>>
+  <<_doctor_dropped_mcp_servers>>
   <<_doctor_unresolved_mcp_refs>>
   <<_doctor_backend_ability_cards>>
   <<_doctor_selected_backend_projection>>
@@ -601,7 +861,10 @@ Configuration
   <<_doctor_masked_credential_aliases>>
   <<_doctor_memory_pressure>>
   <<_doctor_acp_runtimes>>
+  <<_doctor_task_ceilings>>
   <<_doctor_runtime_tmpfs>>
+  <<_doctor_unowned_scratch>>
+  <<_doctor_temp_directories>>
   <<_doctor_cli_installer_residue>>
   <<_doctor_cron_health>>
   <<_doctor_task_store>>
@@ -613,6 +876,7 @@ MCP Tools
 
 Runtime
   python:      ✅ <TMP>/pkg/.venv/bin/python3 (Python 3.12.1)
+  kiro_crew:   ✅ 9.9.9
   deps:        ❌ missing modules (websockets/slack_sdk/aiohttp)
   <<_doctor_import_path>>
   sqlite fts5: ❌ missing (memory/knowledge search will fail)
@@ -633,13 +897,14 @@ Vector Memory (in-process embeddings)
   faiss:       ⏹ not installed (optional) — episodic recall uses the stdlib fallback; installing faiss-cpu accelerates it
   model:       ❌ custom model unusable — not a GGUF file
   embeddings:  ✅ always-on
+  index:       ✅ memory index 'on' (local backend)
 
 Speech-to-Text
   provider:    ✅ local
-  engine:      ❌ install the voice extra
+  engine:      ⚠️  install the voice extra
   model:       ⏹ base.en not downloaded yet (148 MB, fetched on first use)
-  ffmpeg:      ❌ not found
-               Fix: download the audio decoder from the dashboard (Settings → Speech-to-Text), or install ffmpeg into /usr/local/bin
+  ffmpeg:      ⚠️  not found
+               Fix: download the audio decoder from the dashboard (Settings → Voice → Speech-to-Text), or install ffmpeg into /usr/local/bin
 
 Slack Integration
   status:      ⏭  not configured (optional)
@@ -650,10 +915,12 @@ Slack Integration
 
 Other Channels
   telegram:    ❌ enabled but missing TELEGRAM_BOT_TOKEN and telegram.allowed_chat_ids
-               The channel will not start. Set it in Settings > Messaging Channels, or in ~/.kiro/crew/.env
+               The channel will not start.
+               Set TELEGRAM_BOT_TOKEN in Settings > Messaging Channels, or in ~/.kiro/crew/.env
+               Set telegram.allowed_chat_ids in Settings > Messaging Channels (saved to config.json)
 
 Loop-stall Crash Dumps
-  last dump:   ⚠️  crash-1.dump (2.0h ago)
+  last dump:   ⚠️  crash-1.dump (fired 2026-11-07T18:28:28Z, 2.0h ago)
   MainThread stuck at:
     File "loop.py", 1
   attribution:
@@ -661,22 +928,43 @@ Loop-stall Crash Dumps
     job: nightly
     job is currently auto-paused
   dump dir:    <TMP>/dumps
+  <<_doctor_session_tree_checkpoint>>
 
 Connectivity
   kiro-cli:    ⏭  skipped (not installed)
+  <<_doctor_kiro_chat_delegate>>
   gateway:     ✅ running (token auth enabled)
+  running:     ⚠️  8.8.8, on disk 9.9.9 (restart needed)
+               Fix: `kirocrew restart` (the gateway still runs the old code)
 
   💡 Remote access: Run on your LOCAL machine:
-     ssh -NL 9999:localhost:9999 devbox
+     ssh -NL 9999:localhost:9999 <the host you ssh to>
+     (this machine calls itself devbox)
      Then run: kirocrew token
   auth check:  ❌ external access allowed without token!
 
-❌ Fix these issues: platform composition failed: companion missing, git, node, stale project_dir, agent config, agent model pin, dashboard auth: remote bind without Slack, _doctor_effective_model issue, render_doctor_section issue, _doctor_credentials issue, _doctor_sandbox issue, _doctor_live_target_pointer issue, doctor_dead_paths issue, python deps, _doctor_import_path issue, sqlite fts5, timezone data out of date, embedding runtime, custom embedding model unusable, speech recogniser (extra_missing), ffmpeg, _doctor_discord issue, _doctor_whatsapp issue, telegram: missing TELEGRAM_BOT_TOKEN and telegram.allowed_chat_ids, loop-stall dump attributed to cron job 'nightly' ('job-7'), recent loop-stall crash dump (2h ago), dashboard auth: no token required on external interface
+❌ Fix these issues: platform composition failed: companion missing, git, node, stale project_dir, agent config, agent model pin, dashboard auth: remote bind without Slack, _doctor_effective_model issue, render_doctor_section issue, _doctor_credentials issue, _doctor_sandbox issue, _doctor_live_target_pointer issue, doctor_dead_paths issue, python deps, _doctor_import_path issue, sqlite fts5, timezone data out of date, embedding runtime, custom embedding model unusable, _doctor_discord issue, _doctor_whatsapp issue, telegram: missing TELEGRAM_BOT_TOKEN and telegram.allowed_chat_ids, loop-stall dump attributed to cron job 'nightly' ('job-7'), recent loop-stall crash dump (2h ago), gateway restart needed (running version differs from on-disk), dashboard auth: no token required on external interface
 """
 
 
-def test_a_broken_host_reports_every_issue_in_order_and_exits_one(host, capsys) -> None:
+@pytest.mark.parametrize("root_name", ["plain", "tmp.d+x(y"])
+@pytest.mark.usefixtures("default_data_home")
+def test_a_broken_host_reports_every_issue_in_order_and_exits_one(
+    root_name, tmp_path, monkeypatch, capsys
+) -> None:
+    """The second root holds a ``(``, as a ``$TMPDIR`` can, so a remedy line shell-quotes it."""
+    root = tmp_path / root_name
+    root.mkdir()
+    host = _Host(root, monkeypatch)
     host.kiro = None
+    # A role that runs Node from PATH, so the old Node below is a fault: the default
+    # KAS backend runs its engine bundle's own Node instead.
+    host.cfg.agent.acp_backend = "claude"
+    host.cfg.agent.member_acp_backend = "claude"
+    # A git checkout without git, and a running gateway without its agent spec:
+    # both are real faults, so both rows stay red.
+    host.managed_by = cli_doctor.MANAGED_BY_GIT
+    host.gateway_pid = 4242
     host.which.update(node="/usr/bin/node")
     host.runs[("/usr/bin/node", "-v")] = _done("v18.19.0\n")
     # The frozen report asserts the DEFAULT (nodejs.org / nvm) node remedy. Pin a
@@ -697,7 +985,7 @@ def test_a_broken_host_reports_every_issue_in_order_and_exits_one(host, capsys) 
     host.cfg.stt.enabled = True
     host.cfg.stt.provider = "local"
     host.stt_engine = SimpleNamespace(
-        ok=False, detail="install the voice extra", code="extra_missing"
+        ok=False, detail="install the voice extra", code="stt_extra_missing"
     )
     host.ffmpeg = None
     host.pip_ok = False
@@ -722,13 +1010,15 @@ def test_a_broken_host_reports_every_issue_in_order_and_exits_one(host, capsys) 
     host.dump_age = 7200.0
     host.stalls = 1
     host.attribution = SimpleNamespace(
-        is_cron=True, job=SimpleNamespace(job_id="job-7", name="nightly")
+        is_cron=True, job=SimpleNamespace(job_id="job-7", name="nightly"), host_pause_secs=None
     )
     host.paused = "auto-paused"
     host.urls["http://127.0.0.1:9999/api/status"] = urllib.error.HTTPError(
         "http://127.0.0.1:9999/api/status", 401, "unauthorized", None, None
     )
     host.urls["http://0.0.0.0:9999/api/status"] = _Response(200, b"{}")
+    # The gateway still serves the version from before an update.
+    host.urls["http://127.0.0.1:9999/api/health"] = _Response(200, b'{"version": "8.8.8"}')
     host.mp.setenv("SSH_CONNECTION", "10.0.0.1 22 10.0.0.2 22")
     host.mp.setitem(sys.modules, "slack_sdk", None)
     host.issue_from = {
@@ -756,6 +1046,33 @@ def test_a_broken_host_reports_every_issue_in_order_and_exits_one(host, capsys) 
     assert args == (host.tmp / "repo",)
     args, _ = host.called("_doctor_discord")
     assert args[2] == 9999
+
+
+def test_a_fresh_wheel_install_without_git_or_agent_spec_passes(host, capsys) -> None:
+    """Right after cli.sh: no git, no gateway run yet. Both are normal, not faults."""
+    _ready(host)
+    del host.which["git"]
+    (host.agents / "kirocrew.json").unlink()
+
+    out, code = host.run(capsys)
+
+    assert "  git:         ⏭  not found (not needed: this install updates without git)\n" in out
+    assert "  config:      ⏭  not created yet (kirocrew gateway creates it on start)\n" in out
+    assert "❌" not in out
+    assert code is None
+
+
+def test_a_missing_agent_spec_stays_red_when_the_lock_probe_cannot_answer(host, capsys) -> None:
+    """No proof that no gateway runs: the missing spec is still reported as a fault."""
+    _ready(host)
+    (host.agents / "kirocrew.json").unlink()
+    host.gateway_pid = "indeterminate"
+
+    out, code = host.run(capsys)
+
+    assert "  config:      ❌ not found (run kirocrew setup)\n" in out
+    assert "agent config" in out.splitlines()[-1]
+    assert code == 1
 
 
 _SLACK = """\
@@ -798,6 +1115,133 @@ def test_slack_and_cloud_transcription_rows(host, capsys) -> None:
     assert args[1] == host.creds
 
 
+@pytest.mark.parametrize(
+    ("boot_error", "asked", "row"),
+    [
+        (
+            None,
+            ["0.0.0.0"],
+            "  bind:        0.0.0.0 (set by KIROCREW_BIND; --headless binds 127.0.0.1)",
+        ),
+        (
+            PlatformCompositionError("companion missing"),
+            [],
+            "  bind:        127.0.0.1 (local-only, SSH tunnel for remote)",
+        ),
+    ],
+)
+def test_the_bind_row_asks_the_policy_only_after_a_boot_that_composed(
+    host, capsys, boot_error, asked, row
+) -> None:
+    from kiro_crew.dashboard import urls
+
+    seen: list[str] = []
+    host.mp.setattr(urls, "bind_permitted", lambda address, **kw: seen.append(address) or not kw)
+    host.mp.setenv("KIROCREW_BIND", "0.0.0.0")
+
+    out, _code = host.run(capsys, platform_boot_error=boot_error)
+
+    assert [line for line in out.splitlines() if line.startswith("  bind:")] == [row]
+    assert seen == asked
+
+
+@pytest.mark.parametrize(
+    ("backend", "member_backend", "kas_bundle", "required"),
+    [
+        (ACP_BACKEND_KIRO, "claude", False, True),
+        # KAS runs Kiro Crew's own engine, never kiro-cli-chat, whatever a saved
+        # agent.kas_bundle says.
+        (ACP_BACKEND_KAS, "claude", False, False),
+        (ACP_BACKEND_KAS, ACP_BACKEND_KAS, True, False),
+        ("claude", "claude", False, False),
+        ("claude", ACP_BACKEND_KAS, False, False),
+        ("claude", ACP_BACKEND_KAS, True, False),
+        # The loader resolves member_acp_backend through the selection gate, so
+        # an unservable crewmate pick arrives here as the Kiro CLI floor.
+        ("claude", ACP_BACKEND_KIRO, False, True),
+        ("claude", ACP_BACKEND_KIRO, True, True),
+        (ACP_BACKEND_KIRO, ACP_BACKEND_KAS, False, True),
+    ],
+)
+def test_chat_delegate_row_is_fatal_only_for_a_harness_that_spawns_kiro_cli(
+    host, capsys, backend, member_backend, kas_bundle, required
+) -> None:
+    _ready(host)
+    host.cfg.agent.acp_backend = backend
+    host.cfg.agent.member_acp_backend = member_backend
+    host.cfg.agent.kas_bundle = kas_bundle
+
+    host.run(capsys)
+
+    args, kwargs = host.called("_doctor_kiro_chat_delegate")
+    assert args[0] == _KIRO
+    assert kwargs == {
+        "required": required,
+        "kiro_role": ACP_BACKEND_KIRO in (backend, member_backend),
+    }
+
+
+@pytest.mark.parametrize(
+    ("backend", "member_backend", "kas_bundle", "required"),
+    [
+        (ACP_BACKEND_KIRO, "claude", False, True),
+        (ACP_BACKEND_KAS, "claude", False, False),
+        (ACP_BACKEND_KAS, ACP_BACKEND_KAS, True, False),
+        ("claude", "claude", False, False),
+        ("claude", ACP_BACKEND_KAS, False, False),
+        ("claude", ACP_BACKEND_KIRO, True, True),
+    ],
+)
+def test_kiro_sandbox_row_is_fatal_only_for_a_harness_that_spawns_kiro_cli(
+    host, capsys, monkeypatch, backend, member_backend, kas_bundle, required
+) -> None:
+    """kiro-cli's own sandbox blocks Crew's MCP servers only in a kiro-cli spawn."""
+    from kiro_crew.doctor_checks import confinement
+
+    _ready(host)
+    host.cfg.agent.acp_backend = backend
+    host.cfg.agent.member_acp_backend = member_backend
+    host.cfg.agent.kas_bundle = kas_bundle
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        confinement,
+        "_doctor_kiro_sandbox_blocks_crew_mcp",
+        lambda issues, **kwargs: seen.append(kwargs),
+    )
+
+    host.run(capsys)
+
+    assert seen == [{"required": required}]
+
+
+@pytest.mark.parametrize("unreadable", [True, False], ids=["unreadable", "readable"])
+def test_channel_sections_learn_whether_the_credentials_were_readable(
+    host, capsys, monkeypatch, unreadable
+) -> None:
+    """The Configuration section's denied credentials read reaches every channel check."""
+    from kiro_crew.doctor_checks import channels, confinement
+
+    _ready(host)
+    seen: dict[str, dict] = {}
+    for name in ("_doctor_slack", "_doctor_other_channels"):
+        monkeypatch.setattr(
+            channels, name, lambda *_a, _name=name, **kw: seen.__setitem__(_name, kw)
+        )
+    if unreadable:
+
+        def _denied(cfg, **_kw):
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(KiroCrewConfig, "load_credentials", _denied)
+        monkeypatch.setattr(confinement, "_doctor_vantage_confined", lambda: True)
+
+    host.run(capsys)
+
+    seen["_doctor_discord"] = host.called("_doctor_discord")[1]
+    for name in ("_doctor_slack", "_doctor_discord", "_doctor_other_channels"):
+        assert seen[name] == {"creds_unreadable": unreadable}, name
+
+
 _BUNDLE = """\
 Kiro Crew Doctor 👻
 
@@ -806,10 +1250,15 @@ Collecting diagnostics bundle (secrets are redacted)...
   ✅ bundle: <TMP>/diag.zip
      2 file(s) · 3 secret(s) redacted
      skipped (not found): gateway.log
+  ⚠️  Check the zip for chat text and personal details before you share it.
 
   Open a GitHub issue (then drag the zip in):
   https://example.invalid/issues/new
 """
+
+
+def _pin_bundle_alignment(monkeypatch) -> None:
+    monkeypatch.setattr(services, "_bundle_version_alignment", lambda: "aligned (1.2.3)")
 
 
 def test_bundle_mode_prints_only_the_bundle(host, capsys, monkeypatch) -> None:
@@ -818,8 +1267,15 @@ def test_bundle_mode_prints_only_the_bundle(host, capsys, monkeypatch) -> None:
         included=["a", "b"],
         total_redactions=3,
         skipped=["gateway.log"],
+        login_residuals={},
     )
-    monkeypatch.setattr(cli_doctor.diagnostics, "collect_bundle", lambda: result)
+    collected: list[dict] = []
+    _pin_bundle_alignment(monkeypatch)
+    monkeypatch.setattr(
+        cli_doctor.diagnostics,
+        "collect_bundle",
+        lambda **kwargs: collected.append(kwargs) or result,
+    )
     monkeypatch.setattr(
         cli_doctor.diagnostics, "terminal_issue_url", lambda r: "https://example.invalid/issues/new"
     )
@@ -829,12 +1285,83 @@ def test_bundle_mode_prints_only_the_bundle(host, capsys, monkeypatch) -> None:
     assert out == _BUNDLE
     assert code is None
     assert host.calls == []
+    assert collected == [{"version_alignment": "aligned (1.2.3)", "outside_gateway": True}]
 
 
+def test_bundle_mode_names_a_chat_log_it_refused(host, capsys, monkeypatch) -> None:
+    """A KIRO_CHAT_LOG_FILE the bundle refuses is named with the bundle, not only logged."""
+    result = cli_doctor.diagnostics.BundleResult(
+        zip_path=host.tmp / "diag.zip", filename="diag.zip"
+    )
+    _pin_bundle_alignment(monkeypatch)
+    monkeypatch.setattr(cli_doctor.diagnostics, "collect_bundle", lambda **_: result)
+    monkeypatch.setattr(
+        cli_doctor.diagnostics, "terminal_issue_url", lambda r: "https://example.invalid/issues/new"
+    )
+    # The refusal rule itself is pinned in test_diagnostics; here, what doctor prints.
+    monkeypatch.setattr(
+        cli_doctor.diagnostics,
+        "refused_chat_log_override",
+        lambda: host.tmp / ".netrc",
+        raising=False,
+    )
+
+    out, _ = host.run(capsys, bundle=True)
+
+    assert "     left out: KIRO_CHAT_LOG_FILE (<TMP>/.netrc) is a sensitive path\n" in out
+
+
+def test_bundle_mode_warns_about_a_login_the_scrub_left(host, capsys, monkeypatch) -> None:
+    result = cli_doctor.diagnostics.BundleResult(
+        zip_path=host.tmp / "diag.zip", filename="diag.zip", login_residuals={"gateway.log": 1}
+    )
+    _pin_bundle_alignment(monkeypatch)
+    monkeypatch.setattr(cli_doctor.diagnostics, "collect_bundle", lambda **_: result)
+    monkeypatch.setattr(
+        cli_doctor.diagnostics, "terminal_issue_url", lambda r: "https://example.invalid/issues/new"
+    )
+
+    out, _ = host.run(capsys, bundle=True)
+
+    assert (
+        "     0 file(s) · 0 secret(s) redacted\n"
+        "  ⚠️  1 login occurrence(s) left in 1 file(s) (gateway.log):"
+        " search the zip for your login before posting it.\n"
+        "  ⚠️  Check the zip for chat text and personal details before you share it.\n"
+        "\n  Open a GitHub issue (then drag the zip in):\n"
+    ) in out
+
+
+def test_bundle_mode_prints_the_bundle_when_the_companion_does_not_compose(
+    host, capsys, monkeypatch
+) -> None:
+    result = cli_doctor.diagnostics.BundleResult(
+        zip_path=host.tmp / "diag.zip", filename="diag.zip"
+    )
+    _pin_bundle_alignment(monkeypatch)
+    monkeypatch.setattr(cli_doctor.diagnostics, "collect_bundle", lambda **_: result)
+
+    def refuse_context():
+        raise PlatformCompositionError("companion did not compose")
+
+    monkeypatch.setattr(cli_doctor.diagnostics, "current_context", refuse_context)
+
+    out, code = host.run(capsys, bundle=True)
+
+    assert "  ✅ bundle: <TMP>/diag.zip\n" in out
+    assert out.endswith("\n  Issue link skipped: the platform companion does not compose.\n")
+    assert "Open a GitHub issue" not in out
+    assert "github.com" not in out
+    assert code is None
+    assert host.calls == []
+
+
+@pytest.mark.usefixtures("default_data_home")
 def test_bundle_mode_exits_one_when_the_bundle_cannot_be_written(host, capsys, monkeypatch) -> None:
-    def refuse():
+    def refuse(**_):
         raise OSError("disk full")
 
+    _pin_bundle_alignment(monkeypatch)
     monkeypatch.setattr(cli_doctor.diagnostics, "collect_bundle", refuse)
 
     out, code = host.run(capsys, bundle=True)
@@ -844,3 +1371,59 @@ def test_bundle_mode_exits_one_when_the_bundle_cannot_be_written(host, capsys, m
         "     Check that ~/.kiro/crew is writable and has free space.\n"
     )
     assert code == 1
+
+
+def test_bundle_route_without_node_on_path_reads_the_bundles_node(
+    host, capsys, monkeypatch
+) -> None:
+    """The node row on the KAS bundle route names the engine's own Node, not an install."""
+    _ready(host)
+    host.kiro = None
+    del host.which["node"]
+    monkeypatch.setattr(cli_doctor.kas_bundle, "kas_selected_for_a_role", lambda: True)
+    monkeypatch.setattr(
+        cli_doctor.kas_bundle,
+        "installed_bundle",
+        lambda: SimpleNamespace(node_version="22.23.3"),
+    )
+    monkeypatch.setattr(cli_doctor.kas_bundle, "installed_engine_label", lambda: "KAS 0.66.33")
+
+    out, code = host.run(capsys)
+
+    assert (
+        "  node:        ⏭  not on PATH; not needed "
+        "(KAS runs its engine bundle's own Node 22.23.3)\n"
+    ) in out
+    assert "Fix: install Node.js" not in out
+    assert "node" not in (out.rsplit("Fix these issues:", 1)[1] if code else "")
+
+
+@pytest.mark.parametrize(("member_backend", "fails"), [(ACP_BACKEND_KAS, False), ("claude", True)])
+def test_bundle_route_judges_an_old_node_by_every_selected_role(
+    host, capsys, monkeypatch, member_backend, fails
+) -> None:
+    """An old Node on PATH is only a warning when every selected role runs on the
+    bundle; a Bot role on Claude's adapter spawns on that Node, so it still fails."""
+    _ready(host)
+    host.kiro = None
+    host.runs[("/usr/bin/node", "-v")] = _done("v18.19.0\n")
+    host.cfg.agent.acp_backend = ACP_BACKEND_KAS
+    host.cfg.agent.member_acp_backend = member_backend
+    monkeypatch.setattr(cli_doctor.kas_bundle, "kas_selected_for_a_role", lambda: True)
+    monkeypatch.setattr(
+        cli_doctor.kas_bundle,
+        "installed_bundle",
+        lambda: SimpleNamespace(node_version="22.23.3"),
+    )
+    monkeypatch.setattr(cli_doctor.kas_bundle, "installed_engine_label", lambda: "KAS 0.66.33")
+
+    out, code = host.run(capsys)
+
+    listed = out.rsplit("Fix these issues:", 1)[1].split("\n", 1)[0] if code else ""
+    if fails:
+        assert "  node:        ❌ v18.19.0 < " in out
+        assert "node" in [item.strip() for item in listed.split(",")]
+    else:
+        assert "  node:        ⚠  v18.19.0 on PATH < " in out
+        assert "engine bundle's own Node 22.23.3" in out
+        assert "node" not in [item.strip() for item in listed.split(",")]

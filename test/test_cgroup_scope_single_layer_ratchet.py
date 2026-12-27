@@ -5,14 +5,14 @@ its result is already inside a transient scope. Passing that result through
 ``cgroup_scope_argv`` again nests a second ``systemd-run --user --scope``. Because
 ``--scope`` execs in place, the inner call keeps the outer one's PID and asks for
 the same auto-named ``run-p<PID>-i<N>.scope`` unit, which newer systemd refuses,
-so the command never runs. The PPTX Maker spawn tests mock the subprocess, so
-only an argv-level check sees the layer count.
+so the command never runs. A spawn test that mocks the subprocess cannot see the
+nesting, so only an argv-level check counts the layers.
 
 Two layers of pinning:
 
-* the two PPTX Maker spawn sites, driven through the real chokepoint with the
-  cgroup backend forced available, must hand ``run_limited`` an argv whose
-  outermost and only scope layer is the chokepoint's own;
+* the real chokepoint, with the cgroup backend forced available, applies its scope
+  as the outermost and only layer (an app pins its own spawn sites against the same
+  chokepoint in its own ``tests/``, as PPTX Maker does);
 * a source sweep over ``src/kiro_crew`` refuses any function that hands a
   ``sandboxed_spawn_argv`` / ``sandboxed_spawn_argv_async`` result to
   ``cgroup_scope_argv``, so the next caller cannot bring the double wrap back.
@@ -22,12 +22,10 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 import kiro_crew.sandbox as sb
-from kiro_crew.apps.builtins.pptx_maker.backend import engine, provision
 
 _SYSTEMD_RUN = "/usr/bin/systemd-run"
 _SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "kiro_crew"
@@ -47,7 +45,7 @@ def cgroup_backend_available(monkeypatch):
     monkeypatch.setattr(sb, "_probe_cgroup_scope", lambda: (True, "ok"))
     monkeypatch.setattr("kiro_crew.platform_compat.trusted_system_bin", lambda name: _SYSTEMD_RUN)
     monkeypatch.setattr(sb, "_reconcile_slice_memory_high_off_thread", lambda *a, **k: None)
-    monkeypatch.setattr(sb, "_cgroup_limits_from_config", lambda: (8192, 8192, 50, 0))
+    monkeypatch.setattr(sb, "_cgroup_limits_from_config", lambda _rl=None: (8192, 8192, 50, 0))
     monkeypatch.setattr(sb, "_cpu_controller_delegated", lambda: False)
 
 
@@ -68,7 +66,7 @@ def _scope_layers(argv: list[str]) -> int:
     return sum(1 for a in argv if a == _SYSTEMD_RUN)
 
 
-class TestPptxMakerSpawnsCarryOneScope:
+class TestTheChokepointCarriesOneScope:
     def test_the_fixture_really_wraps(self, cgroup_backend_available):
         """Guard the guard: with the backend forced, one wrap is one layer."""
         assert _scope_layers(sb.cgroup_scope_argv(["/bin/true"])) == 1
@@ -81,30 +79,6 @@ class TestPptxMakerSpawnsCarryOneScope:
         )
         assert wrapped[0] == _SYSTEMD_RUN
         assert _scope_layers(wrapped) == 1, wrapped
-
-    def test_provision_run_hands_one_scope_layer_to_the_spawn(
-        self, cgroup_backend_available, real_chokepoint_without_os_sandbox, tmp_path: Path
-    ):
-        with mock.patch.object(provision, "run_limited") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-            code, _ = provision._run(["/opt/uv", "sync"], cwd=str(tmp_path), timeout=5)
-        spawned = run.call_args.args[0]
-        assert code == 0
-        assert spawned[0] == _SYSTEMD_RUN
-        assert _scope_layers(spawned) == 1, spawned
-        assert spawned[-2:] == ["/opt/uv", "sync"]
-
-    def test_engine_spawn_hands_one_scope_layer_to_the_spawn(
-        self, cgroup_backend_available, real_chokepoint_without_os_sandbox, tmp_path: Path
-    ):
-        with mock.patch.object(engine, "run_limited") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="{}", stderr="")
-            result = engine._spawn(["/venv/python", "-c", "1"], cwd=str(tmp_path), timeout=5)
-        spawned = run.call_args.args[0]
-        assert result.returncode == 0
-        assert spawned[0] == _SYSTEMD_RUN
-        assert _scope_layers(spawned) == 1, spawned
-        assert spawned[-3:] == ["/venv/python", "-c", "1"]
 
 
 def _call_name(node: ast.AST) -> str | None:
@@ -120,6 +94,10 @@ def _call_name(node: ast.AST) -> str | None:
     if isinstance(func, ast.Attribute):
         return func.attr
     return None
+
+
+def _is_name(node: ast.AST, name: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == name
 
 
 def _argv_target(target: ast.AST) -> str | None:
@@ -154,9 +132,15 @@ def _double_wraps(source: str) -> list[int]:
         for node in ast.walk(fn):
             if not isinstance(node, ast.Call) or not node.args:
                 continue
-            if _call_name(node) != "cgroup_scope_argv":
+            args = node.args
+            # ``asyncio.to_thread(cgroup_scope_argv, argv)``: the wrap is the first argument.
+            if _call_name(node) == "to_thread" and _is_name(args[0], "cgroup_scope_argv"):
+                args = args[1:]
+            elif _call_name(node) != "cgroup_scope_argv":
                 continue
-            arg = node.args[0]
+            if not args:
+                continue
+            arg = args[0]
             if _call_name(arg) in _CHOKEPOINTS:
                 hits.append(node.lineno)
                 continue
@@ -183,8 +167,11 @@ class TestNoCallerReWrapsTheChokepoint:
             "    cmd, env, c = await sandboxed_spawn_argv_async(argv)\n"
             "    cmd, c = await wrap_argv_async(argv)\n"
             "    return cgroup_scope_argv(cmd)\n"
+            "async def e(argv):\n"
+            "    cmd, env, c = await sandboxed_spawn_argv_async(argv)\n"
+            "    return await asyncio.to_thread(cgroup_scope_argv, cmd)\n"
         )
-        assert _double_wraps(source) == [3, 6, 8]
+        assert _double_wraps(source) == [3, 6, 8, 15]
 
     def test_no_function_in_src_scopes_a_chokepoint_result_twice(self):
         offenders = []
@@ -202,3 +189,38 @@ class TestNoCallerReWrapsTheChokepoint:
             "collides on the outer scope's unit name. Drop the second wrap at:\n  "
             + "\n  ".join(offenders)
         )
+
+
+class TestTtsSpawnCarriesOneScope:
+    def test_the_system_voice_spawn_has_one_systemd_run_layer(
+        self, cgroup_backend_available, real_chokepoint_without_os_sandbox, monkeypatch
+    ):
+        """Read aloud (``_run_tts_subprocess``) spawns one scope; a nested scope is refused by systemd."""
+        import asyncio
+
+        import kiro_crew.voice_reply as vr
+
+        spawned: list[list[str]] = []
+
+        class _Proc:
+            returncode = 0
+
+            async def communicate(self, _input=None):
+                return b"", b""
+
+        async def fake_spawn(*argv, **_kw):
+            spawned.append(list(argv))
+            return _Proc()
+
+        monkeypatch.setattr(vr, "create_subprocess_limited", fake_spawn)
+        monkeypatch.setattr(vr, "_produced_audio", lambda _p: True)
+        asyncio.run(
+            vr._run_tts_subprocess(
+                ["/usr/bin/espeak-ng", "-w", "/tmp/x.wav"],
+                "/tmp/x.wav",
+                label="espeak-ng",
+                display="espeak-ng",
+            )
+        )
+        assert len(spawned) == 1
+        assert _scope_layers(spawned[0]) == 1, spawned[0]

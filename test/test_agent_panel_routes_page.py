@@ -5,7 +5,6 @@ listing the agent reads, and the history session lookup.
 from __future__ import annotations
 
 import json
-import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,15 +14,13 @@ from agent_panel_routes_helpers import (  # noqa: F401 -- fixtures are used by n
     SLUG,
     _client,
     _crew_log_on,
+    install_registry_stand_in,
     vetted_fixture,
 )
 
 from kiro_crew.crew_log import projection as crew_log_projection
 from kiro_crew.dashboard.handlers import agent_panel as routes
 from kiro_crew.dashboard_templates.instance import preview_url as instance_preview_url
-
-pytestmark = pytest.mark.asyncio
-
 
 # ------------------------------------- the page's four routes, over HTTP
 
@@ -36,20 +33,12 @@ ROLLBACK_PATH = "/api/agent-panel/dashboard/rollback"
 def _page_store(monkeypatch, **over: Any) -> SimpleNamespace:
     """A store standing in for the instance module, through this file's own seam.
 
-    The same `sys.modules` + package-attribute pair `_adopt_dashboard` uses, and for
-    the same reason: these four handlers are being tested, not the store underneath
-    them, and driving the real store would bind every case here to the shipped
-    catalogue's twelve directories and their sizes.
-
-    ``InstanceRefused`` is a REAL exception class rather than a sentinel, because
-    ``_instance_refusal`` separates a refusal from an unexpected failure with
-    ``isinstance`` -- a stub that got that wrong would make a 400 case pass as a 503.
+    Patched like `_adopt_dashboard` so the handlers are tested without the shipped
+    catalogue. ``InstanceRefused`` is a real exception class because
+    ``_instance_refusal`` uses ``isinstance`` to tell a 400 from a 503.
     """
 
     class InstanceRefused(Exception):
-        pass
-
-    class InstanceLocked(InstanceRefused):
         pass
 
     staged = {
@@ -62,7 +51,6 @@ def _page_store(monkeypatch, **over: Any) -> SimpleNamespace:
     }
     store = SimpleNamespace(
         InstanceRefused=InstanceRefused,
-        InstanceLocked=InstanceLocked,
         InstanceError=Exception,
         MAX_PREVIEW_AGE_MS=30 * 60 * 1000,
         read=lambda _slug: SimpleNamespace(template_id="fixture-board"),
@@ -85,14 +73,12 @@ def _page_store(monkeypatch, **over: Any) -> SimpleNamespace:
     )
     for key, value in over.items():
         setattr(store, key, value)
-    monkeypatch.setitem(sys.modules, "kiro_crew.dashboard_templates.instance", store)
-    import kiro_crew.dashboard_templates as templates_pkg
-
-    monkeypatch.setattr(templates_pkg, "instance", store, raising=False)
+    install_registry_stand_in(monkeypatch, store)
     return store
 
 
 class TestTheTemplatesRouteOverHttp:
+    @pytest.mark.asyncio
     async def test_it_answers_the_catalog_and_marks_the_current_template(
         self, vetted, monkeypatch
     ) -> None:
@@ -116,6 +102,7 @@ class TestTheTemplatesRouteOverHttp:
         assert body["current_template_id"] == "fixture-board"
         assert body["query"] == "cost", "the query did not reach the lister"
 
+    @pytest.mark.asyncio
     async def test_the_query_is_bounded_before_it_reaches_the_lister(
         self, vetted, monkeypatch
     ) -> None:
@@ -140,6 +127,7 @@ class TestTheTemplatesRouteOverHttp:
             assert resp.status == 200, await resp.text()
         assert seen and len(seen[0]) == 200, f"query reached the lister at {len(seen[0])} chars"
 
+    @pytest.mark.asyncio
     async def test_a_registry_failure_is_a_refusal_and_not_a_500(self, vetted, monkeypatch) -> None:
         store = _page_store(monkeypatch)
 
@@ -154,6 +142,7 @@ class TestTheTemplatesRouteOverHttp:
 
 
 class TestThePreviewRouteOverHttp:
+    @pytest.mark.asyncio
     async def test_a_staged_template_comes_back_with_its_link(self, vetted, monkeypatch) -> None:
         _page_store(monkeypatch)
         async with _client() as c:
@@ -171,6 +160,7 @@ class TestThePreviewRouteOverHttp:
         assert body["preview"]["preview_url"] == f"/members?member={CREW}&dashboard=preview"
         assert "html" not in body["preview"], "the staged page itself came back on the wire"
 
+    @pytest.mark.asyncio
     async def test_a_non_string_template_id_is_refused(self, vetted, monkeypatch) -> None:
         _page_store(monkeypatch)
         async with _client() as c:
@@ -182,6 +172,7 @@ class TestThePreviewRouteOverHttp:
             assert resp.status == 400, await resp.text()
             assert (await resp.json())["code"] == "validation_error"
 
+    @pytest.mark.asyncio
     async def test_a_body_that_is_not_json_is_refused(self, vetted, monkeypatch) -> None:
         _page_store(monkeypatch)
         async with _client() as c:
@@ -196,6 +187,7 @@ class TestThePreviewRouteOverHttp:
             assert resp.status == 400, await resp.text()
             assert (await resp.json())["code"] == "invalid_json"
 
+    @pytest.mark.asyncio
     async def test_a_json_body_that_is_not_an_object_is_refused(self, vetted, monkeypatch) -> None:
         """A list parses as JSON and carries no fields, so it needs its own answer."""
         _page_store(monkeypatch)
@@ -208,6 +200,7 @@ class TestThePreviewRouteOverHttp:
             assert resp.status == 400, await resp.text()
             assert (await resp.json())["code"] == "invalid_body"
 
+    @pytest.mark.asyncio
     async def test_an_authored_page_is_refused_with_the_stores_own_sentence(
         self, vetted, monkeypatch
     ) -> None:
@@ -237,6 +230,7 @@ class TestThePreviewRouteOverHttp:
         assert seen and seen[0]["html"] == "<p></p>", "the handler swallowed the page"
         assert seen[0]["manifest"] == {"id": "mine"}
 
+    @pytest.mark.asyncio
     async def test_an_unexpected_store_failure_is_503_and_leaks_nothing(
         self, vetted, monkeypatch
     ) -> None:
@@ -263,6 +257,7 @@ class TestThePreviewRouteOverHttp:
 
 
 class TestTheApplyAndRollbackRoutesOverHttp:
+    @pytest.mark.asyncio
     async def test_apply_reports_the_new_version_and_tells_the_open_tab(
         self, vetted, monkeypatch
     ) -> None:
@@ -285,6 +280,7 @@ class TestTheApplyAndRollbackRoutesOverHttp:
         assert "saved_template_id" not in body, "apply still promises a saved template"
         assert frames == [("dashboard_instance_changed", {"slug": SLUG})], frames
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("path", "body"),
         [(APPLY_PATH, {"template_id": "fixture-board"}), (ROLLBACK_PATH, {"to_version": 2})],
@@ -307,6 +303,71 @@ class TestTheApplyAndRollbackRoutesOverHttp:
             reply = await resp.json()
         assert reply["dashboard"] == f"[DASHBOARD for {SLUG}]\nUpkeep: x"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [(APPLY_PATH, {"template_id": "fixture-board"}), (ROLLBACK_PATH, {"to_version": 2})],
+        ids=["apply", "rollback"],
+    )
+    async def test_the_tab_is_told_only_after_the_refresh_scripts_are_synced(
+        self, vetted, monkeypatch, path, body
+    ) -> None:
+        """A tab refetches on the frame: the new page's script files are written first."""
+        _page_store(monkeypatch)
+        order: list[str] = []
+
+        async def sync(_state, _slug, _crew, **_kw):
+            order.append("sync")
+            return {}
+
+        monkeypatch.setattr(routes, "_sync_refresh", sync)
+        async with _client() as c:
+            state = c.server.app["state"]
+            monkeypatch.setattr(state, "broadcast_ws", lambda kind, _data: order.append(kind))
+            resp = await c.post(path, json=body, headers={"X-Session-Key": "dashboard:chat-1"})
+            assert resp.status == 200, await resp.text()
+        assert order == ["sync", "dashboard_instance_changed"], order
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [(APPLY_PATH, {"template_id": "fixture-board"}), (ROLLBACK_PATH, {"to_version": 2})],
+        ids=["apply", "rollback"],
+    )
+    async def test_a_chat_bound_to_no_bot_gets_no_refresh_error(
+        self, vetted, monkeypatch, path, body
+    ) -> None:
+        """A root session's page key (``session:<digest>``) names no Bot, so it has no
+        refresh scripts to reconcile: the reply says nothing about them."""
+        from kiro_crew import mcp_panel
+
+        _page_store(monkeypatch, is_session_key=lambda slug: slug.startswith("session:"))
+
+        async def root(_request, _tool):
+            return ("session:" + "a" * 32, "", "dashboard:chat-1"), None
+
+        # Through the facade, which re-binds every holder of the name.
+        monkeypatch.setattr(routes, "_resolve_dashboard_caller", root)
+
+        class _Crons:
+            async def list_jobs_async(self, include_disabled: bool = False, **_kw: Any) -> list:
+                return []
+
+            def raise_if_store_unreadable(self) -> None:
+                return None
+
+        async with _client() as c:
+            state = c.server.app["state"]
+            monkeypatch.setattr(state, "crons", _Crons(), raising=False)
+            # A root session's page frame goes to the owners' sockets.
+            monkeypatch.setattr(state, "broadcast_ws_owners", lambda *_a, **_k: None, raising=False)
+            resp = await c.post(path, json=body, headers={"X-Session-Key": "dashboard:chat-1"})
+            assert resp.status == 200, await resp.text()
+            reply = await resp.json()
+        assert "error" not in reply["refresh"] and not reply["refresh"].get("added")
+        assert mcp_panel._refresh_tail(reply) == ""  # the agent is told nothing to retry
+
+    @pytest.mark.asyncio
     async def test_apply_with_no_template_and_no_saved_page_is_a_refusal(
         self, vetted, monkeypatch
     ) -> None:
@@ -320,6 +381,7 @@ class TestTheApplyAndRollbackRoutesOverHttp:
             body = await resp.json()
         assert body["code"] == "refused" and "nothing to apply" in body["error"]
 
+    @pytest.mark.asyncio
     async def test_rollback_reports_the_version_it_landed_on(self, vetted, monkeypatch) -> None:
         """Two different numbers: the one asked for, and the one now current.
 
@@ -338,6 +400,7 @@ class TestTheApplyAndRollbackRoutesOverHttp:
         assert body["restored_from"] == 2, "the route lost the version asked for"
         assert body["instance_version"] == 7, "a rollback moves FORWARD"
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "to_version",
         [0, -1, "2", 1.5, True, None],

@@ -27,6 +27,7 @@ import {
 } from '../app-sdk/appQuery'
 import { APP_CACHE_RETENTION_MS } from '../apps/appCacheRetention'
 import { queryClient as sharedQueryClient } from '../api/queryClient'
+import { withInstalledApps } from './installedAppsTestUtils'
 
 function newClient() {
   return new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -70,7 +71,7 @@ function AccountsProbe() {
 
 describe('useAppQuery', () => {
   it('lands under the app namespace, byte-identical to a hand-written key', async () => {
-    // The literal is what `AwsControlPage.tsx` writes today. If the prefix shape
+    // The literal is what a page writes by hand. If the prefix shape
     // ever became `['app', 'aws-control', …]`, every existing
     // `invalidateQueries(['aws-control', …])` in the app would stop matching its
     // own queries — the failure this assertion exists to prevent.
@@ -102,11 +103,10 @@ describe('useAppQuery', () => {
   })
 
   it('keeps the namespace when the page mounts the SCOPED api layer inside itself', async () => {
-    // The real shape of two builtin pages: `spec-builder/SpecBuilderPage.tsx:131`
-    // and `ops-mission-control/IncidentChat.tsx:77` render
-    // `AppScopedApiProvider` in their own subtree and let it resolve their name
-    // from the host identity above. A query below that provider is still the
-    // app's own, so it must still be namespaced.
+    // The shape of an app page that renders `AppScopedApiProvider` in its own
+    // subtree and lets it resolve its name from the host identity above. A
+    // query below that provider is still the app's own, so it must still be
+    // namespaced.
     const client = newClient()
     mount(
       <AppScopedApiProvider allowedApiPaths={['/api/apps/aws-control']} navigateFn={() => {}}>
@@ -491,6 +491,7 @@ describe('BuiltinAppRoute', () => {
           <Route path="/:builtinApp" element={<BuiltinAppRoute />} />
         </Routes>
       </MemoryRouter>,
+      { wrapper: withInstalledApps() },
     )
     await screen.findByTestId('wired-page')
     expect(sharedQueryClient.getQueryDefaults(['wired-app-id']).gcTime).toBe(

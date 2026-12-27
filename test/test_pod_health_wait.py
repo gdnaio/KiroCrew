@@ -1,18 +1,15 @@
 """Tests for the configurable ``pod up`` health-wait budget.
 
-A slow-but-healthy first boot (config migration, CLI staging, a fresh
-``.local_secret``) on a loaded host must be reportable as such, not with the
-same "never became healthy" verdict as a dead gateway. These tests pin the
-three pieces of that contract: the flag > env > default resolver (with its
-malformed-value fallback and floor/ceiling clamp), the resolved budget
-actually reaching ``_wait_healthy`` as a wall-clock deadline, and the
-exhausted-budget message telling a live, still-starting gateway apart from
-one that died or serves errors.
+Pins the flag > env > default resolver (malformed fallback, floor/ceiling clamp),
+the budget reaching ``_wait_healthy`` as a wall-clock deadline, and a verdict that
+tells a slow but live first boot apart from a dead gateway.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -22,8 +19,10 @@ from _clock_isolation import assert_clock_is_private
 from kiro_crew.instances import run_marker
 from kiro_crew.pod import cli as pod_cli
 from kiro_crew.pod import runtime as rt
+from kiro_crew.pod import teardown_notice
 from kiro_crew.pod.config import PodConfig
 from kiro_crew.testing.clock import ManualClock
+from kiro_crew.testing.links import make_dir_link
 
 
 @pytest.fixture(autouse=True)
@@ -157,14 +156,10 @@ class TestHealthWaitSecsResolver:
         assert f"--wait-secs {pod_cli._POD_HEALTH_WAIT_CEIL_SECS}" in exact
 
     def test_a_budget_below_the_ceiling_is_never_told_it_is_at_the_ceiling(self) -> None:
-        """The question is whether THIS budget is at the ceiling, not whether doubling
-        it would pass one.
+        """The advice checks THIS budget against the ceiling, not its double.
 
-        `_health_wait_secs` clamps only ABOVE the ceiling, so a 2000s budget is honoured
-        verbatim -- and testing the DOUBLED value declared every budget past the halfway
-        mark to be at the ceiling, withholding the one remedy that helps. Below the
-        ceiling there is always more to ask for, and the advice names a value the
-        resolver will honour rather than one it would clamp away.
+        `_health_wait_secs` clamps only above the ceiling, so the advised value must be
+        one the resolver honours rather than clamps away.
         """
         ceil = pod_cli._POD_HEALTH_WAIT_CEIL_SECS
         for budget in (ceil // 2 + 1, 2000, ceil - 1):
@@ -192,11 +187,8 @@ class TestHealthWaitSecsResolver:
 def _pin_clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
     """A clock only the wait reads, starting at 0.
 
-    Installed on ``pod_cli``'s own ``time`` binding. That binding IS the stdlib
-    module, so patching ``pod_cli.time.sleep`` replaces ``time.sleep`` for every
-    thread in the worker: a thread an earlier test left running then returns from
-    its sleep at once and adds its duration to the wait's clock, and the budget
-    expires between two polls of a test that publishes its credential on poll 3.
+    ``pod_cli.time`` IS the stdlib module, so patching its ``sleep`` hits every
+    thread in the worker; a leftover thread would then advance the wait's clock.
     """
     clock = ManualClock(monotonic_start=0.0)
     clock.install(monkeypatch, pod_cli)
@@ -357,6 +349,64 @@ class TestUpThreadsTheBudget:
         pod_cli._up(c, _ns())
         assert seen == [23]
 
+    def test_up_mints_once_the_gateway_has_written_its_pid_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The gateway can write the pid record the mint proves ownership from after
+        its credential. Minting on the credential alone printed an empty token and
+        exited 0."""
+        c = self._prep(tmp_path, monkeypatch)
+        _pin_clock(monkeypatch)
+        secret = c.home_dir("demo") / run_marker.RUN_DIR_NAME / run_marker.secret_file_name(7811)
+        checks: list[int] = []
+
+        def _health(_cfg: object, _n: object, _p: object) -> int:
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("published")
+            return 200
+
+        def _owner(_cfg: object, _n: object, _p: object) -> str:
+            # The record lands by the third check; nothing attests before it.
+            checks.append(1)
+            return rt.OWNER_POD if len(checks) >= 3 else rt.OWNER_UNPROVEN
+
+        def _mint(cfg: object, n: object, _ttl: object) -> str:
+            if _owner(cfg, n, 7811) != rt.OWNER_POD:
+                raise rt.PodOwnershipUnproven("could not prove ownership of :7811")
+            return "tok-9"
+
+        monkeypatch.setattr(rt, "health", _health)
+        monkeypatch.setattr(rt, "unit_state", lambda cfg, n: ("active", 0))
+        monkeypatch.setattr(rt, "port_owner", _owner)
+        monkeypatch.setattr(rt, "mint_token", _mint)
+        pod_cli._up(c, _ns(json=True))
+        assert '"token": "tok-9"' in capsys.readouterr().out
+
+    def test_a_no_token_boot_also_waits_for_the_pid_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The gateway's own pod start boots with --no-token and mints as soon as
+        `up` exits, so that boot must not return before ownership is provable."""
+        c = self._prep(tmp_path, monkeypatch)
+        _pin_clock(monkeypatch)
+        secret = c.home_dir("demo") / run_marker.RUN_DIR_NAME / run_marker.secret_file_name(7811)
+        checks: list[str] = []
+
+        def _health(_cfg: object, _n: object, _p: object) -> int:
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("published")
+            return 200
+
+        def _owner(_cfg: object, _n: object, _p: object) -> str:
+            checks.append(rt.OWNER_POD if len(checks) >= 2 else rt.OWNER_UNPROVEN)
+            return checks[-1]
+
+        monkeypatch.setattr(rt, "health", _health)
+        monkeypatch.setattr(rt, "unit_state", lambda cfg, n: ("active", 0))
+        monkeypatch.setattr(rt, "port_owner", _owner)
+        pod_cli._up(c, _ns(no_token=True))
+        assert checks == [rt.OWNER_UNPROVEN, rt.OWNER_UNPROVEN, rt.OWNER_POD]
+
     def _fail_up(
         self,
         tmp_path: Path,
@@ -368,9 +418,32 @@ class TestUpThreadsTheBudget:
         home_populated: bool = False,
         stop_rc: int = 0,
         stop_stderr: str = "",
+        stop_stdout: str = "",
+        home_left: str = "",
     ) -> tuple[list[tuple], list[str]]:
-        """Drive `_up` into the exhausted-budget branch; return (audits, stops)."""
+        """Drive `_up` into the exhausted-budget branch; return (audits, stops).
+
+        The faked `stop_pod` removes the home entry, as a clean teardown does,
+        unless *home_left* names what it leaves there: "dir" or a dangling "link".
+        """
         c = self._prep(tmp_path, monkeypatch)
+        home = c.home_dir("demo")
+
+        def _teardown() -> None:
+            if home.exists():
+                shutil.rmtree(home)
+            home.parent.mkdir(parents=True, exist_ok=True)
+            if home_left == "dir":
+                home.mkdir()
+            elif home_left == "link":
+                # A junction on Windows, so the case runs unprivileged; the target
+                # is then moved away, leaving the entry dangling.
+                moved = tmp_path / "moved-away"
+                moved.mkdir()
+                make_dir_link(home, moved)
+                moved.rmdir()
+                assert os.path.lexists(home) and not home.exists()
+
         audits: list[tuple] = []
         stops: list[str] = []
         halts: list[str] = []
@@ -393,7 +466,11 @@ class TestUpThreadsTheBudget:
         monkeypatch.setattr(
             rt,
             "stop_pod",
-            lambda cfg, n: (stops.append(n), _cp(returncode=stop_rc, stderr=stop_stderr))[1],
+            lambda cfg, n: (
+                stops.append(n),
+                _teardown(),
+                _cp(stdout=stop_stdout, returncode=stop_rc, stderr=stop_stderr),
+            )[2],
         )
         monkeypatch.setattr(rt, "halt_pod", lambda cfg, n: (halts.append(n), _cp())[1])
         with pytest.raises(SystemExit):
@@ -440,11 +517,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """`up` must not tear down a pod it did not start over a credential.
 
-        `stop_pod` reaches `cleanup_home`, which rmtree's the pod's isolated HOME --
-        its sessions and its config -- and nothing restores that. The credential
-        verdict is the only failure a SERVING pod can reach, so an `up` against an
-        already-running pod whose credential file is missing, blank or corrupt would
-        otherwise destroy a healthy instance the caller merely asked about.
+        `stop_pod` reaches `cleanup_home`, which rmtree's the pod's HOME for good, and
+        the credential verdict is the one failure a serving pod can reach.
         """
         _audits, stops = self._fail_up(
             tmp_path,
@@ -471,13 +545,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """The notice has to be as verdict-independent as the guard is.
 
-        The teardown is skipped on every verdict, so announcing it on only one of the
-        five exits leaves the operator of a foreign-port, crashed or slow-booting pod
-        believing `up` cleaned up after itself -- and what they do next is derived from
-        that belief, whether that is rerunning or reallocating the port under a live
-        gateway. The notice states only what this command DID, because a pre-existing
-        pod that has genuinely failed is not running and claiming otherwise would swap
-        one false impression for another.
+        The teardown is skipped on all five exits, so each must say so. It states only
+        what this command did: a failed pre-existing pod is not running either.
         """
         verdict = {
             "foreign": rt.HEALTH_FOREIGN,
@@ -566,11 +635,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """`code == 0` covers two states and only one of them is a silent port.
 
-        `_wait_healthy` returns `last_http` for a pod that was serving on the final
-        poll but for less than the credential verdict's span, and `last_http` is 0 when
-        no error status was ever seen. Asserting "/api/health not yet answering" there
-        was false, and false in the direction that sends the operator hunting a dead
-        process instead of raising the budget.
+        `_wait_healthy` returns `last_http` (0 if no error status was seen) for a pod
+        serving on the final poll for less than the credential span. That pod answered.
         """
         _audits, _stops = self._fail_up(
             tmp_path,
@@ -593,12 +659,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """Stopping is owed when we started it; deleting only when we made the home.
 
-        Sparing the home must not mean walking away from the unit. The pod unit is
-        `Restart=on-failure` with `RestartSec=5` and no `StartLimit` override, and a
-        gateway that raises at import exits 1 -- not a terminal boot code -- so an
-        unstopped crash-looping unit respawns every five seconds indefinitely: the 5s
-        gap never fills systemd's default ten-second burst window, so the rate limiter
-        never retires it either. `halt_pod` ends the respawn without reaching
+        With `Restart=on-failure` and `RestartSec=5`, systemd's rate limiter never retires
+        a crash loop, so the unit must be stopped. `halt_pod` does that without reaching
         `cleanup_home`.
         """
         _audits, stops = self._fail_up(
@@ -644,11 +706,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """The notice may only claim what this command did, not what the unit is doing.
 
-        Sparing a pod is decided by `started_here`/`home_was_populated`, neither of
-        which says the unit is healthy -- a pre-existing pod whose unit has genuinely
-        FAILED is spared and is not running. Asserting that it is would swap the false
-        impression that `up` cleaned up for the false impression that there is a live
-        gateway to talk to.
+        Sparing rests on `started_here`/`home_was_populated`, which say nothing about
+        health: a pre-existing pod whose unit FAILED is spared and is not running.
         """
         _audits, stops = self._fail_up(
             tmp_path,
@@ -679,14 +738,9 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """The destruction guard must not rest on a liveness probe.
 
-        `rt.is_active` shells `systemctl is-active --quiet`, which succeeds only for
-        `active`, so a pod in `activating` or in `Restart=on-failure` backoff -- the
-        crash-loop this package documents as the ordinary case -- answers False. A
-        guard keyed on that reading treats a PRE-EXISTING pod as one this command
-        created, and an unsatisfied health wait then rmtree's a home that predates the
-        invocation, with no recovery path. `started_here` plus `home_was_populated`
-        are facts about what actually happened, so neither can be wrong about the
-        past.
+        `rt.is_active` is False for a pod `activating` or in restart backoff, so it would
+        mark a pre-existing pod as ours. `started_here` and `home_was_populated` record
+        what actually happened.
         """
         verdict = {
             "foreign": rt.HEALTH_FOREIGN,
@@ -719,12 +773,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """`up` never tears down a pod it did not start, whatever the verdict.
 
-        `stop_pod` reaches `cleanup_home`, which rmtree's the pod's isolated HOME --
-        its sessions and its config -- and nothing restores it. The mutex rationale
-        beside that call already claims "the pod we stop here can only be the one we
-        started"; keying the guard on the VERDICT instead left that claim false for
-        every verdict the carve-out did not enumerate, which is how a recovered pod
-        carrying a cumulative restart count could still be deleted.
+        `stop_pod` reaches `cleanup_home`, which rmtree's the pod's HOME for good. The
+        guard keys on who started the pod, never on the verdict.
         """
         verdict = {
             "foreign": rt.HEALTH_FOREIGN,
@@ -829,13 +879,8 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """A gateway seen serving on the final poll is starting, not dead.
 
-        The population this matters for is precisely the one the recovered-pod
-        rationale rests on: ``restarts`` is systemd's cumulative ``NRestarts`` and
-        nothing in this package resets it, so any pod that ever auto-restarted
-        carries it forever. Resolving liveness from the unit therefore condemns it,
-        and the operator is told the gateway never became healthy -- with the only
-        applicable remedy, a bigger budget, withheld -- about a pod that answered
-        200 moments earlier.
+        ``restarts`` is systemd's cumulative ``NRestarts``, never reset here, so a pod
+        that ever restarted must not be called dead while it answers 200.
         """
         # ("failed", 9) is the strongest possible contradiction: if the verdict
         # consulted the unit at all it would land on "never became healthy". Naming
@@ -865,10 +910,10 @@ class TestUpThreadsTheBudget:
     ) -> None:
         """A `stop_pod` that failed leaves a live gateway, so it must be said.
 
-        This is the branch that DID create the pod, so silence is right when the
-        teardown succeeds. When it does not, the gateway may still hold the port and
-        the isolated home may survive -- and an operator who reads only the readiness
-        verdict reruns against a port they believe is free.
+        This is the branch that DID create the pod. When its teardown fails, the
+        gateway may still hold the port and the isolated home may survive -- and an
+        operator who reads only the readiness verdict reruns against a port they
+        believe is free.
         """
         audits, stops = self._fail_up(
             tmp_path,
@@ -884,18 +929,160 @@ class TestUpThreadsTheBudget:
         assert "kirocrew pod down demo" in err
         assert audits
 
-    def test_a_clean_teardown_says_nothing_about_the_pod_surviving(
+    def test_a_clean_teardown_says_the_pod_was_removed(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """The inverse pin: a pod that WAS removed must not be described as kept."""
-        self._fail_up(tmp_path, monkeypatch, unit_state=("activating", 0))
+        """A pod that WAS removed must be described as removed, not as kept.
+
+        The slow-boot verdict says the process was alive when the wait ran out, so
+        without the removal sentence it reads as a pod still coming up, and `pod
+        status` then says down.
+        """
+        _audits, stops = self._fail_up(tmp_path, monkeypatch, unit_state=("activating", 0))
         err = capsys.readouterr().err
+        assert stops == ["demo"]
+        assert "gateway still starting after 17s" in err
+        assert "--wait-secs 34" in err
+        assert "This command then removed the pod it created, and no isolated home remains." in err
+        # The per-pod env file (checkout, port, overrides) survives the teardown,
+        # so the rerun is not promised a clean start.
+        assert "from scratch" not in err
         assert "FAILED" not in err
         assert "NOT stopped" not in err
         assert "may still be running" not in err
+
+    @pytest.mark.parametrize("left", ["dir", "link"])
+    def test_a_teardown_that_left_the_home_entry_does_not_claim_it_removed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        left: str,
+    ) -> None:
+        """`stop_pod` rc 0 is not proof the home is gone: on macOS a dangling home
+        link survives a teardown that still returns 0, so the entry is read without
+        following links before the notice claims removal."""
+        _audits, stops = self._fail_up(
+            tmp_path, monkeypatch, unit_state=("activating", 0), home_left=left
+        )
+        err = capsys.readouterr().err
+        assert stops == ["demo"]
+        assert "removed the pod" not in err
+        assert "the teardown left its isolated home in place" in err
+
+    def test_a_boot_refused_before_any_home_existed_claims_no_home_deleted(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A boot that refuses before it creates the home leaves no home to delete,
+        so the notice says only that none remains, not that one was removed."""
+        home = tmp_path / "pods" / "demo"
+        monkeypatch.setattr(rt, "refusal_reason", lambda cfg, n: "unknown seed scenario")
+        _audits, stops = self._fail_up(
+            tmp_path, monkeypatch, unit_state=("active", 0), code=pod_cli.HEALTH_BOOT_REFUSED
+        )
+        err = capsys.readouterr().err
+        assert stops == ["demo"]
+        assert not os.path.lexists(home)
+        assert "isolated home included" not in err
+        assert "This command then removed the pod it created, and no isolated home remains." in err
+
+    def test_an_unreadable_home_entry_is_not_claimed_removed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only "no such entry" proves removal; a lookup the OS refuses does not."""
+        home = tmp_path / "pods" / "demo"
+        real_lstat = os.lstat
+
+        def _lstat(path: object, *a: object, **k: object) -> os.stat_result:
+            if Path(str(path)) == home:
+                raise PermissionError(13, "Permission denied")
+            return real_lstat(path, *a, **k)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "lstat", _lstat)
+        notice = teardown_notice.removed_pod_notice(home)
+        assert "removed the pod" not in notice
+        assert f"could not confirm that its isolated home at {home} is gone" in notice
+        assert "Permission denied" in notice
+
+    @pytest.mark.parametrize(
+        "code",
+        [0, -1, 404, "foreign", "nocred", "refused", "brief"],
+        ids=[
+            "silent",
+            "crash-loop",
+            "broken-health-route",
+            "foreign-port",
+            "no-credential",
+            "boot-refused",
+            "serving-too-briefly",
+        ],
+    )
+    def test_every_verdict_says_a_clean_teardown_removed_the_pod(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        code: object,
+    ) -> None:
+        """The removal is verdict-independent, so every verdict says it."""
+        verdict = {
+            "foreign": rt.HEALTH_FOREIGN,
+            "nocred": pod_cli.HEALTH_NO_CREDENTIAL,
+            "refused": pod_cli.HEALTH_BOOT_REFUSED,
+            "brief": pod_cli.HEALTH_SERVING_TOO_BRIEFLY,
+        }.get(code, code)
+        monkeypatch.setattr(rt, "refusal_reason", lambda cfg, n: "refused for a test")
+        _audits, stops = self._fail_up(
+            tmp_path, monkeypatch, unit_state=("activating", 0), code=verdict
+        )
+        err = capsys.readouterr().err
+        assert stops == ["demo"]
+        assert "This command then removed the pod it created, and no isolated home remains." in err
+
+    def test_a_name_reclaimed_mid_teardown_is_reported_as_handed_over(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """rc 0 with the reclaimed marker leaves a new pod's home in place, so the
+        notice says the name was taken over, as `pod down` does."""
+        _audits, stops = self._fail_up(
+            tmp_path, monkeypatch, unit_state=("activating", 0), stop_stdout=rt.RECLAIMED_MARKER
+        )
+        err = capsys.readouterr().err
+        assert stops == ["demo"]
+        assert "immediately reclaimed by a new pod, whose state was left untouched" in err
+        assert "FAILED" not in err
+
+    @pytest.mark.parametrize(
+        "case",
+        ["stop-failed", "handed-over", "home-kept", "not-started"],
+    )
+    def test_no_other_exit_claims_the_pod_was_removed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        case: str,
+    ) -> None:
+        """Only a teardown that returned 0 on a pod this command created, with no new
+        pod claiming the name, is a removal."""
+        kwargs: dict = {
+            "stop-failed": {"stop_rc": 1, "stop_stderr": "Job for pod.service failed"},
+            "handed-over": {"stop_stdout": rt.RECLAIMED_MARKER},
+            "home-kept": {"home_populated": True},
+            "not-started": {"was_active": True, "home_populated": True},
+        }[case]
+        self._fail_up(tmp_path, monkeypatch, unit_state=("activating", 0), **kwargs)
+        err = capsys.readouterr().err
+        assert "removed the pod" not in err
 
     @pytest.mark.parametrize(
         "dead", [("failed", 0), ("inactive", 0), ("unknown", 0), ("active", 2)]
@@ -979,17 +1166,9 @@ class TestUpThreadsTheBudget:
 class TestWaitHealthyRequiresTheCredential:
     """A serving port is not a ready pod.
 
-    A pod's gateway publishes its internal-API credential only AFTER its listener
-    is bound, so between the bind and the end of the remaining startup work the
-    port already answers ``/api/health`` while the credential does not exist.
-    ``_up`` mints immediately after this wait returns, so a wait that stopped at
-    the HTTP status handed the mint a pod whose credential was still unwritten and
-    died with "no internal-API credential ... is it running?" -- intermittently, on
-    whichever runner happened to be slow, blaming a pod that was running fine.
-
-    Pinned here with a fake clock and real files rather than a real gateway: the
-    window is milliseconds wide on an idle host and seconds wide on a loaded one,
-    so only a test that controls the ordering can pin it on every platform.
+    The gateway publishes its internal-API credential only after the listener binds,
+    and ``_up`` mints right after this wait. A fake clock and real files pin the
+    ordering, since the window is milliseconds wide on an idle host.
     """
 
     def _pin_clock(self, monkeypatch: pytest.MonkeyPatch) -> ManualClock:
@@ -1090,6 +1269,24 @@ class TestWaitHealthyRequiresTheCredential:
         monkeypatch.setattr(rt, "unit_state", lambda cfg, n: ("active", 0))
         assert pod_cli._wait_healthy(cfg, "x", 7999, tries=3) == pod_cli.HEALTH_NO_CREDENTIAL
 
+    def test_ownership_that_stays_unproven_does_not_fail_a_serving_pod(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The ownership wait ends with the budget and only delays a ready pod: a
+        probe that stops answering meanwhile cannot turn it into a failure verdict
+        (the caller tears a failed pod down). The mint says why ownership is
+        unproven."""
+        self._pin_clock(monkeypatch)
+        cfg = PodConfig.load()
+        secret = self._secret_path(cfg, "x", 7999)
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_text("published")
+        codes = iter([200])
+        monkeypatch.setattr(rt, "health", lambda cfg, n, p: next(codes, 0))
+        monkeypatch.setattr(rt, "unit_state", lambda cfg, n: ("active", 0))
+        monkeypatch.setattr(rt, "port_owner", lambda cfg, n, p: rt.OWNER_UNPROVEN)
+        assert pod_cli._wait_healthy(cfg, "x", 7999, tries=3, owner_proof=True) == 200
+
     def test_the_shared_local_secret_satisfies_readiness(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1188,12 +1385,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """A live port outranks the unit's restart history, not the other way round.
 
-        `restarts` is the unit's CUMULATIVE NRestarts, which nothing in this package
-        resets, so a pod that ever auto-restarted carries it for good. Reading it
-        while the port is SERVING would condemn a healthy recovered pod as a crash
-        and the caller's cleanup would delete its home. The fast-fail is for a
-        gateway that is not coming up; one that answers has come up, so the wait
-        stays on the credential and ends in the credential verdict instead.
+        `restarts` is the unit's cumulative NRestarts, never reset here. While the port
+        serves, the wait stays on the credential and ends in the credential verdict.
         """
         self._pin_clock(monkeypatch)
         cfg = PodConfig.load()
@@ -1229,12 +1422,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """Binding at the end of the budget is not a failed credential write.
 
-        The gap between the bind and the credential write is seconds wide on a
-        loaded host, so a gateway that comes up in the final second of its budget is
-        serving on the last poll while having had no chance at all to publish.
-        Reporting that as the credential verdict blames a write that never ran and,
-        because the credential branch is tested before the slow-boot one, would
-        withhold the one remedy that helps: a bigger budget.
+        The bind-to-credential gap is seconds wide on a loaded host, so a late bind had
+        no chance to publish. The credential branch is checked before the slow-boot one.
         """
         self._pin_clock(monkeypatch)
         cfg = PodConfig.load()
@@ -1294,12 +1483,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """A cumulative restart count must not condemn a gateway that is answering.
 
-        `unit_state` returns the unit's NRestarts, which nothing in this package
-        resets, so a pod that ever auto-restarted carries `restarts > 0` forever.
-        Consulting the crash fast-fail while the port is SERVING therefore turned a
-        healthy recovered pod -- answering, new credential not yet published -- into
-        the crash verdict, and the caller's cleanup then deleted the home of the pod
-        that had just recovered.
+        `unit_state` returns the cumulative NRestarts, so a recovered pod keeps
+        `restarts > 0`; the crash fast-fail must not fire while the port serves.
         """
         self._pin_clock(monkeypatch)
         cfg = PodConfig.load()
@@ -1350,12 +1535,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """A slow 200 must not satisfy the span requirement by itself.
 
-        The span exists to separate "watched it serve, waited, still no credential"
-        from "it had no chance to publish yet". `health` does real I/O, so timing the
-        observation from BEFORE the probe credits its latency as serving time, and one
-        slow 200 then clears the span on its very first poll -- reporting a slow boot
-        as a credential failure, the verdict that also tells the caller the gateway is
-        healthy.
+        `health` does real I/O, so serving time is counted from after the probe. Timing
+        it from before would let one slow 200 clear the span on the first poll.
         """
         cfg = PodConfig.load()
         clock = _pin_clock(monkeypatch)
@@ -1408,13 +1589,9 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """ "Not provably foreign" is not "provably ours".
 
-        `health` downgrades to HEALTH_FOREIGN only when ownership is PROVEN foreign,
-        and hands back the status unchanged for OWNER_UNPROVEN -- a pid on the port
-        with no fresh record behind it, which is what an unavailable or failed
-        listener lookup leaves on a host that cannot see another process's sockets.
-        Reading that serving code as proof of a handover would clear the latch for a
-        port still held by somebody else, dropping the one attribution that sends the
-        operator to the right diagnosis.
+        `health` returns HEALTH_FOREIGN only for proven-foreign ownership and passes the
+        status through for OWNER_UNPROVEN (a host that cannot see other processes'
+        sockets). That serving code must not clear the foreign latch.
         """
         cfg = PodConfig.load()
         self._pin_clock(monkeypatch)
@@ -1464,14 +1641,8 @@ class TestWaitHealthyRequiresTheCredential:
     def test_the_gateway_mints_a_fresh_credential_per_generation(self) -> None:
         """Drift guard for the assumption `live != superseded` rests on.
 
-        The supersede check can only tell a new generation's credential from its
-        predecessor's if a starting gateway MINTS a new one rather than reusing what
-        it finds on disk. Nothing in this package can enforce that -- the mint lives
-        in the dashboard -- and the failure mode if it ever changes is silent and
-        expensive: every reboot of a crashed pod would keep reading the stale secret
-        as "not yet superseded" and burn the entire readiness budget before failing.
-        Asserting the property at its source is what makes that coupling visible to
-        whoever edits the mint.
+        The supersede check needs a starting gateway to mint a new credential, not reuse
+        the one on disk. The mint lives in the dashboard, so this pins it at the source.
         """
         server = (
             Path(__file__).resolve().parents[1] / "src" / "kiro_crew" / "dashboard" / "server.py"
@@ -1515,12 +1686,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """A crashed pod's home keeps its secret, and that must not read as ready.
 
-        ``clear_marker`` runs only on a graceful shutdown and the stale-marker prune
-        deliberately never removes the credential, so rebooting a crashed pod finds
-        the PREVIOUS generation's secret already on disk. Without the supersede
-        check the wait is satisfied on its very first poll and hands the mint a
-        credential the new gateway never minted -- the defect this whole wait exists
-        to prevent, just with a stale value instead of a missing one.
+        ``clear_marker`` runs only on a graceful shutdown and the prune keeps the
+        credential, so a rebooted crashed pod finds the previous generation's secret.
         """
         self._pin_clock(monkeypatch)
         cfg = PodConfig.load()
@@ -1550,12 +1717,8 @@ class TestWaitHealthyRequiresTheCredential:
     ) -> None:
         """The verdict rests on a fresh read, not on one taken before the I/O.
 
-        Every reading in a poll predates the work that poll does: the credential is
-        read first, then `health` and `unit_state` each make a real call. Those calls
-        are exactly as long as the bind-to-credential window this wait exists to
-        cover, so a credential published while one of them runs is present but
-        unseen -- and the exhausted-budget branch would then report that the gateway
-        published none, on which `_up` tears down a pod it started.
+        The credential is read before `health` and `unit_state` make real calls, so a
+        credential published during them is unseen until the exhausted branch re-reads.
         """
         clock = self._pin_clock(monkeypatch)
         cfg = PodConfig.load()

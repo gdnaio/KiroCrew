@@ -7,7 +7,7 @@ const path = require("path");
 // injected window and is testable with a fake.
 //
 // PROBLEM: the post-handoff liveness monitor fires onUnresponsive whenever
-// /api/status stops answering. main.js used to react ONE way — assume a wedged
+// /api/live stops answering. main.js used to react ONE way — assume a wedged
 // local backend and force-kill the port + respawn. That is correct only when WE
 // spawned the gateway. On the reuse path the port-holder is someone else's
 // process, and in the remote-tunnel setup (localhost:<port> is an SSH forward to
@@ -100,12 +100,13 @@ const SERVICE_REBIND_GRACE_MS = 15_000;
  * restart is indistinguishable from a permanent exit. Spawning immediately
  * races the manager for the port — one side loses with EADDRINUSE.
  *
- * But "service-classified" does not guarantee a manager will respawn it: an
- * orphaned gateway reparents to init (PPID 1) and classifies as
- * service-managed too, and an orphan has no KeepAlive — nothing will ever
- * rebind. So: wait a bounded grace for a rebind, report "rebound" the moment
- * something takes the port back (the caller adopts/reconnects to it), and
- * report "spawn" only when the grace expires with the port still free.
+ * But "service-classified" does not guarantee a manager will respawn it: off
+ * macOS (and on macOS when launchd's job list cannot be read) an orphaned
+ * gateway reparents to init (PPID 1) and classifies as service-managed too,
+ * and an orphan has no KeepAlive, so nothing will ever rebind it. So: wait a
+ * bounded grace for a rebind, report "rebound" the moment something takes the
+ * port back (the caller adopts/reconnects to it), and report "spawn" only when
+ * the grace expires with the port still free.
  *
  * Pure/injectable so the decision is unit-testable without Electron.
  *
@@ -136,11 +137,29 @@ async function waitForServiceRebind({ isPortBound, sleep, graceMs = SERVICE_REBI
 // graceful-stop budget (drain ≤5s + flush) after the port has already cleared.
 const INCUMBENT_EXIT_GRACE_MS = 15_000;
 
-async function waitForProcessExit({ pids, isAlive, sleep, timeoutMs = INCUMBENT_EXIT_GRACE_MS, pollMs = 250 }) {
+// A lock holder that does not hold the port may be a gateway still STARTING
+// (it takes gateway.lock before it binds), not one draining. On a slow host a
+// version restart can take well over a minute to bind, so the wait for it to
+// either exit or start serving is longer than the drain grace above.
+const LOCK_HOLDER_START_GRACE_MS = 120_000;
+
+// With `isServing`, a holder that starts answering ends the wait as "serving":
+// the caller reconnects to it instead of spawning into its lock.
+async function waitForProcessExit({
+  pids,
+  isAlive,
+  sleep,
+  timeoutMs = INCUMBENT_EXIT_GRACE_MS,
+  pollMs = 250,
+  isServing = null,
+}) {
   const watched = (pids || []).filter((p) => Number.isInteger(p) && p > 0);
   if (!watched.length) return "exited";
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    // Serving is checked first: a successor that answers right as the watched
+    // holder exits is still a gateway to reconnect to.
+    if (isServing && await isServing()) return "serving";
     if (!watched.some((p) => isAlive(p))) return "exited";
     if (Date.now() >= deadline) return "timeout";
     await sleep(pollMs);
@@ -174,9 +193,9 @@ async function snapshotPortPids({
  * A `null` snapshot means the listener probe could not name the draining
  * process. On Windows that is anomalous — netstat ships in-box — so recovery
  * fails closed rather than respawning into the incumbent's `gateway.lock`. On
- * POSIX a missing or blocked `lsof` degrades to a no-op wait, and the
- * replacement's own lock refusal is an honest arbiter, so a host without `lsof`
- * must still be able to boot.
+ * POSIX a missing or blocked `lsof` must not stop a host from booting, so the
+ * lock-holder probe is still asked, but a probe that cannot answer lets
+ * recovery go on and the replacement's own lock refusal arbitrates.
  */
 function incumbentSnapshotBlocksRespawn({ pids, isWindows = false }) {
   return pids === null && isWindows;
@@ -234,8 +253,12 @@ const INCUMBENT_LOCK_HELD_POLL_MS = 2_000;
  *    returned at once so the caller ends on its terminal error instead of
  *    backing off behind a status line that names the wrong cause.
  *
- * With no `lockHolderProbe` injected a socket lookup that names no one yields
- * `"unverified"`.
+ * The probe is asked on every platform. Where `blocksRespawn` says an empty
+ * lookup does not block (POSIX), an `"unverified"` or `"refused"` probe answer
+ * is replaced by today's `{verdict:"captured", pids:null, via:"snapshot"}`, so
+ * a host without `lsof` or a working probe still boots. With no
+ * `lockHolderProbe` injected a blocking lookup that names no one yields
+ * `"unverified"`, and a non-blocking one is returned as captured.
  *
  * Pure/injectable so the whole policy is unit-testable without Electron.
  *
@@ -265,12 +288,24 @@ async function snapshotIncumbentForRespawn({
   // socket retry would only delay recovery without closing any gap the probe
   // leaves.
   const pids = await snapshot();
-  if (!blocksRespawn(pids)) {
+  const blocked = blocksRespawn(pids);
+  const named = Array.isArray(pids) && pids.length > 0;
+  if (!blocked && (named || !lockHolderProbe)) {
     return { verdict: "captured", pids, via: "snapshot" };
   }
+  // A probe answer that cannot name the holder ends the pass the way this
+  // platform ends an empty lookup: where an empty lookup does not block (POSIX,
+  // so a host without lsof can still boot), recovery goes on and the
+  // replacement's own lock refusal arbitrates.
+  const unanswered = (verdict) => (
+    blocked
+      ? { verdict, pids: null, via: "lock" }
+      : { verdict: "captured", pids, via: "snapshot" }
+  );
   // The listener snapshot named no one. A draining gateway that has shed its
-  // socket but still holds the lock cannot be named by a socket probe at all,
-  // so ask the lock itself, which outlives the socket.
+  // socket, or a starting one that holds the lock but has not bound the port
+  // yet, cannot be named by a socket probe at all, so ask the lock itself, on
+  // every platform: it outlives the socket and precedes the bind.
   if (lockHolderProbe) {
     log(
       "the listener snapshot named no incumbent "
@@ -298,7 +333,7 @@ async function snapshotIncumbentForRespawn({
             `the gateway lock is still held after waiting ${lockHeldBudgetMs}ms `
             + "and its owner stayed unnameable — ending this pass unverified",
           );
-          return { verdict: "unverified", pids: null, via: "lock" };
+          return unanswered("unverified");
         }
         log(
           "the gateway lock is held but its owner is unnameable (a draining gateway) "
@@ -310,10 +345,10 @@ async function snapshotIncumbentForRespawn({
       if (lock.verdict === "refused") {
         // The probe can never answer here (no bundled backend, or an
         // indeterminate lock); waiting would only hide the error.
-        return { verdict: "refused", pids: null, via: "lock" };
+        return unanswered("refused");
       }
       // No answer this time: the caller's backoff tries again.
-      return { verdict: "unverified", pids: null, via: "lock" };
+      return unanswered("unverified");
     }
   }
   return { verdict: "unverified", pids: null, via: "snapshot" };
@@ -447,19 +482,28 @@ function unrecoverableGatewayDialog({
  * the terminal unrecoverable-gateway dialog) does a full reveal via
  * revealForUserDecision (runtime/gateway/failure-dialog.js) where it is reached.
  *
+ * A launch for the Ask app's `kirocrew://ask` (`hidden`) touches nothing
+ * either: the person asked for the desktop agent's panel, so the window main.js
+ * built hidden stays hidden until they open it. The same escalation reveals it
+ * for a state that needs them.
+ *
  * @param {object} win  BrowserWindow-like: show().
  * @param {object} [o]
  * @param {boolean} [o.reconnect=false]  true on liveness-recovery paths.
+ * @param {boolean} [o.hidden=false]  true for a launch that keeps its window hidden.
  */
-function revealWindowForConnect(win, { reconnect = false } = {}) {
-  if (reconnect) return;
+function revealWindowForConnect(win, { reconnect = false, hidden = false } = {}) {
+  if (reconnect || hidden) return;
   win.show();
 }
 
-// The gateway's own stale-asset watchdog exits with this status when the
-// install directory it was started from has been replaced or pruned underneath
-// it (EX_TEMPFAIL: "retry later"). Mirrors STALE_ASSET_EXIT_CODE in the
-// backend's dashboard/stale_asset_watchdog.py; keep the two in sync.
+// The status a gateway's stale-asset watchdog keeps for "the install directory
+// I was started from has been replaced or pruned underneath me" (EX_TEMPFAIL:
+// "retry later"). The watchdog in this tree never exits with it: it keeps the
+// gateway serving and shows a restart notice. An older install the re-probe
+// below can fall through to may still exit with it. Mirrors
+// STALE_ASSET_EXIT_CODE in the backend's dashboard/stale_asset_watchdog.py;
+// keep the two in sync.
 const STALE_ASSET_EXIT_CODE = 75;
 
 /**
@@ -467,10 +511,11 @@ const STALE_ASSET_EXIT_CODE = 75;
  * underneath it on macOS or Windows.
  *
  * Two signals mean "the bundle we spawned from is gone": the gateway exited
- * with STALE_ASSET_EXIT_CODE (its watchdog saw its own assets disappear), or a
- * spawn of a binary that passed the executable probe moments earlier failed
- * ENOENT (the file was removed between probe and exec). Both happen when an
- * update replaces the .app in place while a session is running. Nothing inside
+ * with STALE_ASSET_EXIT_CODE (an older gateway's watchdog saw its own assets
+ * disappear; see above), or a spawn of a binary that passed the executable
+ * probe moments earlier failed ENOENT (the file was removed between probe and
+ * exec). Both mean an update replaced the .app in place while a session was
+ * running. Nothing inside
  * the process can learn where the new bundle is -- every Electron path API is
  * a launch-time snapshot -- so recovery is a fresh filesystem probe of the same
  * candidate list: when the bundle was swapped at the same path the new backend
@@ -501,8 +546,7 @@ const STALE_ASSET_EXIT_CODE = 75;
  *                                      executable, app.asar) survives, because a
  *                                      running image cannot be deleted there, and
  *                                      the backend tree goes. Linux stays out:
- *                                      its service manager restarts the gateway
- *                                      on exit 75.
+ *                                      its service manager restarts the gateway.
  * @param {boolean} o.bundled           the child that failed was the bundled
  *                                      backend. A PATH or dev install that is
  *                                      missing or exits 75 has nothing stale to
@@ -598,4 +642,5 @@ module.exports = {
   unrecoverableGatewayDialog,
   SERVICE_REBIND_GRACE_MS,
   INCUMBENT_EXIT_GRACE_MS,
+  LOCK_HOLDER_START_GRACE_MS,
 };

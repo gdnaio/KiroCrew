@@ -88,10 +88,43 @@ DERIVED_KEY = "x-kirocrew-derived"
 # routing switch must not read it as the user turning the server off.
 WITHHELD_KEY = "x-kirocrew-withheld"
 
+# A FOURTH reserved key: the ``{app}:{server}`` source key of the app manifest
+# declaration this agent-spec entry was mounted from. Written only by the two
+# writers of app entries (the agent-spec rebuild and the app bridge's
+# registration), so it records which app an entry belongs to however the rebuild
+# aliased it: a user's own server never carries it, whatever its command, url,
+# args or headers. The ``x-`` namespace argument for :data:`MARKER_KEY` covers it
+# too: a kiro-cli field can never contain a hyphen, and unknown keys are dropped
+# at deserialization rather than rejected.
+SOURCE_KEY = "x-kirocrew-app-source"
+
+# A FIFTH reserved key: Kiro Crew copied this entry into the rendered agent spec
+# from a global MCP config (``~/.kiro/settings/mcp.json``). The spec is rebuilt on
+# top of itself, so without it a copy outlives the server it was copied from once
+# that file renames or removes it. The stamp only ever lets the rebuild REMOVE the
+# entry or give it the launch a global now declares for it, never grant anything,
+# so a stamp planted by hand costs that entry alone; an entry the user wrote
+# carries none and is never removed.
+COPIED_KEY = "x-kirocrew-copied"
+
+# A SIXTH reserved key: the agent-spec rebuild wrote this entry's
+# ``disabled: true`` itself, because its program was not found and the agent
+# spec is the entry's only copy (no MCP config file declares it). Dropping it
+# would lose the declaration for good; the mute keeps it out of every session
+# instead, and the rebuild lifts it the first pass the program resolves again.
+# It is not the user's mute: the MCP page lists the server with its "program not
+# found" note, and the drop record still names it.
+MISSING_KEY = "x-kirocrew-missing"
+
 
 def is_withheld_mute(entry: Any) -> bool:
     """True when *entry*'s mute is the rebuild's :data:`WITHHELD_KEY` mute."""
     return isinstance(entry, dict) and entry.get(WITHHELD_KEY) is True
+
+
+def is_missing_mute(entry: Any) -> bool:
+    """True when *entry*'s mute is the rebuild's :data:`MISSING_KEY` mute."""
+    return isinstance(entry, dict) and entry.get(MISSING_KEY) is True
 
 
 # Inside the record: what the field was derived FROM, and what we EMITTED. The

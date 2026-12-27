@@ -1,31 +1,21 @@
 """The ACP backend install probe: what the dashboard is told about this machine.
 
-The probe exists because ``selectable`` is a build/policy fact and cannot say
-whether the harness would actually start. Four properties carry that, and each
-is a way the surface has a specific way of lying to an operator:
+``selectable`` is a build/policy fact and cannot say whether the harness would start.
 
-1. The probe answers through the SPAWN's resolvers. Every case here monkeypatches
-   ``kiro_crew.acp.client``'s own resolvers, so a probe that grew a private PATH
-   search would stop responding to these tests -- which is the point: a second
-   search agrees with the spawn only by coincidence.
-2. ``kas`` tracks ``kiro`` exactly, because KAS is served by kiro-cli's ACP relay
-   and has no binary of its own. A drifting kas verdict would report a harness
-   absent (or present) on the strength of a binary nobody looks for.
-3. A resolver that RAISES yields ``unknown``, never ``missing``. Collapsing the
-   two tells someone to run a global npm install for something they may already
-   have.
-4. Claude names WHICH component is absent. The adapter and the Claude CLI have
-   different remedies, so a bare "missing" leaves the operator reinstalling the
-   half they already have.
+1. The probe answers through the spawn's resolvers (``kiro_crew.acp.client``), which
+   every case monkeypatches; a private PATH search would agree only by coincidence.
+2. ``kas`` tracks ``kiro`` exactly: KAS is served by kiro-cli's ACP relay.
+3. A resolver that raises yields ``unknown``, never ``missing``.
+4. Claude names which component is absent, since the adapter and CLI fix differently.
 
-Plus the cache (the dashboard polls this and the Claude probe spawns mise) and
-the endpoint's owner gate.
+Plus the cache (the Claude probe spawns mise) and the endpoint's owner gate.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from unittest.mock import MagicMock
 
@@ -69,17 +59,24 @@ def _clean_cache():
     probe.clear_probe_cache()
 
 
+@pytest.fixture(autouse=True)
+def _no_host_saved_path(_floor_monkeypatch):
+    """A Windows host's registry PATH must not add folders to the re-check's search."""
+    _floor_monkeypatch.setattr("kiro_crew.env_windows_path.persisted_path_additions", lambda: ())
+
+
 def _stub_resolvers(
     monkeypatch,
     *,
     kiro="/usr/local/bin/kiro-cli",
     adapter=(["node", "/n/acp.js"], "/usr/bin"),
     claude_cli="/usr/local/bin/claude",
-    codex=(None, "/usr/bin"),
+    codex=None,
     pi_acp=(["node", "/n/pi-acp.js"], "/usr/bin"),
     pi_cli=("/usr/local/bin/pi", "/usr/bin"),
     codex_acp=(["node", "/n/codex-acp.js"], "/usr/bin"),
     self_served=None,
+    antigravity=(True, True),
 ):
     """Patch the spawn resolvers on the module the driver imports from.
 
@@ -103,6 +100,17 @@ def _stub_resolvers(
     # HAS the codex adapter installed the real resolver answers ``installed`` and the
     # test fails for a property of the machine rather than of the code.
     monkeypatch.setattr(client, "_resolve_codex_acp_bin", lambda: codex_acp)
+    # The host's own ``codex``, which the codex row looks up when its adapter is
+    # absent: ``mise`` and a PATH walk on the real host would make the row's
+    # ``present_components`` a property of the machine.
+    from kiro_crew.acp.harness import codex as codex_harness
+
+    monkeypatch.setattr(codex_harness, "_resolve_host_codex", lambda: codex)
+    monkeypatch.setattr(
+        probe.acp_driver,
+        "antigravity_components_resolve",
+        lambda: antigravity,
+    )
     # The self-served harnesses, stubbed through the ONE resolver they share. The
     # default answers every MEMBER of the launch table rather than naming harnesses,
     # so onboarding one needs no edit here -- and every member needs an answer for
@@ -114,6 +122,12 @@ def _stub_resolvers(
     answers.update(self_served or {})
     monkeypatch.setattr(client, "_resolve_self_served_bin", lambda backend: answers[backend])
     monkeypatch.setattr(client, "_self_served_bin_caches", {})
+    # The Strands probe also reads its Python environment and its release, each a
+    # host fact, so both answer "ready" here like the binaries above.
+    from kiro_crew.agent_sdk.drivers import acp as acp_driver
+
+    monkeypatch.setattr(acp_driver, "strands_python_env_missing", lambda: ("", ""))
+    monkeypatch.setattr(acp_driver, "strands_wrong_version", lambda: "")
 
 
 # ── The opencode driver seams ──
@@ -264,6 +278,117 @@ class TestSelfServedVerdicts:
         assert state.install_command == driver.self_served_install_command(backend)
 
 
+def _npm_copilot(root, version: str, *, name: str = "@github/copilot") -> str:
+    """Lay down an npm global install of Copilot CLI under *root*; return its bin link."""
+    package = root / "lib" / "node_modules" / "@github" / "copilot"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(json.dumps({"name": name, "version": version}))
+    (package / "npm-loader.js").write_text("// loader\n")
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    link = bin_dir / "copilot"
+    link.symlink_to(package / "npm-loader.js")
+    return str(link)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="npm bin links are symlinks on POSIX")
+class TestCopilotWrongVersion:
+    """UX: a Copilot CLI on any release but the verified one refuses every chat at
+    the handshake, so the row must not call it Installed.
+
+    Read from the install's own manifest, so each case lays down a real npm layout
+    and lets the spawn's resolver find it.
+    """
+
+    def _probe(self, monkeypatch, binary: str):
+        from kiro_crew.acp import client
+        from kiro_crew.acp_backends import ACP_BACKEND_COPILOT
+
+        _stub_resolvers(monkeypatch, self_served={ACP_BACKEND_COPILOT: (binary, "/usr/bin")})
+        monkeypatch.setattr(client, "_self_served_bin_caches", {})
+        return probe.probe_backend(ACP_BACKEND_COPILOT)
+
+    def test_another_release_is_missing_the_verified_one(self, monkeypatch, tmp_path):
+        from kiro_crew.agent_sdk.backends import COPILOT_VERIFIED_VERSION
+
+        state = self._probe(monkeypatch, _npm_copilot(tmp_path, "1.0.103"))
+        assert state.installed == probe.MISSING
+        assert state.found_version == "1.0.103"
+        assert state.missing_components == (f"copilot {COPILOT_VERIFIED_VERSION}",)
+        assert state.install_command == f"npm i -g @github/copilot@{COPILOT_VERIFIED_VERSION}"
+
+    def test_the_verified_release_is_installed(self, monkeypatch, tmp_path):
+        from kiro_crew.agent_sdk.backends import COPILOT_VERIFIED_VERSION
+
+        state = self._probe(monkeypatch, _npm_copilot(tmp_path, COPILOT_VERIFIED_VERSION))
+        assert state.installed == probe.INSTALLED
+        assert state.found_version == ""
+
+    def test_an_unreadable_release_is_not_a_wrong_one(self, monkeypatch, tmp_path):
+        """A standalone build carries no manifest: the handshake still decides."""
+        standalone = tmp_path / "copilot"
+        standalone.write_text("#!/bin/sh\n")
+        assert self._probe(monkeypatch, str(standalone)).installed == probe.INSTALLED
+
+    def test_another_packages_manifest_is_not_read(self, monkeypatch, tmp_path):
+        state = self._probe(monkeypatch, _npm_copilot(tmp_path, "9.9.9", name="not-copilot"))
+        assert state.installed == probe.INSTALLED
+
+    def test_a_windows_shim_reads_the_prefix_package(self, tmp_path):
+        from kiro_crew.acp.harness.copilot import copilot_installed_version
+
+        package = tmp_path / "node_modules" / "@github" / "copilot"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "@github/copilot", "version": "1.0.102"})
+        )
+        (tmp_path / "copilot.cmd").write_text("@echo off\n")
+        assert copilot_installed_version(str(tmp_path / "copilot.cmd")) == "1.0.102"
+
+    @pytest.mark.parametrize(
+        "backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot", "opencode"})
+    )
+    def test_no_other_harness_reads_a_version(self, backend, monkeypatch):
+        from kiro_crew.agent_sdk.drivers import acp as driver
+
+        monkeypatch.setattr(
+            "kiro_crew.acp.client._resolve_self_served_bin", MagicMock(side_effect=AssertionError)
+        )
+        assert driver.self_served_wrong_version(backend) == ""
+
+    def test_the_status_row_carries_the_release_on_a_missing_verdict_only(self):
+        from kiro_crew.dashboard.handlers.acp_backend_status import _row
+
+        wrong = probe.BackendInstallState(
+            "copilot",
+            "copilot",
+            probe.MISSING,
+            ("copilot 1.0.100",),
+            "npm i",
+            found_version="1.0.103",
+        )
+        clamped = probe.BackendInstallState(
+            "copilot", "copilot", probe.INSTALLED, found_version="1.0.103"
+        )
+        assert _row(wrong, frozenset())["found_version"] == "1.0.103"
+        assert _row(clamped, frozenset())["found_version"] == ""
+
+    @pytest.mark.parametrize("host_backend, cause", [("none", "host"), ("namespace", "setting")])
+    def test_the_status_row_says_when_the_launch_refuses_the_harness_here(
+        self, monkeypatch, host_backend, cause
+    ):
+        """A harness every session start refuses here says so, and whose fix it is."""
+        from kiro_crew import sandbox
+        from kiro_crew.dashboard.handlers.acp_backend_status import _row
+
+        monkeypatch.setattr(sandbox, "credential_mask_applies", lambda _mode: False)
+        monkeypatch.setattr(sandbox, "detect_backend", lambda: host_backend)
+        codex = probe.BackendInstallState(ACP_BACKEND_CODEX, "codex", probe.INSTALLED)
+        kiro = probe.BackendInstallState(ACP_BACKEND_KIRO, "kiro", probe.INSTALLED)
+        assert _row(codex, frozenset())["sandbox_refusal"] == cause
+        assert _row(kiro, frozenset())["sandbox_refusal"] == ""
+
+
 class TestPiVerdicts:
     """Two components, one installer: the probe names whichever half is absent."""
 
@@ -288,6 +413,8 @@ class TestPiVerdicts:
         assert state.installed == probe.MISSING
         assert state.missing_components == (probe.COMPONENT_PI_ACP_ADAPTER,)
         assert state.install_command == driver.pi_install_command()
+        # The agent the adapter would spawn IS here, so the card asks for the adapter.
+        assert state.present_components == (probe.COMPONENT_PI_CLI,)
 
     def test_an_absent_agent_names_the_agent(self, monkeypatch):
         """The half the adapter would spawn, missing on its own: a distinct verdict."""
@@ -296,11 +423,13 @@ class TestPiVerdicts:
         assert state.installed == probe.MISSING
         assert state.missing_components == (probe.COMPONENT_PI_CLI,)
         assert state.install_command.startswith("npm i -g ")
+        assert state.present_components == ()
 
     def test_both_absent_names_both(self, monkeypatch):
         _stub_resolvers(monkeypatch, pi_acp=(None, "/usr/bin"), pi_cli=(None, "/usr/bin"))
         state = probe.probe_backend(ACP_BACKEND_PI)
         assert state.missing_components == (probe.COMPONENT_PI_ACP_ADAPTER, probe.COMPONENT_PI_CLI)
+        assert state.present_components == ()
 
     def test_a_cached_miss_on_either_component_reports_restart_required(self, monkeypatch):
         from kiro_crew.acp import client
@@ -319,12 +448,8 @@ class TestPiVerdicts:
 class TestCodexDriverSeams:
     """The three functions ``_probe_codex`` reads its verdict from.
 
-    Tested at the driver rather than only through the probe because the
-    cached-negative logic is the part with a real hazard: an operator installs the
-    adapter a MISSING row told them to install, and every spawn in the running
-    gateway still reuses the cached ``None`` until a restart. Reporting
-    ``restart_required`` instead of a bare ``installed`` is what keeps the panel
-    from promising something the next session breaks.
+    After an install, spawns still reuse the cached ``None`` until a restart, so the
+    driver must report ``restart_required`` rather than ``installed``.
     """
 
     def test_resolves_reports_a_runnable_argv(self, monkeypatch):
@@ -400,14 +525,15 @@ class TestCodexDriverSeams:
 
         A global install of the SCOPED package puts the UNSCOPED binary on PATH,
         which is what the ladder looks for -- so the command is built from the same
-        constant rather than restated, and cannot drift from what satisfies it.
+        constant rather than restated, and cannot drift from what satisfies it. It is
+        the tested-range notice's own command, so it installs the tested major.
         """
         from kiro_crew.acp.client import CODEX_ACP_NPM_PKG
+        from kiro_crew.acp.client_turn_control import CODEX_ACP_TESTED_RANGE
         from kiro_crew.agent_sdk.drivers import acp as driver
 
         command = driver.codex_adapter_install_command()
-        assert command == f"npm i -g {CODEX_ACP_NPM_PKG}"
-        assert CODEX_ACP_NPM_PKG in command
+        assert command == f"npm i -g {CODEX_ACP_NPM_PKG}@{CODEX_ACP_TESTED_RANGE[0][0]}"
 
 
 # ── Per-backend verdicts ──
@@ -452,6 +578,8 @@ class TestMissingVerdicts:
         state = probe.probe_backend(ACP_BACKEND_CLAUDE)
         assert state.installed == probe.MISSING
         assert state.missing_components == (probe.COMPONENT_CLAUDE_ACP_ADAPTER,)
+        # Named as present, so the card asks for the adapter and not for Claude Code.
+        assert state.present_components == (probe.COMPONENT_CLAUDE_CODE_CLI,)
 
     def test_claude_missing_cli_names_only_the_cli_and_suggests_no_command(self, monkeypatch):
         """The mirror half-install, and the reason ``install_command`` can be "".
@@ -465,6 +593,7 @@ class TestMissingVerdicts:
         assert state.installed == probe.MISSING
         assert state.missing_components == (probe.COMPONENT_CLAUDE_CODE_CLI,)
         assert state.install_command == ""
+        assert state.present_components == ()
 
     def test_claude_missing_both_names_both_and_suggests_the_adapter_install(self, monkeypatch):
         _stub_resolvers(monkeypatch, adapter=(None, "/usr/bin"), claude_cli=None)
@@ -475,67 +604,36 @@ class TestMissingVerdicts:
             probe.COMPONENT_CLAUDE_CODE_CLI,
         )
         assert state.install_command.startswith("npm i -g ")
+        assert state.present_components == ()
 
     def test_the_suggested_command_names_the_package_the_resolver_documents(self, monkeypatch):
         """Pinned against the resolver's own constant, not a literal here.
 
         A hardcoded package name in the test would let the two drift apart and
         still stay green, which is how an operator ends up running an install
-        that produces nothing the resolver looks for.
+        that produces nothing the resolver looks for. The release is the one the
+        tested-range notice names.
         """
         from kiro_crew.acp.client import CLAUDE_ACP_NPM_PKG
+        from kiro_crew.acp.client_claude_session import CLAUDE_ACP_TESTED_INSTALL
 
         _stub_resolvers(monkeypatch, adapter=(None, "/usr/bin"))
         state = probe.probe_backend(ACP_BACKEND_CLAUDE)
-        assert state.install_command == f"npm i -g {CLAUDE_ACP_NPM_PKG}"
-
-
-class TestKasTracksKiro:
-    """KAS has no resolver of its own, so its verdict is kiro's verdict."""
-
-    @pytest.mark.parametrize("kiro_bin", ["/usr/local/bin/kiro-cli", None])
-    def test_kas_matches_kiro_in_both_directions(self, monkeypatch, kiro_bin):
-        _stub_resolvers(monkeypatch, kiro=kiro_bin)
-        kiro = probe.probe_backend(ACP_BACKEND_KIRO)
-        kas = probe.probe_backend(ACP_BACKEND_KAS)
-        assert kas.installed == kiro.installed
-        assert kas.missing_components == kiro.missing_components
-        # Same verdict, own identity: the row still has to render as "kas".
-        assert kas.policy_id == "kas"
-        assert kas.backend == ACP_BACKEND_KAS
-
-    def test_kas_answers_from_the_kiro_resolver_not_a_kas_one(self, monkeypatch):
-        """``build_kas_argv`` takes ``kiro_bin``, so kiro's resolver IS the check.
-
-        Probing kas alone must still consult ``_resolve_kiro_bin`` -- if it ever
-        stops, something else is answering for a binary that is never spawned.
-        """
-        calls: list[int] = []
-        from kiro_crew.acp import client
-
-        monkeypatch.setattr(
-            client,
-            "_resolve_kiro_bin",
-            lambda **_kw: (calls.append(1), "/usr/local/bin/kiro-cli")[1],
-        )
-        assert probe.probe_backend(ACP_BACKEND_KAS).installed == probe.INSTALLED
-        assert calls == [1]
+        assert state.install_command == CLAUDE_ACP_TESTED_INSTALL
+        assert state.install_command.startswith(f"npm i -g {CLAUDE_ACP_NPM_PKG}@")
 
 
 class TestKasBundleRouteAnswersFromTheInstalledEngine:
-    """With ``agent.kas_bundle`` on, KAS runs Crew's own engine and never kiro-cli.
+    """KAS runs Crew's own engine and never kiro-cli, whatever ``agent.kas_bundle`` says.
 
-    The row then has to say what THAT route is missing. A host with no kiro-cli
-    is INSTALLED once the engine is; a host with kiro-cli but no engine is
-    MISSING the bundle, named with the command that lays it down -- and kiro's
-    resolver is not consulted either way, since nothing on this route spawns it.
+    The row has to say what the engine is missing. A host with no kiro-cli is
+    INSTALLED once the engine is; a host that cannot run the engine is MISSING
+    the bundle, named with the command that lays it down -- and kiro's resolver
+    is not consulted either way, since no KAS spawn runs it.
     """
 
-    @pytest.fixture(autouse=True)
-    def _bundle_route(self, _floor_monkeypatch):
-        # The floor stack, not the test's own: a case that calls ``monkeypatch.undo()``
-        # must not lift the route pin from under its own assertions.
-        _floor_monkeypatch.setattr(probe, "_kas_bundle_route", lambda: True)
+    def test_the_route_is_always_the_engine(self) -> None:
+        assert probe._kas_bundle_route() is True
 
     @pytest.mark.parametrize("kiro_bin", ["/usr/local/bin/kiro-cli", None])
     def test_installed_engine_is_installed_whatever_kiro_cli_says(self, monkeypatch, kiro_bin):
@@ -549,11 +647,36 @@ class TestKasBundleRouteAnswersFromTheInstalledEngine:
         assert kas.policy_id == "kas"
 
     @pytest.mark.parametrize("kiro_bin", ["/usr/local/bin/kiro-cli", None])
-    def test_no_engine_is_missing_the_bundle_not_kiro_cli(self, monkeypatch, kiro_bin):
+    def test_no_engine_yet_is_installed_because_the_gateway_installs_it(
+        self, monkeypatch, kiro_bin
+    ):
+        """The first spawn lays the pinned engine down, so the setup gate lets KAS
+        through instead of sending the user to kiro-cli."""
         from kiro_crew.agent_sdk import kas_bundle
 
         _stub_resolvers(monkeypatch, kiro=kiro_bin)
         monkeypatch.setattr(kas_bundle, "installed_bundle", lambda *a, **k: None)
+        monkeypatch.setattr(probe, "_engine_installable_here", lambda: True)
+        kas = probe.probe_backend(ACP_BACKEND_KAS)
+        assert kas.installed == probe.INSTALLED
+        assert kas.missing_components == ()
+
+    def test_a_platform_the_pin_publishes_nothing_for_is_not_installable(self, monkeypatch):
+        from kiro_crew.acp import kas_bundle as acp_kas_bundle
+
+        monkeypatch.setattr(acp_kas_bundle, "host_platform_key", lambda *a: "win32-arm64")
+        monkeypatch.setattr(acp_kas_bundle, "host_node_key", lambda *a: "win32-arm64")
+        monkeypatch.setattr(acp_kas_bundle, "_require_loadable_glibc", lambda *a: None)
+        assert probe._engine_installable_here() is False
+
+    @pytest.mark.parametrize("kiro_bin", ["/usr/local/bin/kiro-cli", None])
+    def test_no_engine_is_missing_the_bundle_not_kiro_cli(self, monkeypatch, kiro_bin):
+        """A host that cannot run the engine at all names the bundle, not kiro-cli."""
+        from kiro_crew.agent_sdk import kas_bundle
+
+        _stub_resolvers(monkeypatch, kiro=kiro_bin)
+        monkeypatch.setattr(kas_bundle, "installed_bundle", lambda *a, **k: None)
+        monkeypatch.setattr(probe, "_engine_installable_here", lambda: False)
         kas = probe.probe_backend(ACP_BACKEND_KAS)
         assert kas.installed == probe.MISSING
         assert kas.missing_components == (probe.COMPONENT_KAS_BUNDLE,)
@@ -572,19 +695,12 @@ class TestKasBundleRouteAnswersFromTheInstalledEngine:
         )
         assert probe.probe_backend(ACP_BACKEND_KAS).installed == probe.INSTALLED
 
-    def test_the_relay_route_is_unchanged(self, monkeypatch):
-        # The default (switch off) keeps kas as a copy of kiro's verdict.
-        monkeypatch.setattr(probe, "_kas_bundle_route", lambda: False)
-        _stub_resolvers(monkeypatch, kiro=None)
-        kas = probe.probe_backend(ACP_BACKEND_KAS)
-        assert kas.installed == probe.MISSING
-        assert kas.missing_components == (probe.COMPONENT_KIRO_CLI,)
-
 
 class TestUnknownIsNeverMissing:
     """A failed CHECK is its own state; collapsing it produces bad advice."""
 
-    @pytest.mark.parametrize("backend", [ACP_BACKEND_KIRO, ACP_BACKEND_KAS])
+    # KAS never runs kiro-cli, so only the Kiro CLI row reads kiro's resolver.
+    @pytest.mark.parametrize("backend", [ACP_BACKEND_KIRO])
     def test_a_raising_kiro_resolver_yields_unknown(self, monkeypatch, backend):
         """Covers the real case: the executable-trust snapshot can raise.
 
@@ -681,12 +797,8 @@ class TestProbeCache:
         probe.probe_backend(ACP_BACKEND_KIRO)
         assert calls == ["kiro", "kiro"]
 
-    def test_listing_every_backend_resolves_the_shared_binary_once(self, monkeypatch):
-        """kiro and kas share one cache entry, so the switch costs one resolve.
-
-        This is the payoff of routing ``_probe_kas`` through the cached probe
-        rather than calling the kiro probe directly.
-        """
+    def test_listing_every_backend_resolves_no_kiro_cli(self, monkeypatch):
+        """KAS answers from Crew's own engine and Kiro CLI has no row, so no resolve."""
         calls: list[str] = []
         from kiro_crew.acp import client
 
@@ -700,19 +812,16 @@ class TestProbeCache:
             lambda **_kw: (calls.append("kiro"), "/usr/local/bin/kiro-cli")[1],
         )
         probe.probe_backends()
-        assert calls == ["kiro"]
+        # The Kiro CLI harness is removed, so nothing resolves kiro-cli for the panel.
+        assert calls == []
 
 
 class TestSpawnCacheDivergence:
     """The probe must not promise a harness the RUNNING gateway cannot spawn.
 
-    ``AcpClient`` resolves the claude adapter once per process and keeps that
-    answer for the process's whole life. So a fresh resolve here can disagree with
-    what a spawn will actually do, and one direction is a trap an operator walks
-    into by following this panel's own advice: a failed session caches ``None``,
-    they install the adapter the UI told them to install, and a probe that bypassed
-    the cache would light the option up while every spawn still dies on the cached
-    ``None``.
+    ``AcpClient`` caches the claude adapter resolve per process, so after a failed
+    session caches ``None`` and the user installs it, a fresh resolve would light the
+    option while every spawn still fails.
     """
 
     def _cache(self, monkeypatch, value):
@@ -793,7 +902,7 @@ class TestProbeBackendsCoverage:
     def test_rows_cover_all_known_ids_sorted_by_policy_id(self, monkeypatch):
         _stub_resolvers(monkeypatch)
         states = probe.probe_backends()
-        assert {s.backend for s in states} == set(ACP_BACKENDS_KNOWN)
+        assert {s.backend for s in states} == set(ACP_BACKENDS_KNOWN) - {""}
         policy_ids = [s.policy_id for s in states]
         assert policy_ids == sorted(policy_ids)
         # claude is absent from the public build's selectable set, and still
@@ -819,21 +928,12 @@ def _request(
 ):
     """A request shaped like a real dashboard call, for the owner predicate.
 
-    ``_is_dashboard_owner`` requires the ``app`` claim present-and-EMPTY and the
-    caller to equal ``state.owner_id``, so a bare ``MagicMock`` (whose ``get``
-    returns truthy stubs) is refused rather than admitted -- the stub has to
-    answer those two keys precisely or the test lands on the gate instead of its
-    subject.
+    ``_is_dashboard_owner`` needs the ``app`` claim present and empty and the caller equal
+    to ``state.owner_id``; a bare ``MagicMock`` is refused. Claims answer through ``get``,
+    ``in`` and ``[]`` alike, as a real ``web.Request`` does.
 
-    A real ``web.Request`` is a mapping, so it answers a claim through ``get``,
-    ``in`` and ``[]`` alike; this stub answers all three from one dict for the
-    same reason. Stubbing only one spelling would make the gate's behaviour a
-    function of how it happens to be WRITTEN, so the next reader who swaps an
-    equivalent form fails a test that has nothing to say about their change.
-
-    ``json_body`` is what ``await request.json()`` answers. Left unset, it raises
-    the way aiohttp does for a body that is absent or not JSON -- so a case has to
-    OPT IN to being well-formed, and the GET's own cases keep the shape they had.
+    ``json_body`` is what ``await request.json()`` answers; unset, it raises as aiohttp
+    does for an absent or non-JSON body.
     """
     req = MagicMock()
     req.path = "/api/acp-backends"
@@ -915,26 +1015,38 @@ class TestEndpointPayloadShape:
         assert response.status == 200
 
         rows = json.loads(response.text or "{}")["backends"]
-        assert [r["policy_id"] for r in rows] == [
-            "claude",
-            "codex",
-            "deepseek",
-            "goose",
-            "kas",
-            "kiro",
-            "opencode",
-            "pi",
-        ]
+        from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KNOWN, POLICY_ID_BY_BACKEND
+
+        # One row per known backend but the removed Kiro CLI harness, sorted, under its
+        # policy spelling.
+        policy_ids = [r["policy_id"] for r in rows]
+        assert policy_ids == sorted(
+            POLICY_ID_BY_BACKEND.get(b, b) for b in ACP_BACKENDS_KNOWN if b != ""
+        )
+        assert "kiro" not in policy_ids and "" not in policy_ids
         for row in rows:
             assert set(row) == {
                 "id",
                 "policy_id",
                 "selectable",
+                # A policy that denies every harness: the placeholder flag and its
+                # refusal, apart from ``selectable``.
+                "policy_denied",
+                "policy_refusal",
                 "independent_setup",
                 "installed",
                 "missing_components",
                 "install_command",
+                # A tool that command needs and this host lacks (goose's bzip2).
+                "install_tool_missing",
+                # Text for an install no one command performs (Antigravity); MISSING-only.
+                "install_instructions",
+                # Non-empty only on a wrong-release MISSING verdict (Copilot's pin).
+                "found_version",
+                # The harness's own CLI beside a missing ACP adapter; MISSING-only.
+                "present_components",
                 "restart_required",
+                "sandbox_refusal",
                 "auth",
                 # The capability card, spread into the row rather than nested:
                 # each of these four is read on its own by the panel. What each
@@ -956,6 +1068,7 @@ class TestEndpointPayloadShape:
             assert set(row["mcp"]) == {
                 "per_tool_deny",
                 "costs_whole_server",
+                "spared_servers",
                 "ineffective",
             }
             # Sign-in is the harness's own third fact, so every row carries it --
@@ -975,22 +1088,31 @@ class TestEndpointPayloadShape:
             assert isinstance(row["tool_approval"], str) and row["tool_approval"]
 
         by_policy = {r["policy_id"]: r for r in rows}
-        assert by_policy["kiro"] == {
+        assert "kiro" not in by_policy
+        kas_row = {k: v for k, v in by_policy["kas"].items() if k != "sandbox_refusal"}
+        assert kas_row == {
             # The config-file spelling, which is what the panel PATCHes.
-            "id": "kiro",
-            "policy_id": "kiro",
+            "id": "kas",
+            "policy_id": "kas",
+            # No policy denies every harness here.
+            "policy_denied": False,
+            "policy_refusal": "",
             "selectable": True,
             "independent_setup": False,
             "installed": "installed",
             "missing_components": [],
             "install_command": "",
+            "install_tool_missing": "",
+            "install_instructions": "",
+            "found_version": "",
+            "present_components": [],
             "restart_required": False,
             # Compared against the declaration rather than a literal copy of the
             # remedy: the string is rendered verbatim by the panel, so a literal
             # here would pin the WORDING, and every reword of the operator advice
             # would read as a wire-contract break.
             "auth": {
-                "sign_in_remedy": host_auth.declaration_for("").sign_in_remedy,
+                "sign_in_remedy": host_auth.declaration_for("kas").sign_in_remedy,
                 "signs_in_separately": False,
             },
             # Compared against the projection for the same reason: the card is
@@ -998,13 +1120,14 @@ class TestEndpointPayloadShape:
             # pin today's memberships and read a deliberate capability change as
             # a wire break. What this asserts is that the row carries the
             # projection unaltered -- the handler adds nothing and drops nothing.
-            **backend_cards.card_payload(ACP_BACKEND_KIRO),
+            **backend_cards.card_payload("kas"),
         }
         # Not selectable in this build AND not installed here -- both facts on
         # one row, which is the whole reason the endpoint exists.
         assert by_policy["claude"]["selectable"] is False
         assert by_policy["claude"]["independent_setup"] is True
         assert by_policy["kas"]["independent_setup"] is False
+        assert by_policy["mimocode"]["independent_setup"] is True
         assert by_policy["claude"]["installed"] == "missing"
         assert by_policy["claude"]["missing_components"] == [
             probe.COMPONENT_CLAUDE_ACP_ADAPTER,
@@ -1050,15 +1173,19 @@ class TestEndpointPayloadShape:
         # the host's ``mise``. Stub the whole table, then make only kiro's resolver raise.
         _stub_resolvers(monkeypatch, adapter=(None, "/usr/bin"), claude_cli=None)
         monkeypatch.setattr(client, "_resolve_kiro_bin", _boom)
+        from kiro_crew.agent_sdk import kas_bundle
+
+        monkeypatch.setattr(kas_bundle, "installed_bundle", lambda *a, **k: object())
         import kiro_crew.dashboard.handlers.core as core
 
         monkeypatch.setattr(core, "_selectable_acp_backends", lambda: ["", "kas"])
 
         response = asyncio.run(handler.api_acp_backend_status(_request()))
         by_policy = {r["policy_id"]: r for r in json.loads(response.text or "{}")["backends"]}
-        assert by_policy["kiro"]["installed"] == "unknown"
-        assert by_policy["kiro"]["missing_components"] == []
-        assert by_policy["kas"]["installed"] == "unknown"
+        assert "kiro" not in by_policy
+        # KAS answers from Crew's own engine, so a failing kiro-cli resolve is not its own.
+        assert by_policy["kas"]["installed"] == "installed"
+        assert by_policy["kas"]["missing_components"] == []
 
 
 class TestForgetProbe:
@@ -1081,14 +1208,14 @@ class TestForgetProbe:
         assert probe._cached(ACP_BACKEND_CODEX) is not None
 
     def test_forgetting_kas_also_forgets_the_verdict_its_probe_reads(self, monkeypatch):
-        """``_probe_kas`` answers by calling ``probe_backend`` for kiro.
+        """``forget_probe`` keeps KAS and KIRO one pair: dropping kas drops kiro.
 
-        So dropping only the kas entry would rebuild it from kiro's still-cached
-        one and report the very verdict it was asked to re-take. The delegation is
-        declared beside the probes for exactly this reason: a caller that had to
-        know it would be a second place that can forget.
+        The pair is declared beside the probes, so a caller never has to know it.
+        Both are probed here on their own, since the KAS probe answers from Crew's
+        engine and does not read kiro's entry.
         """
         _stub_resolvers(monkeypatch)
+        probe.probe_backend(ACP_BACKEND_KIRO)
         probe.probe_backend(ACP_BACKEND_KAS)
         assert probe._cached(ACP_BACKEND_KAS) is not None
         assert probe._cached(ACP_BACKEND_KIRO) is not None
@@ -1099,15 +1226,9 @@ class TestForgetProbe:
         assert probe._cached(ACP_BACKEND_KIRO) is None
 
     def test_forgetting_kiro_also_forgets_the_copy_its_verdict_was_copied_into(self, monkeypatch):
-        """The coupling runs BOTH ways, because kas's entry is a copy of kiro's.
-
-        ``_probe_kas`` answers by calling ``probe_backend`` for kiro, so a re-check on
-        the kiro row that dropped only kiro leaves kas holding the pre-install copy --
-        the kiro row reads ready and the kas row still says missing, with a dead
-        switch, for the rest of the TTL. That is a re-check reporting one answer for a
-        machine it just measured and a different one for the same binary.
-        """
+        """The pair's coupling runs BOTH ways: evicting kiro evicts kas too."""
         _stub_resolvers(monkeypatch)
+        probe.probe_backend(ACP_BACKEND_KIRO)
         probe.probe_backend(ACP_BACKEND_KAS)
         assert probe._cached(ACP_BACKEND_KIRO) is not None
         assert probe._cached(ACP_BACKEND_KAS) is not None
@@ -1117,19 +1238,20 @@ class TestForgetProbe:
         assert probe._cached(ACP_BACKEND_KIRO) is None
         assert probe._cached(ACP_BACKEND_KAS) is None
 
-    def test_forgetting_an_unprobed_backend_is_silent(self):
+    def test_forgetting_an_unprobed_backend_is_silent(self, monkeypatch):
+        _stub_resolvers(monkeypatch)
+        cached = probe.probe_backend(ACP_BACKEND_KIRO)
+
         probe.forget_probe("never-probed")
+
+        assert probe._cached(ACP_BACKEND_KIRO) == cached
 
 
 class TestEvictionOutranksAProbeAlreadyRunning:
     """A probe that started before an eviction must not land its answer after it.
 
-    The lock is released while a probe resolves, and the dashboard polls this module
-    while the re-check button evicts -- so the poll's probe and the operator's
-    eviction genuinely overlap. Without a generation the poll's pre-install verdict
-    is written on top of the fresh one and every later reader is told the harness is
-    still missing until the TTL runs out, which is the state the button exists to
-    leave behind.
+    The lock is released while a probe resolves, so a dashboard poll can overlap the
+    re-check eviction. The generation stops its stale verdict from landing for a TTL.
     """
 
     @staticmethod
@@ -1320,9 +1442,16 @@ class TestForgetCachedResolution:
         from kiro_crew.acp import client
         from kiro_crew.agent_sdk.drivers import acp as driver
 
-        monkeypatch.setattr(client, "_self_served_bin_caches", {})
+        caches = {other: _ABSENT for other in ACP_BACKENDS_SELF_SERVED_ACP}
+        monkeypatch.setattr(client, "_self_served_bin_caches", caches)
+        kept = (None, "/usr/bin")
+        monkeypatch.setattr(client, "_claude_acp_argv_cache", kept, raising=False)
+        monkeypatch.setattr(client, "_codex_acp_argv_cache", kept, raising=False)
         driver.forget_cached_resolution(ACP_BACKEND_KIRO)
         driver.forget_cached_resolution(ACP_BACKEND_KAS)
+        assert caches == {other: _ABSENT for other in ACP_BACKENDS_SELF_SERVED_ACP}
+        assert client._claude_acp_argv_cache is kept
+        assert client._codex_acp_argv_cache is kept
 
     def test_the_GET_still_never_clears_anything(self, monkeypatch):
         """The seams' own rule, unchanged by the POST existing.
@@ -1409,11 +1538,8 @@ class TestRecheckClearsWhatTheGetCouldOnlyReport:
     def test_restart_required_survives_when_a_spawn_recaches_after_the_clear(self, monkeypatch):
         """Unblocked, never suppressed.
 
-        The flag is read from the spawn path AFTER the clear, so a cache that is
-        negative again by then keeps saying so. This is also the residual race the
-        seam's docstring discloses: a resolver that began before the install
-        publishes its stale answer when it resumes. The honest consequence is that
-        the panel keeps telling the operator to restart, not that it goes green.
+        The flag is read after the clear, so a cache negative again by then (a resolver
+        that began before the install) keeps the panel asking for a restart.
         """
         from kiro_crew.acp import client
 
@@ -1638,6 +1764,30 @@ class TestRecheckEndpoint:
         assert kwargs["outcome"] == "success"
         assert kwargs["resources"] == ACP_BACKEND_CLAUDE
 
+    @pytest.mark.parametrize(
+        ("installed", "status", "error"),
+        [(probe.INSTALLED, 200, ""), (probe.MISSING, 503, "saved_path_read_failed")],
+    )
+    def test_a_too_long_path_is_a_failed_read(self, monkeypatch, caplog, installed, status, error):
+        """Windows refuses a PATH over its length limit; the old PATH is still probed and audited."""
+        from kiro_crew.dashboard.handlers import acp_backend_status as handler
+
+        recorder, too_long = MagicMock(), MagicMock(side_effect=ValueError("too long"))
+        monkeypatch.setattr(handler, "sel", lambda: recorder)
+        monkeypatch.setattr(handler.env_windows_path, "persisted_path_additions", lambda: ("x",))
+        monkeypatch.setattr(handler, "extend_process_path", too_long)
+        monkeypatch.setattr(handler, "_recheck", lambda backend: {"installed": installed})
+
+        response = asyncio.run(
+            handler.api_acp_backend_recheck(_request(json_body={"backend": ACP_BACKEND_CLAUDE}))
+        )
+
+        assert response.status == status
+        assert json.loads(response.text or "{}").get("code", "") == error
+        assert "Quit the terminal or desktop app" in caplog.text
+        recorder.log_api_access.assert_called_once()
+        assert recorder.log_api_access.call_args.kwargs["error"] == error
+
     def test_a_raising_reprobe_records_no_success(self, monkeypatch):
         """The audit follows the work, so it cannot claim an outcome that did not happen.
 
@@ -1664,15 +1814,9 @@ class TestRecheckEndpoint:
     def test_the_probe_is_offloaded_and_the_CLEAR_IS_NOT(self, monkeypatch):
         """The split that keeps the clear safe, asserted rather than commented.
 
-        The probe resolves binaries and may shell out, so it must leave the loop. The
-        clear must NOT: every reader on the spawn path has no ``await`` between its
-        check and its read, so those pairs are atomic against other loop tasks and
-        not against a worker thread. A clear from a thread can land inside one and
-        either raise ``KeyError`` in a session spawn or make an installed adapter
-        report "not found".
-
-        Asserted structurally, because the hazard is which THREAD the call runs on
-        and a timing assertion cannot say that.
+        The probe may shell out, so it leaves the loop. The clear must stay on the loop:
+        spawn-path readers are atomic only against loop tasks, and a clear from a thread
+        can raise ``KeyError`` mid-spawn. Asserted structurally, since timing cannot.
         """
         from kiro_crew.dashboard.handlers import acp_backend_status as handler
 
@@ -1800,12 +1944,8 @@ def test_the_probe_is_offloaded_off_the_event_loop(monkeypatch):
 def test_the_boot_path_does_not_import_acp_at_module_scope():
     """``kiro_crew/acp/__init__`` pulls in the client AND the runtime.
 
-    The handler is imported by the route table on the boot path and reaches the
-    probe, which reaches the driver, so a module-scope ``kiro_crew.acp`` import
-    anywhere along that chain would drag both into gateway start. The driver is
-    ALLOWED to import ACP -- that is what it is for -- but not at module scope.
-    Read from source rather than by import-graph inspection, because the
-    forbidden thing is the ``import`` STATEMENT's position.
+    The route table imports the handler on the boot path, so the driver may import ACP
+    only inside functions. Read from source because the rule is the statement's position.
     """
     import ast
     from pathlib import Path

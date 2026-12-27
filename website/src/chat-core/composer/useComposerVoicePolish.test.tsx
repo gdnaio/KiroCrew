@@ -40,7 +40,7 @@ vi.mock('../../hooks/useVoiceInput', () => ({
   },
   voiceInputSupported: true,
 }))
-vi.mock('../../hooks/usePushToTalk', () => ({ usePushToTalk: () => undefined }))
+vi.mock('../../hooks/usePushToTalk', () => ({ usePushToTalk: () => ({ config: { enabled: false, mode: 'hybrid', binding: { code: 'AltRight' }, holdMs: 500 }, phase: 'idle', holding: false }) }))
 vi.mock('../../api/client', () => ({
   api: {
     sttConfig: vi.fn().mockResolvedValue({ enabled: true, available: true, provider: 'local' }),
@@ -97,6 +97,24 @@ describe('transcript polish — the switch is the consent', () => {
     // And no request was made at all, so an install with the switch off sends
     // nothing anywhere even if the server would have refused it.
     expect(sttPolish).not.toHaveBeenCalled()
+  })
+})
+
+describe('transcript polish: never on a hands-free capture', () => {
+  it('sends nothing for a duplex capture, and resumes for the next ordinary one', async () => {
+    const { view, inputRef, deliver } = mount(true)
+
+    await act(async () => { await view.result.current.startVoice({ duplex: true }) })
+    await act(async () => { deliver('did you see the game', 'slot-a', 'batch') })
+    expect(inputRef.current).toBe('did you see the game')
+    // Words a hands-free session hears go to no model before its addressee check.
+    expect(sttPolish).not.toHaveBeenCalled()
+
+    sttPolish.mockResolvedValue({ ok: true, changed: false, text: 'hello', original: 'hello' })
+    inputRef.current = ''
+    await act(async () => { await view.result.current.startVoice() })
+    await act(async () => { deliver('hello', 'slot-a', 'batch') })
+    expect(sttPolish).toHaveBeenCalledWith('hello')
   })
 })
 

@@ -1,15 +1,15 @@
 ---
 title: First-class loading of installed Agent Plugins / Kiro Powers
-status: draft
+status: superseded
 author: ShreyPurohit
 created: 2026-10-08
-last-audited: 2026-10-11
-audited-at: efb49507
-doc-pr: null
+last-audited: 2026-11-20
+audited-at: c157748343
+doc-pr: 18181
 implementation-prs: []
 tracking-issues: [9212]
 supersedes: []
-superseded-by: []
+superseded-by: [rfc-agent-plugins-standard.md]
 ---
 
 # RFC: First-class loading of installed Agent Plugins / Kiro Powers
@@ -163,7 +163,7 @@ already set the precedent the #14169 ruling asked for:
   merge.
 - **Skills →** the skill-root enumerators already form a pluggable, namespaced
   list: `_edition_skill_roots()` / `_canonical_skill_roots()` in
-  `src/kiro_crew/dashboard/handlers/_shared.py` and
+  `src/kiro_crew/dashboard/handlers/_shared_skill_roots.py` and
   `_trusted_skill_roots()` in `src/kiro_crew/skills_discovery.py`. App skills are
   already namespaced (`{app}/{skill}`) by `_register_skills` in
   `src/kiro_crew/apps/bridges_skills.py`. An **enabled** Power's skills attach as a

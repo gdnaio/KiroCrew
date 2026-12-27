@@ -16,8 +16,8 @@
  * Harness mirrors ChatPage.selfHostedSources.test.tsx: stub everything ChatPage
  * pulls in that is irrelevant here, and capture the props handed to the panel.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
+import { act, render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Provider } from 'react-redux'
@@ -29,12 +29,15 @@ import { __resetPanelTabs } from '../hooks/usePanelTabs'
 const SLOT = 'slot-1'
 /** Mentioned by the AGENT: the extractor emits it, so the panel knows it. */
 const AGENT_PR = 'https://github.com/acme/widgets/pull/10'
+/** The agent's pull request as a chip may spell it: GitHub ignores the case. */
+const AGENT_PR_OTHER_CASE = 'https://github.com/Acme/Widgets/pull/10'
 /** Pasted by the USER: a chip, but NOT a panel tab. */
 const USER_PR = 'https://github.com/acme/widgets/pull/99'
 const USER_ISSUE = 'https://github.com/acme/widgets/issues/55'
 
 interface PanelSnapshot {
   sources: string[]
+  dismissSource?: (url: string) => void
   issues: string[]
   selectedSourceUrl: string
   selectedIssueUrl: string
@@ -48,10 +51,12 @@ vi.mock('../pages/chat/SidePanel', () => ({
     issues?: { url: string }[]
     selectedSourceUrl?: string
     selectedIssueUrl?: string
+    onDismissSource?: (url: string) => void
     tabsCtl: { activeId: string | null }
   }) => {
     panelSnapshots.push({
       sources: (props.sources ?? []).map(s => s.url),
+      dismissSource: props.onDismissSource,
       issues: (props.issues ?? []).map(i => i.url),
       selectedSourceUrl: props.selectedSourceUrl ?? '',
       selectedIssueUrl: props.selectedIssueUrl ?? '',
@@ -73,6 +78,7 @@ vi.mock('../pages/ChatSidebar', () => ({
     <>
       <button type="button" onClick={() => onOpenSource?.(SLOT, { url: USER_PR, kind: 'change' })}>reveal-pr</button>
       <button type="button" onClick={() => onOpenSource?.(SLOT, { url: USER_ISSUE, kind: 'issue' })}>reveal-issue</button>
+      <button type="button" onClick={() => onOpenSource?.(SLOT, { url: AGENT_PR_OTHER_CASE, kind: 'change' })}>reveal-pr-other-case</button>
     </>
   ),
   SIDEBAR_MIN: 200,
@@ -179,6 +185,19 @@ const renderChatPage = () => {
 
 const latest = () => panelSnapshots[panelSnapshots.length - 1]
 
+/** The warm-up's wait for the panel covers its cold lazy import and first commit,
+ *  which a loaded worker can stretch past findBy's default second. */
+const COLD_PANEL_TIMEOUT_MS = 5000
+
+// The page and its open panel draw four lazily loaded parts, and the first mount waits for them. That mount is this one.
+beforeAll(async () => {
+  await Promise.all([import('../pages/chat/page/UnrestoredTabsNotice'), import('../pages/chat/ThinkingTip'), import('../components/chat/PreparingReplyBubbleView')])
+  renderChatPage()
+  fireEvent.click(screen.getByText('reveal-pr'))
+  await screen.findByTestId('side-panel', {}, { timeout: COLD_PANEL_TIMEOUT_MS })
+  cleanup()
+})
+
 describe('ChatPage – sidebar chip reveals a source in the panel', () => {
   beforeEach(() => {
     __resetPanelTabs()
@@ -211,7 +230,7 @@ describe('ChatPage – sidebar chip reveals a source in the panel', () => {
     expect(latest().sources).toEqual([AGENT_PR])
   })
 
-  it('keeps a revealed pull request AND a revealed issue on the same session', () => {
+  it('keeps a revealed pull request AND a revealed issue on the same session', async () => {
     // Regression: a single last-one-wins reveal record meant revealing the issue
     // evicted the pull request, its injection vanished from `sources`, and the
     // Changes reconciliation normalised the selection onto a DIFFERENT pull
@@ -220,6 +239,7 @@ describe('ChatPage – sidebar chip reveals a source in the panel', () => {
     fireEvent.click(screen.getByText('reveal-pr'))
     fireEvent.click(screen.getByText('reveal-issue'))
 
+    await waitFor(() => expect(screen.getByTestId('side-panel')).toBeInTheDocument())
     expect(latest().issues).toEqual([USER_ISSUE])
     expect(latest().selectedIssueUrl).toBe(USER_ISSUE)
     // The pull request survived the second reveal, still selected.
@@ -236,6 +256,30 @@ describe('ChatPage – sidebar chip reveals a source in the panel', () => {
 
     expect(latest().sources).not.toContain(USER_PR)
     expect(latest().selectedSourceUrl).toBe(AGENT_PR)
+  })
+
+  it('a chip spelling a listed pull request in another case adds no second tab', async () => {
+    renderChatPage()
+    fireEvent.click(screen.getByText('reveal-pr-other-case'))
+    fireEvent.click(screen.getByText('reveal-pr-other-case'))
+
+    await waitFor(() => expect(screen.getByTestId('side-panel')).toBeInTheDocument())
+    expect(latest().sources).toEqual([AGENT_PR])
+    expect(latest().activeTabId).toBe('changes')
+  })
+
+  it('a chip reopens a pull request the user closed from the strip', async () => {
+    renderChatPage()
+    fireEvent.click(screen.getByText('reveal-pr'))
+    await waitFor(() => expect(latest().sources).toEqual([USER_PR, AGENT_PR]))
+
+    // Closing it beats the reveal that put it there.
+    act(() => latest().dismissSource?.(USER_PR))
+    await waitFor(() => expect(latest().sources).toEqual([AGENT_PR]))
+
+    fireEvent.click(screen.getByText('reveal-pr'))
+    await waitFor(() => expect(latest().sources).toEqual([USER_PR, AGENT_PR]))
+    expect(latest().selectedSourceUrl).toBe(USER_PR)
   })
 
   it('the reveal survives a reload instead of silently swapping the panel', async () => {

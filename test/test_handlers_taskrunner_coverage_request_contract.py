@@ -44,6 +44,9 @@ from kiro_crew.dashboard.handlers.taskrunner import (
 from kiro_crew.execution_context import ExecutionContext, MemoryStoreRef
 from kiro_crew.taskrunner import TaskRun
 
+# These tests start runs; a new install starts with Task Runner off.
+pytestmark = pytest.mark.usefixtures("task_runner_on")
+
 
 class TestNonObjectBodiesAcrossConvertedHandlers:
     """Every converted handler answers 400, never 5xx, on a non-object body.
@@ -105,6 +108,7 @@ async def test_member_file_input_uses_ordinary_path_validation(tmp_path, handler
         _state(runner), json_body={"source": "file", "spec": str(spec)}, session="dashboard:alice"
     )
     request["internal_auth"] = True
+    request["peer_verified"] = True  # the transport attests the session it names
     response = await handler(request)
     assert response.status == 200
     method = runner.start_background if handler is api_taskrunner_start else runner.plan
@@ -135,6 +139,7 @@ async def test_inline_plan_uses_authenticated_origin_and_captured_context(tmp_pa
         json_body={"input": "plan", "session_key": "dashboard:bob", "memory_store": "bob-store"},
     )
     request["internal_auth"] = True
+    request["peer_verified"] = True  # the transport attests the session it names
     response = await api_taskrunner_plan(request)
     assert response.status == 200
     assert runner.plan.await_args.kwargs["session_key"] == "dashboard:alice"
@@ -153,6 +158,7 @@ async def test_from_chat_owns_context_before_runtime_binding(tmp_path):
         json_body={"steps": [{"title": "step"}], "session_key": "dashboard:bob"},
     )
     request["internal_auth"] = True
+    request["peer_verified"] = True  # the transport attests the session it names
     response = await api_taskrunner_from_chat(request)
     assert response.status == 200
     task_id = _body(response)["task_id"]
@@ -181,7 +187,7 @@ async def test_task_to_chat_uses_owning_record_without_runtime_session(tmp_path,
         return slot
 
     state.get_or_create_slot.side_effect = create
-    slot.append.side_effect = lambda *args: (
+    slot.append.side_effect = lambda *args, **kwargs: (
         None if slot.memory_store == "alice-store" else pytest.fail("unbound append")
     )
     with patch("kiro_crew.dashboard.chat._run_chat", AsyncMock()) as chat:
@@ -225,3 +231,22 @@ def test_exact_task_cancel_does_not_follow_another_runs_colliding_name():
     runner.cancel("own-id", exact=True)
     assert own.status == "cancelling"
     assert peer.status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec", [5, ["a"], {"a": 1}], ids=["int", "list", "dict"])
+async def test_start_answers_a_non_string_spec_with_a_coded_400(tmp_path, spec):
+    """A truthy non-string spec is a coded 400, not a 500 from ``.startswith``."""
+    runner = _runner(tmp_path)
+    resp = await api_taskrunner_start(_request(_state(runner), json_body={"spec": spec}))
+    assert resp.status == 400
+    assert _body(resp) == {"error": "spec must be a string", "code": "invalid_field_type"}
+    runner.start_background.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"spec": ""}, {"spec": None}, {"spec": 0}])
+async def test_start_keeps_the_missing_or_blank_spec_answer(tmp_path, body):
+    resp = await api_taskrunner_start(_request(_state(_runner(tmp_path)), json_body=body))
+    assert resp.status == 400
+    assert _body(resp) == {"error": "spec path required"}

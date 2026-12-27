@@ -1,12 +1,8 @@
 """Shared fakes and fixtures for the continuable subagent conversation tests.
 
-``test_subagent_continuable.py`` and its ``test_subagent_continuable_*.py`` siblings
-import from here: the mocked SessionManager (``_mock_sessions``) and context builder,
-the ``_manager`` builder, ``_stop_reason`` for a failing run's diagnostic, and the
-``continuation_runtime`` fixture (real allocation and protected state; only the
-external native provider is doubled). ``_close_subagent_managers`` is autouse, so
-every test module binds it. Other suites import some of these names from
-``test_subagent_continuable``, which re-exports them.
+``continuation_runtime`` uses real allocation and protected state; only the native provider
+is doubled. ``_close_subagent_managers`` is autouse, so every test module binds it. Other
+suites import these names via ``test_subagent_continuable``, which re-exports them.
 """
 
 from __future__ import annotations
@@ -15,6 +11,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from real_data_home import refuse_real_home
 
 from kiro_crew.subagent import SubagentInfo, SubagentManager
 
@@ -87,11 +84,8 @@ def _manager(sessions: MagicMock | None = None) -> SubagentManager:
 def _stop_reason(info: SubagentInfo) -> str:
     """Every marker that says WHY a run stopped, for an assertion message.
 
-    A run cancelled from outside takes the auto-continue branch, which sets
-    neither ``error`` nor ``done``: without these markers in the message, "the
-    run was cancelled" is indistinguishable from "the run produced the wrong
-    answer" -- the reading that let a real loop stall be reported as a
-    memory-mode mismatch.
+    A run cancelled from outside sets neither ``error`` nor ``done``, so without these a
+    cancel reads like a wrong answer.
     """
     return (
         f"error={info.error!r} done={info.done} user_stopped={info.user_stopped} "
@@ -122,8 +116,6 @@ def continuation_runtime(tmp_path, monkeypatch):
     home, specs, project, native = (
         tmp_path / name for name in ("home", "agents", "project", "native")
     )
-    for path in (home, specs, project, native):
-        path.mkdir()
     monkeypatch.setenv("KIROCREW_HOME", str(home))
     monkeypatch.setenv("KIRO_HOME", str(tmp_path / "kiro"))
     monkeypatch.setattr(agent, "KIRO_AGENTS_DIR", specs)
@@ -132,8 +124,13 @@ def continuation_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr("kiro_crew.config.loader.kiro_agents_dir", lambda: specs)
     monkeypatch.setattr(agent_state, "_state_path", lambda: home / "agent_model_state.json")
     monkeypatch.setattr("kiro_crew.session_map._KIRO_SESSIONS_DIR", native)
+    spec_names = ("worker", "member-parent")
+    refuse_real_home()  # the home the save resolves, which may not be ``home``
+    refuse_real_home(home, project, native, *(specs / f"{name}.json" for name in spec_names))
+    for path in (home, specs, project, native):
+        path.mkdir()
     # Keep real V2 provisioning, ownership, delegation and binding checks.
-    for name in ("worker", "member-parent"):
+    for name in spec_names:
         (specs / f"{name}.json").write_text(
             json.dumps({"name": name, "prompt": name, "tools": [], "includeMcpJson": False}),
             encoding="utf-8",

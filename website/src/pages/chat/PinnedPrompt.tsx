@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, type ReactNode } from 'react'
 import { ChevronDown, ImageOff } from 'lucide-react'
 import { i18nT } from '../../i18n/t'
 import { useReducedMotion } from '../../hooks/useReducedMotion'
 import { EdgeFade } from '../../app-sdk/ChatScrollChrome'
 import { ROW_PAD_Y, PINNED_PREVIEW_LINES, PINNED_RESTING_LINES, pinnedImageUrl } from '../../utils/pinnedPrompt'
+import { MessageByline, OtherSenderBubble } from './shared-crew/MessageByline'
 
 interface PinnedPromptProps {
   /** Clamped plain-text preview of the pinned prompt (images stripped out). */
@@ -26,6 +27,14 @@ interface PinnedPromptProps {
    * an exemption for.
    */
   bodyBeyondPreview?: boolean
+  /**
+   * The pinned row's meta and its chat. Together they say whether someone else
+   * sent the prompt, by the rule the transcript bubble uses (`OtherSenderBubble`).
+   * A host passes `slotKey` only if its rows pass it to `UserMessage`, so the
+   * card and the row it stands in for always read the same sender.
+   */
+  meta?: Record<string, unknown> | null
+  slotKey?: string
   /** px to translate up so the incoming prompt pushes this banner out of view. */
   pushUp: number
   /**
@@ -71,12 +80,23 @@ interface PinnedPromptProps {
    * buttons stay clickable — which the reader needs while the fold holds the card
    * over content they have not finished reading.
    */
-  scrollTranscriptBy?: (dy: number) => void
+  scrollTranscriptBy?: (dy: number) => boolean | void
+  /**
+   * Called for each wheel or touch move the card forwards. The host counts it
+   * as the reader's own input, the way it counts input on the scroller itself:
+   * without it, a flick on the card that reached the top did not load earlier
+   * messages, because those gates only trust input they saw.
+   */
+  onReaderInput?: () => void
   /**
    * Reports the card's SETTLED collapsed height. ChatPage derives the hand-off
    * line from it (`pinHandoffY`), so it must never come from measuring the card
    * while the expand/collapse morph below is animating `height` — that samples an
    * expanded-size height and moves the line by the difference.
+   *
+   * The sender's name above another person's card is part of this height: the
+   * host's push, its tall-prompt gate and the strip test all read it as "from
+   * the band's top padding to the card's bottom", and the name sits in that span.
    */
   onCollapsedHeight?: (h: number) => void
   /**
@@ -90,6 +110,9 @@ interface PinnedPromptProps {
    * re-runs on a change of this key and reports what it reads.
    */
   promptKey?: string
+  /** The page's older-messages spinner (`OlderMessagesSpinner`) while it lives
+   *  in this card: on the first line, before the chevron, no taller than it. */
+  spinner?: ReactNode
 }
 
 /**
@@ -105,6 +128,62 @@ interface PinnedPromptProps {
  *  chevron rotate below uses the same values so the two move as one. */
 const MORPH_MS = 150
 const MORPH_EASE = 'cubic-bezier(0.2,0,0,1)'
+
+// The fling a touch on the card hands to the transcript (see the forwarder).
+// The speed decays as v0·e^(-t/τ) and the fling ends once it falls below
+// FLING_STOP_PX_S, as a native one ends rather than creeping on. Both were
+// fitted to Chromium's own touch fling on the transcript (flicks of 1.5k to
+// 6k px/s).
+const FLING_TAU_MS = 550
+const FLING_STOP_PX_S = 440
+// Only the last moves before the lift give the release velocity.
+const FLING_SAMPLE_MS = 80
+const FLING_START_PX_S = 150
+const FLING_MAX_PX_S = 8000
+
+// The momentum a native scroller adds after the finger lifts. Taking the touch
+// over (preventDefault) also takes away the browser's fling, so a flick that
+// started on the card stopped dead at finger-up while the same flick on the
+// transcript kept going.
+//
+// Module-level on purpose: the card unmounts whenever no prompt is pinned (a
+// fling crosses several prompts), and the fling must outlive that. It ends on
+// any new input, at an edge (the host reports no movement), or once it has
+// slowed to FLING_STOP_PX_S.
+let flingFrame = 0
+function stopFling() {
+  if (flingFrame) cancelAnimationFrame(flingFrame)
+  flingFrame = 0
+  window.removeEventListener('touchstart', stopFling, true)
+  window.removeEventListener('wheel', stopFling, true)
+  window.removeEventListener('pointerdown', stopFling, true)
+  window.removeEventListener('keydown', stopFling, true)
+}
+function startFling(v: number, scrollBy: (dy: number) => boolean | void) {
+  stopFling()
+  const opts = { capture: true, passive: true } as const
+  window.addEventListener('touchstart', stopFling, opts)
+  window.addEventListener('wheel', stopFling, opts)
+  window.addEventListener('pointerdown', stopFling, opts)
+  window.addEventListener('keydown', stopFling, opts)
+  const tau = FLING_TAU_MS
+  const stop = FLING_STOP_PX_S
+  let last = performance.now()
+  const step = (now: number) => {
+    // A frame's timestamp can be earlier than the lift's `performance.now()`;
+    // such a frame moves nothing (a negative dt would reverse the step).
+    const dt = Math.min(now - last, 50)
+    if (dt <= 0) { flingFrame = requestAnimationFrame(step); return }
+    last = now
+    const decay = Math.exp(-dt / tau)
+    // The distance v(t) = v0·e^(-t/τ) covers over this frame.
+    const dy = v * (1 - decay) * tau / 1000
+    v *= decay
+    if (Math.abs(v) < stop || scrollBy(dy) === false) { stopFling(); return }
+    flingFrame = requestAnimationFrame(step)
+  }
+  flingFrame = requestAnimationFrame(step)
+}
 
 /**
  * How long the pointer must rest on the card before the peek opens. Long enough
@@ -138,7 +217,8 @@ const THUMB_FRAME = 'bg-muted forced-colors:border'
  * The card is a pixel-for-pixel copy of the user bubble's own box — same
  * `px-4 mx-auto` content column, right-aligned, the bubble's own `max-w-full`
  * cap (so both follow Settings → Chat → Content Width, #8398), `px-4 py-2
- * rounded-xl bg-card text-sm` with an inner `my-1 leading-6` paragraph —
+ * rounded-xl bg-card text-sm` with an inner `my-0 leading-normal` paragraph (the
+ * renderer's first paragraph, whose top margin the root resets) —
  * because the transcript row it represents is hidden while it is pinned (see
  * ChatTranscriptView's row `visibility`; the row's action strip beneath the bubble is
  * re-shown in place by index.css's `[data-pinned-standin]` rule, since this card
@@ -148,9 +228,10 @@ const THUMB_FRAME = 'bg-muted forced-colors:border'
  * over at the same line — its row top on the fold (`pinHandoffY`) — and the card
  * then folds down the bubble's remaining height (`liveH`), so the swap is still a
  * box replaced by an identical box. The
- * box also carries the bubble's `user-bubble` theme hook, so a theme that tints
- * the bubble (kiro-light) tints the card identically and the swap stays
- * invisible there too. Keep
+ * box also carries the bubble's `message-bubble` and `user-bubble` theme hooks, so
+ * a theme that tints the bubble (kiro-light, or a theme pack's
+ * `.message-bubble.user-bubble` rule) tints the card identically and the swap
+ * stays invisible there too. Keep
  * these values in sync with `UserMessage`'s `bubble` and with `MD_COMPONENTS.p`
  * in MarkdownRenderer.
  *
@@ -202,11 +283,55 @@ const THUMB_FRAME = 'bg-muted forced-colors:border'
  * as the card is being pushed out, so a departing card is always its resting
  * size and the band it slides through is sized for it.
  */
-export default function PinnedPrompt({
-  text, fullText, images, bodyBeyondPreview, pushUp, liveH, maxH, bannerH, expanded, onToggleExpanded, onJump, cardRef, onCollapsedHeight, scrollTranscriptBy, promptKey,
-}: PinnedPromptProps) {
+export default function PinnedPrompt({ meta, slotKey, ...card }: PinnedPromptProps) {
+  return (
+    <OtherSenderBubble meta={meta ?? undefined} slotKey={slotKey}>
+      {(other, held) => (
+        <PinnedPromptCard
+          {...card}
+          other={other}
+          held={held}
+          // The transcript's own byline, so the card names its sender with the
+          // text and the look of the row it stands in for. Not `continuesRun`:
+          // the card is on its own, with no named row above it to lean on.
+          byline={other ? <MessageByline meta={meta ?? undefined} slotKey={slotKey} /> : null}
+        />
+      )}
+    </OtherSenderBubble>
+  )
+}
+
+/**
+ * `other`: someone else sent the prompt. The card then sits on the start side
+ * with the outlined bubble, as that person's row does in the transcript
+ * (UserMessage), so a filled card on the end side is always the reader's own.
+ * `byline` names that sender above the box, as the row's byline does.
+ * `held`: nobody knows yet whose prompt it is. The card keeps the end side and
+ * takes the outline with no name, as the held row does.
+ */
+function PinnedPromptCard({
+  text, fullText, images, bodyBeyondPreview, pushUp, liveH, maxH, bannerH, expanded, onToggleExpanded, onJump, cardRef, onCollapsedHeight, scrollTranscriptBy, onReaderInput, promptKey, other, held, byline, spinner,
+}: Omit<PinnedPromptProps, 'meta' | 'slotKey'> & { other: boolean; held: boolean; byline: ReactNode }) {
   const textRef = useRef<HTMLParagraphElement | null>(null)
   const boxRef = useRef<HTMLDivElement | null>(null)
+  // The byline's own height (its line plus the gap under it), 0 without one.
+  // It rides above the box inside the card, so every height this card hands
+  // out — the resting height, the mask, the room under the ceiling — counts it.
+  // Read live where a height is reported, and kept in state for the render.
+  const bylineRef = useRef<HTMLDivElement | null>(null)
+  const hasByline = byline != null
+  const readBylineH = () => bylineRef.current?.getBoundingClientRect().height ?? 0
+  const [bylineH, setBylineH] = useState(0)
+  useLayoutEffect(() => {
+    const el = bylineRef.current
+    if (!el) { setBylineH(0); return }
+    const measure = () => setBylineH(el.getBoundingClientRect().height)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [hasByline])
   const lastBoxH = useRef<number | null>(null)
   const [clamped, setClamped] = useState(false)
   // Natural height of the whole band when a peeked or expanded card owns it —
@@ -347,8 +472,11 @@ export default function PinnedPrompt({
     // ceiling, and a stale override here would outlive the fold too.
     el.style.alignItems = ''
     el.style.overflow = 'hidden'
-    el.style.height = `${liveH}px`
-  }, [liveH])
+    // `liveH` is measured from the card's top, and the byline sits between
+    // that top and the box: the box takes what is left under it, as its
+    // ceiling does (`maxH`), so the card's bottom stays on the bubble's.
+    el.style.height = `${Math.max(0, liveH - bylineH)}px`
+  }, [liveH, bylineH])
 
   // Hand every scroll gesture over the card to the transcript, because the browser
   // will not. The card is interactive (its text is selectable, its buttons work) and
@@ -365,16 +493,25 @@ export default function PinnedPrompt({
   useEffect(() => {
     const box = boxRef.current
     if (!box || !scrollTranscriptBy) return
+    // The sender's name sits above the box inside the same interactive card,
+    // so it forwards too: a wheel over it would otherwise be the one strip of
+    // the card that does not scroll.
+    const hosts = bylineRef.current ? [box, bylineRef.current] : [box]
     // `deltaMode` is not always pixels. Firefox reports lines, and page mode exists
     // too; treating either as pixels would move the transcript by a few px when the
     // reader asked for a screen. The line height to convert with is the PARAGRAPH's
-    // (`my-1 leading-6`, 24px), not the box's: `box` is the `.user-bubble` div and its
+    // (`leading-normal`, 1.5), not the box's: `box` is the `.user-bubble` div and its
     // `text-sm` sets line-height to 1.25rem (20px), while `.user-bubble` in index.css
-    // only sets `background-color`. Reading the box made a line-mode wheel travel 20px
-    // per line instead of 24 — short by a sixth, on every notch.
-    const lineHeight = parseFloat(getComputedStyle(textRef.current ?? box).lineHeight) || 24
+    // only sets `background-color`. Reading the box made a line-mode wheel travel short
+    // of a line on every notch.
+    //
+    // Read on the first line-mode wheel, not here: this effect runs when a new
+    // prompt takes the pin mid-scroll, and `getComputedStyle` here forced a
+    // style pass over every row the same frame had just mounted.
+    let lineHeight: number | null = null
+    const lineHeightPx = () => (lineHeight ??= parseFloat(getComputedStyle(textRef.current ?? box).lineHeight) || 24)
     const pixels = (e: WheelEvent) => {
-      if (e.deltaMode === 1) return e.deltaY * lineHeight
+      if (e.deltaMode === 1) return e.deltaY * lineHeightPx()
       if (e.deltaMode === 2) return e.deltaY * (box.ownerDocument.defaultView?.innerHeight ?? 800)
       return e.deltaY
     }
@@ -399,7 +536,7 @@ export default function PinnedPrompt({
             if (room) return true
           }
         }
-        if (el === box) break
+        if (el === box || el === bylineRef.current) break
         el = el.parentElement
       }
       return false
@@ -415,13 +552,17 @@ export default function PinnedPrompt({
       if (yieldsToInnerScroll(e.target, dy)) return
       e.preventDefault()
       scrollTranscriptBy(dy)
+      onReaderInput?.()
     }
     // One finger, tracked across the drag: a touch has no delta of its own, so the
     // distance since the previous move IS the delta, inverted (dragging content up
     // scrolls down).
     let lastY: number | null = null
+    // Recent moves give the release velocity for the fling (see `startFling`).
+    let moves: { t: number, y: number }[] = []
     const onTouchStart = (e: TouchEvent) => {
       lastY = e.touches.length === 1 ? e.touches[0].clientY : null
+      moves = []
     }
     const onTouchMove = (e: TouchEvent) => {
       if (lastY == null || e.touches.length !== 1) return
@@ -431,26 +572,42 @@ export default function PinnedPrompt({
       if (!dy) return
       // Same yield as the wheel: a drag inside the expanded paragraph is that
       // paragraph's scroll, not the transcript's.
-      if (yieldsToInnerScroll(e.target, dy)) return
+      if (yieldsToInnerScroll(e.target, dy)) { moves = []; return }
       e.preventDefault()
       scrollTranscriptBy(dy)
+      onReaderInput?.()
+      moves.push({ t: e.timeStamp, y })
+      if (moves.length > 20) moves.shift()
     }
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       lastY = null
+      const recent = moves.filter(m => m.t >= e.timeStamp - FLING_SAMPLE_MS)
+      moves = []
+      // A finger that stopped before lifting gets no fling, as on a native scroller.
+      if (e.type !== 'touchend' || recent.length < 2) return
+      const a = recent[0]
+      const b = recent[recent.length - 1]
+      if (b.t - a.t < 8) return
+      const v = (a.y - b.y) / (b.t - a.t) * 1000
+      if (Math.abs(v) >= FLING_START_PX_S) startFling(Math.sign(v) * Math.min(Math.abs(v), FLING_MAX_PX_S), scrollTranscriptBy)
     }
-    box.addEventListener('wheel', onWheel, { passive: false })
-    box.addEventListener('touchstart', onTouchStart, { passive: true })
-    box.addEventListener('touchmove', onTouchMove, { passive: false })
-    box.addEventListener('touchend', onTouchEnd, { passive: true })
-    box.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    for (const host of hosts) {
+      host.addEventListener('wheel', onWheel, { passive: false })
+      host.addEventListener('touchstart', onTouchStart, { passive: true })
+      host.addEventListener('touchmove', onTouchMove, { passive: false })
+      host.addEventListener('touchend', onTouchEnd, { passive: true })
+      host.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    }
     return () => {
-      box.removeEventListener('wheel', onWheel)
-      box.removeEventListener('touchstart', onTouchStart)
-      box.removeEventListener('touchmove', onTouchMove)
-      box.removeEventListener('touchend', onTouchEnd)
-      box.removeEventListener('touchcancel', onTouchEnd)
+      for (const host of hosts) {
+        host.removeEventListener('wheel', onWheel)
+        host.removeEventListener('touchstart', onTouchStart)
+        host.removeEventListener('touchmove', onTouchMove)
+        host.removeEventListener('touchend', onTouchEnd)
+        host.removeEventListener('touchcancel', onTouchEnd)
+      }
     }
-  }, [scrollTranscriptBy])
+  }, [scrollTranscriptBy, onReaderInput, hasByline])
 
   // Height MORPH on expand/collapse and on peek open/close —
   // the fold. The card's height is
@@ -494,7 +651,7 @@ export default function PinnedPrompt({
     // height, and the hand-off line derived from it would jump by the difference
     // — hiding a transcript row that is still on screen. A peeked height is never
     // reported for the same reason: it is not where the card rests.
-    if (!expanded && !peek) onCollapsedHeight?.(target)
+    if (!expanded && !peek) onCollapsedHeight?.(target + readBylineH())
     if (from == null || Math.abs(from - target) < 0.5) return
     // Reduced motion: land on the new height in one step. The peek makes this
     // morph fire on every hover, which is far more often than the chevron did.
@@ -523,7 +680,7 @@ export default function PinnedPrompt({
     }
     el.addEventListener('transitionend', done)
     return () => el.removeEventListener('transitionend', done)
-  }, [expanded, peek, reducedMotion, onCollapsedHeight])
+  }, [expanded, peek, reducedMotion, onCollapsedHeight, hasByline])
 
   useEffect(() => {
     // While expanded the text wraps in full and stops overflowing, so re-measuring
@@ -549,18 +706,21 @@ export default function PinnedPrompt({
       // until the next remount. Skipped while an inline height is set — that is
       // the morph animating, and its intermediate values are not the settled
       // height (this also re-reports once `transitionend` clears it).
-      if (box && !box.style.height) onCollapsedHeight?.(box.getBoundingClientRect().height)
+      if (box && !box.style.height) onCollapsedHeight?.(box.getBoundingClientRect().height + readBylineH())
     }
-    measure()
+    // No synchronous `measure()`: the observer delivers once for each target
+    // after the browser's own layout, and a read here forced that layout inside
+    // the commit that put a new prompt on the pin.
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     if (box) ro.observe(box)
+    if (bylineRef.current) ro.observe(bylineRef.current)
     return () => ro.disconnect()
     // `promptKey` re-runs this for a new prompt identity whose text is unchanged:
     // the host has reset its resting height to the seed for that identity, and
     // nothing above resizes (same text, same box), so without the key the
     // observer never fires and the seed stays in place under this card.
-  }, [text, expanded, peek, folding, onCollapsedHeight, promptKey])
+  }, [text, expanded, peek, folding, onCollapsedHeight, promptKey, hasByline])
 
   // Whether the expanded paragraph has content below its visible edge. Re-read on
   // its own scroll (the reader moving through it), on a resize of the paragraph
@@ -637,7 +797,7 @@ export default function PinnedPrompt({
   // paint over that strip, so its controls would be clickable but invisible.
   const maskBottomPad = folding ? 0 : ROW_PAD_Y
   const maskBaseH = cardBoxH > 0
-    ? cardBoxH + ROW_PAD_Y + maskBottomPad
+    ? bylineH + cardBoxH + ROW_PAD_Y + maskBottomPad
     : (bannerH > 0 ? ROW_PAD_Y + maskBottomPad + bannerH : 0)
   const maskH = maskBaseH > 0 ? Math.max(0, maskBaseH - pushUp) : undefined
   // Clip the card's in-flow wrapper only while it is being pushed out: the clip is
@@ -650,7 +810,10 @@ export default function PinnedPrompt({
 
   return (
     <div
-      className="relative px-4 py-1 mx-auto w-full pointer-events-none flex items-start justify-end"
+      className={`relative pl-rail-offset-4 pr-rail-offset-4 py-1 mx-auto w-full pointer-events-none flex items-start ${other ? 'justify-start' : 'justify-end'}`}
+      // The whole band (card, mask fill, fade): what a browser takeover sets aside
+      // (`browserLiveClearance.holdPinnedPromptAside`).
+      data-pinned-prompt-band=""
       style={{
         maxWidth: 'var(--mc-content-width, 900px)',
         // The band NEVER translates and its top edge is the fold line, so its box
@@ -698,7 +861,7 @@ export default function PinnedPrompt({
           painting over the header; `visible` at rest so an expanded or peeked card
           is shown in full. `relative z-[1]` lifts the card above the mask fill. */}
       <div
-        className="relative z-[1] min-w-0 max-w-full flex justify-end"
+        className={`relative z-[1] min-w-0 max-w-full flex ${other ? 'justify-start' : 'justify-end'}`}
         style={{ overflow: cardClipped ? 'hidden' : 'visible' }}
       >
         <div
@@ -720,6 +883,18 @@ export default function PinnedPrompt({
           className="relative z-[1] pointer-events-auto max-w-full min-w-0"
           style={{ transform: `translateY(${-cardPushUp}px)`, willChange: 'transform' }}
         >
+          {/* Who sent it, above the box and inside the element the push moves,
+              so the name leaves with the card. A column of its own so the
+              byline's bottom margin is inside the measured height. The card is
+              as wide as the wider of the name and the box, capped at the band,
+              so a name longer than the band truncates (the byline's own
+              `truncate`) and the box under it keeps hugging its text (`w-fit`
+              on the box). */}
+          {hasByline && (
+            <div ref={bylineRef} data-testid="pinned-prompt-byline" className="flex flex-col items-start max-w-full min-w-0">
+              {byline}
+            </div>
+          )}
           <div
           ref={boxRef}
           // `items-stretch`, not `items-start`, and that is what makes `maxH` work
@@ -738,8 +913,23 @@ export default function PinnedPrompt({
           // more rows than the room allows) is cut at the box's edge instead of
           // painting on past it over the composer. The fold and the morph set the
           // same value inline for their duration and clear it back to this.
-          className="user-bubble flex items-stretch gap-2 overflow-hidden rounded-xl bg-card text-card-fg ring-1 ring-inset forced-colors:border ring-border shadow-sm px-4 py-2 text-sm"
-          style={maxH != null ? { maxHeight: maxH } : undefined}
+          //
+          // 'message-bubble' is a stable theming hook — see website/docs/theming-contract.md.
+          // It is the only bubble class a theme pack's overrides.css may target, so
+          // without it a pack rule on `.message-bubble.user-bubble` tints the bubble
+          // and leaves this stand-in on `bg-card` (#23789).
+          //
+          // Someone else's prompt takes that bubble's own classes instead
+          // (`user-bubble-other`, the stronger ring). It has no fill, like the
+          // bubble; the band's mask behind the card keeps the reply from showing
+          // through.
+          // It also sits under that person's name, which can be the wider of
+          // the two, so it hugs its own text (`w-fit`) up to the same cap.
+          // A held prompt takes the outline alone: no name sits above it.
+          className={`message-bubble user-bubble flex items-stretch gap-2 overflow-hidden rounded-xl ring-1 ring-inset forced-colors:border shadow-sm px-4 py-2 text-sm ${other ? 'user-bubble-other text-text ring-border-strong w-fit max-w-full' : held ? 'user-bubble-other text-text ring-border-strong' : 'bg-card text-card-fg ring-border'}`}
+          // The ceiling is measured from the card's top, and the byline has
+          // taken its height off the top of that room.
+          style={maxH != null ? { maxHeight: Math.max(0, maxH - bylineH) } : undefined}
         >
           <button
             type="button"
@@ -784,7 +974,7 @@ export default function PinnedPrompt({
               // nothing. A cut line with nothing to say "more" read as a rendering
               // defect, not a scroll region — the scrollbar is overlay-hidden on
               // macOS and absent from a headless capture.
-              className={`my-1 leading-6 min-h-0 ${folding
+              className={`my-0 leading-normal min-h-0 ${folding
                 ? 'whitespace-pre-wrap break-words overflow-hidden'
                 : expanded
                   ? `whitespace-pre-wrap break-words max-h-[40vh] overflow-y-auto${moreBelow ? ' pinned-scroll-more' : ''}`
@@ -862,6 +1052,7 @@ export default function PinnedPrompt({
               {expanded || folding ? fullText : text}
             </p>
           </button>
+          {spinner}
           {showChevron && (
             <button
               type="button"
@@ -870,9 +1061,10 @@ export default function PinnedPrompt({
               aria-label={expanded
                 ? i18nT('pages.chat.pinnedPrompt.collapse_pinned_prompt')
                 : i18nT('pages.chat.pinnedPrompt.expand_pinned_prompt')}
-              /* my-1 + one line box mirrors the paragraph's own metrics, so the
-                 icon centres on the first line and adds no height to the card. */
-              className="shrink-0 my-1 h-6 flex items-center bg-transparent border-none p-0 m-0 text-muted hover:text-text transition-colors cursor-pointer"
+              /* One line box (1.5em, the paragraph's `leading-normal`) mirrors the
+                 paragraph's own metrics, so the icon centres on the first line and
+                 adds no height to the card. */
+              className="shrink-0 h-[1.5em] flex items-center bg-transparent border-none p-0 m-0 text-muted hover:text-text transition-colors cursor-pointer"
             >
               <ChevronDown
                 size={16}

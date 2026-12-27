@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ChevronRight, AlertTriangle, ExternalLink } from 'lucide-react'
 import { Badge, SearchInput } from '../../components/ui'
 import Clickable from '../../components/Clickable'
 import ErrorNotice from '../../components/ErrorNotice'
-import type { PostureControl, PostureItem } from '../../api/client'
+import { queryOptions } from '@tanstack/react-query'
+import { api, type PostureControl, type PostureItem, type SecurityPostureData } from '../../api/client'
 
 import { i18nT } from '../../i18n/t'
 /* ── Expandable security-posture row ──
@@ -43,10 +45,96 @@ function isCodeLabel(label: string): boolean {
   return !label.includes(' ') || /[~/|*$\\]|^-|\.\w+$/.test(label)
 }
 
-function ItemRow({ item }: { item: PostureItem }) {
+/** "<count> <unit>" in the user's language, chosen by the control's stable `key`.
+ *
+ *  The server's `unit` is English (`security_posture_controls.py`), so the catalog
+ *  owns the translated, plural-aware wording for every shipped control. A key this
+ *  build does not know yet (a newer backend) falls back to the server's English
+ *  unit rather than dropping the count. Each key is spelled out in full so the
+ *  catalog's dead-key and key-reference checks can see it. */
+export function postureAmount(key: string, count: number, unit: string): string {
+  switch (key) {
+    case 'sensitive_paths': return i18nT('pages.settings.postureDisclosure.count_sensitive_paths', { count })
+    case 'write_protected_paths': return i18nT('pages.settings.postureDisclosure.count_write_protected_paths', { count })
+    case 'denied_commands': return i18nT('pages.settings.postureDisclosure.count_denied_commands', { count })
+    case 'suspicious_patterns': return i18nT('pages.settings.postureDisclosure.count_suspicious_patterns', { count })
+    case 'tool_schemas': return i18nT('pages.settings.postureDisclosure.count_tool_schemas', { count })
+    case 'redaction_paths': return i18nT('pages.settings.postureDisclosure.count_redaction_paths', { count })
+    case 'credential_families': return i18nT('pages.settings.postureDisclosure.count_credential_families', { count })
+    case 'exfil_heuristics': return i18nT('pages.settings.postureDisclosure.count_exfil_heuristics', { count })
+    case 'audit_surfaces': return i18nT('pages.settings.postureDisclosure.count_audit_surfaces', { count })
+    case 'token_auth': return i18nT('pages.settings.postureDisclosure.count_token_auth', { count })
+    default: return `${count} ${unit}`
+  }
+}
+
+/** The control's name in the user's language, chosen by its stable `key`; the
+ *  server's English `label` is the fallback for a key this build does not know. */
+export function postureLabel(key: string, label: string): string {
+  switch (key) {
+    case 'sensitive_paths': return i18nT('pages.settings.postureDisclosure.label_sensitive_paths')
+    case 'write_protected_paths': return i18nT('pages.settings.postureDisclosure.label_write_protected_paths')
+    case 'denied_commands': return i18nT('pages.settings.postureDisclosure.label_denied_commands')
+    case 'suspicious_patterns': return i18nT('pages.settings.postureDisclosure.label_suspicious_patterns')
+    case 'tool_schemas': return i18nT('pages.settings.postureDisclosure.label_tool_schemas')
+    case 'redaction_paths': return i18nT('pages.settings.postureDisclosure.label_redaction_paths')
+    case 'credential_families': return i18nT('pages.settings.postureDisclosure.label_credential_families')
+    case 'exfil_heuristics': return i18nT('pages.settings.postureDisclosure.label_exfil_heuristics')
+    case 'audit_surfaces': return i18nT('pages.settings.postureDisclosure.label_audit_surfaces')
+    case 'token_auth': return i18nT('pages.settings.postureDisclosure.label_token_auth')
+    default: return label
+  }
+}
+
+/** The posture read both SEL rows share. Nothing pushes when the security log stops
+ *  or resumes recording, so each section reads again when it opens and while open. */
+export const securityPostureQuery = queryOptions<SecurityPostureData>({
+  queryKey: ['security-posture'],
+  queryFn: () => api.securityPosture(),
+  staleTime: 0,
+  refetchInterval: 30_000,
+})
+
+/** The security log's state chip while it drops events, on both of its rows (here
+ *  and Defense-in-depth). The reason and its repair render beside it through
+ *  `RecordingProblemNotice`. */
+export function NotRecordingBadge() {
+  return (
+    <Badge variant="warn" className="shrink-0">
+      <AlertTriangle className="lucide-inline" /> {i18nT('pages.settings.postureDisclosure.not_recording')}
+    </Badge>
+  )
+}
+
+/** Why the security log drops events, in the gateway's words. askAgent on: both
+ *  hosts are read-only lists with nothing to lose. */
+export function RecordingProblemNotice({ problem }: { problem?: string }) {
+  return <ErrorNotice variant="inline" impact="partial" askAgent message={problem} />
+}
+
+export const POSTURE_LINK_CLS = 'inline-flex items-center gap-0.5 rounded text-[12px] text-accent hover:underline focus-ring'
+
+/** Link to the Security section that changes a control, for the controls that have
+ *  one. The posture and layer lists hold no switches, so a row says where its own are. */
+export function ControlSettingsLink({ controlKey }: { controlKey: string }) {
+  const target = controlKey === 'denied_commands'
+    ? { to: '/settings/security/rules?highlight=security.denied-commands', page: i18nT('pages.settings.securityPanel.denied_commands') }
+    : controlKey === 'redaction_paths'
+      ? { to: '/settings/security/redaction?highlight=security.redact-credentials', page: i18nT('pages.settings.securityPanel.redaction_section') }
+      : null
+  if (!target) return null
+  return (
+    <Link to={target.to} className={POSTURE_LINK_CLS}>
+      <span>{i18nT('hooks.frameLinkBridge.openNamedPage', { page: target.page })}</span>
+      <ChevronRight size={12} aria-hidden="true" className="shrink-0" />
+    </Link>
+  )
+}
+
+function ItemRow({ item, rowRef }: { item: PostureItem; rowRef?: React.Ref<HTMLDivElement> }) {
   const code = isCodeLabel(item.label)
   return (
-    <div className="py-1.5 pl-6 pr-1">
+    <div ref={rowRef} tabIndex={rowRef ? -1 : undefined} className="py-1.5 pl-6 pr-1 focus-ring-accent">
       <div
         className={
           code
@@ -82,6 +170,15 @@ export function PostureDisclosureRow({
   const [filter, setFilter] = useState('')
   // Which filter query the user asked to see in full (null = none).
   const [expandedFor, setExpandedFor] = useState<string | null>(null)
+  // Show more leaves the DOM once pressed, taking keyboard focus with it, so
+  // focus moves to the first row it revealed.
+  const firstRevealedRef = useRef<HTMLDivElement>(null)
+  const [revealPending, setRevealPending] = useState(false)
+  useEffect(() => {
+    if (!revealPending) return
+    setRevealPending(false)
+    firstRevealedRef.current?.focus()
+  }, [revealPending])
 
   const count = countOverride !== undefined ? countOverride : control.count
   // Keyed off the RESOLVED count, not `control.unavailable`: when a caller supplies
@@ -117,11 +214,20 @@ export function PostureDisclosureRow({
   // The badge carries the row's actual payload, so fold it into the accessible
   // name — an `aria-label` overrides name-from-content, and a keyboard user
   // hearing only "Show Output redaction details" would miss the count entirely.
-  const headerLabel = canExpand
-    ? `${open ? 'Hide' : 'Show'} ${control.label} details — ${
-        unresolved ? 'currently unavailable' : `${count} ${control.unit}`
-      }`
-    : undefined
+  const name = postureLabel(control.key, control.label)
+  const amount = unresolved ? null : postureAmount(control.key, count, control.unit)
+  const notRecording = !unresolved && !!control.recording_problem
+  const labelVars = {
+    label: name,
+    amount: notRecording
+      ? i18nT('pages.settings.postureDisclosure.not_recording')
+      : amount ?? i18nT('pages.settings.postureDisclosure.currently_unavailable'),
+  }
+  const headerLabel = !canExpand
+    ? undefined
+    : open
+      ? i18nT('pages.settings.postureDisclosure.hide_details', labelVars)
+      : i18nT('pages.settings.postureDisclosure.show_details', labelVars)
 
   const headerInner = (
     <>
@@ -139,7 +245,7 @@ export function PostureDisclosureRow({
         )}
         <span className="text-muted shrink-0 flex items-center">{icon}</span>
         <span className="text-[13px] font-semibold text-text group-hover:text-text-strong transition-colors truncate">
-          {control.label}
+          {name}
         </span>
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
@@ -150,8 +256,10 @@ export function PostureDisclosureRow({
              row's Clickable, so a hand-off button here would nest a button in a
              button and toggle the disclosure on click. */
           <Badge variant="warn"><AlertTriangle className="lucide-inline" /> {i18nT('pages.settings.postureDisclosure.unavailable')}</Badge>
+        ) : notRecording ? (
+          <NotRecordingBadge />
         ) : (
-          <Badge variant="ok" className="tabular-nums">{count} {control.unit}</Badge>
+          <Badge variant="ok" className="tabular-nums">{amount}</Badge>
         )}
       </div>
     </>
@@ -191,6 +299,11 @@ export function PostureDisclosureRow({
           />
         </div>
       )}
+      {notRecording && (
+        <div className="pb-2 pl-6">
+          <RecordingProblemNotice problem={control.recording_problem} />
+        </div>
+      )}
       <AnimatePresence initial={false}>
         {open && canExpand && (
           <motion.div
@@ -202,18 +315,23 @@ export function PostureDisclosureRow({
             style={{ overflow: 'hidden' }}
           >
             <div className="pb-2 pl-6">
-              {control.summary && (
+              {/* The notice above already gives the reason; the summary would repeat
+                  it, or still claim a verifiable chain. */}
+              {control.summary && !notRecording && (
                 <div className="text-[12px] text-muted leading-relaxed pr-2 pb-1.5">{control.summary}</div>
               )}
               {note && <div className="text-[12px] text-muted leading-relaxed pr-2 pb-1.5">{note}</div>}
+              <div className="pb-1.5 empty:hidden"><ControlSettingsLink controlKey={control.key} /></div>
 
               {control.items.length >= FILTER_THRESHOLD && (
                 <div className="pb-1.5 pr-2">
                   <SearchInput
                     value={filter}
                     onChange={e => setFilter(e.target.value)}
-                    placeholder={i18nT('pages.settings.postureDisclosure.filter_items', { n: control.items.length, unit: control.unit })}
-                    aria-label={i18nT('pages.settings.postureDisclosure.filter', { label: control.label })}
+                    placeholder={i18nT('pages.settings.postureDisclosure.filter_amount', {
+                      amount: postureAmount(control.key, control.items.length, control.unit),
+                    })}
+                    aria-label={i18nT('pages.settings.postureDisclosure.filter', { label: name })}
                   />
                 </div>
               )}
@@ -226,7 +344,9 @@ export function PostureDisclosureRow({
                       today, but a future duplicate must not trip React's
                       duplicate-key path — and the list is only ever re-rendered
                       wholesale (filter/expand), so index keys cost nothing. */}
-                  {visible.map((item, i) => <ItemRow key={`${control.key}-${i}`} item={item} />)}
+                  {visible.map((item, i) => (
+                    <ItemRow key={`${control.key}-${i}`} item={item} rowRef={showAll && i === INITIAL_VISIBLE ? firstRevealedRef : undefined} />
+                  ))}
                 </div>
               )}
 
@@ -234,9 +354,9 @@ export function PostureDisclosureRow({
                 <button
                   type="button"
                   className="text-[12px] text-accent hover:underline bg-transparent border-none cursor-pointer p-0 mt-1.5 ml-6"
-                  onClick={() => setExpandedFor(query)}
+                  onClick={() => { setExpandedFor(query); setRevealPending(true) }}
                 >
-                  {i18nT('pages.settings.postureDisclosure.show')} {hidden} {i18nT('pages.settings.postureDisclosure.more')}
+                  {i18nT('pages.settings.postureDisclosure.show_more_count', { count: hidden })}
                 </button>
               )}
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from chat_test_helpers import _make_state, await_successor, chat_done_frames, run_as_slot_task
 from dashboard_chat_helpers import _provider_mock
 
+from kiro_crew.dashboard.chat_utils_injected_rows import mark_signout_retained
 from kiro_crew.dashboard.recovery_replays import ReplayFamily
 from kiro_crew.testing.wait import await_until
 
@@ -264,6 +266,116 @@ class TestRunChatRefusalFallback:
         assert any("Response declined by the model." in m.get("content", "") for m in error_msgs)
         # No fallback ran, so the card must NOT claim one declined.
         assert not any("fallback model also declined" in m.get("content", "") for m in error_msgs)
+        # The Disabled discovery sentence is shown, and the same-model notice
+        # row is NOT (the fallback is unset, not equal).
+        assert any("available but switched off" in m.get("content", "") for m in error_msgs)
+        assert not any(
+            (m.get("meta") or {}).get("notice") == "refusal_fallback_same_model"
+            for m in slot.messages
+        )
+
+    @pytest.mark.asyncio
+    async def test_same_model_fallback_posts_notice_token_and_never_swaps(
+        self, tmp_path, monkeypatch
+    ):
+        """A fallback equal to the refusing model disables the retry. The swap
+        is skipped (candidate == refusing model) and a SEPARATE notice row
+        carries the refusal_fallback_same_model gateway-notice token so the
+        dashboard localizes the explanation — the card itself is not tokenized,
+        and the Disabled sentence (which reads as 'no fallback set') is absent."""
+        # The refusing client serves 'fable-5'; set the fallback to the SAME id.
+        monkeypatch.setattr(
+            "kiro_crew.dashboard.chat_runner._configured_refusal_fallback",
+            lambda: "fable-5",
+        )
+        state = self._make_state_for_run_chat(tmp_path, monkeypatch)
+        slot = state.get_or_create_slot("s1")
+        client = self._make_refusing_client(self._refusal_events(category="CYBER"))
+        state.sessions.get_or_create = AsyncMock(return_value=(client, True, False))
+
+        from kiro_crew.dashboard.chat import _run_chat
+
+        await _run_chat(state, slot, "hello")
+
+        # No swap: retrying the same model hits the same filter.
+        client.set_model.assert_not_awaited()
+        assert not slot._queue
+        # The terminal card still renders.
+        assert any(
+            m.get("role") == "error" and "Response declined by the model." in m.get("content", "")
+            for m in slot.messages
+        )
+        # A SEPARATE notice row carries the token; its English fallback content
+        # is the same-model sentence.
+        notices = [
+            m
+            for m in slot.messages
+            if m.get("role") == "notice"
+            and (m.get("meta") or {}).get("notice") == "refusal_fallback_same_model"
+        ]
+        assert len(notices) == 1, f"expected one same-model notice row, got {slot.messages}"
+        assert "agent.refusal_fallback_model" in notices[0]["content"]
+        assert "Pick a different model" in notices[0]["content"]
+        # The Disabled discovery sentence must NOT appear — a fallback IS set.
+        assert not any(
+            "available but switched off" in m.get("content", "")
+            for m in slot.messages
+            if m.get("role") == "error"
+        )
+
+    @pytest.mark.asyncio
+    async def test_same_model_notice_is_gated_to_attended_turns(self, tmp_path, monkeypatch):
+        """An unattended turn (cron/autonudge/sub-agent) never retries, so the
+        same-model notice — which tells the operator to pick a different
+        fallback to enable the retry — must NOT appear on it, even when the
+        fallback equals the refusing model. The gate matches the retry's own
+        eligibility (actor user, top-level prompt)."""
+        monkeypatch.setattr(
+            "kiro_crew.dashboard.chat_runner._configured_refusal_fallback",
+            lambda: "fable-5",  # same as the refusing client's served model
+        )
+        state = self._make_state_for_run_chat(tmp_path, monkeypatch)
+        slot = state.get_or_create_slot("s1")
+        client = self._make_refusing_client(self._refusal_events(category="CYBER"))
+        state.sessions.get_or_create = AsyncMock(return_value=(client, True, False))
+
+        from kiro_crew.dashboard.chat import _run_chat
+
+        await _run_chat(state, slot, "nightly scan wake", _turn_actor="subagent")
+
+        # The terminal refusal card still renders, but no same-model notice.
+        assert any(
+            m.get("role") == "error" and "Response declined by the model." in m.get("content", "")
+            for m in slot.messages
+        )
+        assert not any(
+            (m.get("meta") or {}).get("notice") == "refusal_fallback_same_model"
+            for m in slot.messages
+        )
+
+    @pytest.mark.asyncio
+    async def test_successful_swap_posts_no_same_model_notice(self, tmp_path, monkeypatch):
+        """A fallback that DIFFERS from the refusing model retries: the retry
+        notice renders and the same-model notice token is never posted (the
+        candidate is not equal to the refusing model)."""
+        monkeypatch.setattr(
+            "kiro_crew.dashboard.chat_runner._configured_refusal_fallback",
+            lambda: "opus-test",
+        )
+        state = self._make_state_for_run_chat(tmp_path, monkeypatch)
+        slot = state.get_or_create_slot("s1")
+        client = self._make_refusing_client(self._refusal_events(category="CYBER"))
+        state.sessions.get_or_create = AsyncMock(return_value=(client, True, False))
+
+        from kiro_crew.dashboard.chat import _run_chat
+
+        await _run_chat(state, slot, "hello")
+
+        client.set_model.assert_awaited_once_with("opus-test")
+        assert not any(
+            (m.get("meta") or {}).get("notice") == "refusal_fallback_same_model"
+            for m in slot.messages
+        )
 
     @pytest.mark.asyncio
     async def test_auto_uses_provider_recommended_model(self, tmp_path, monkeypatch):
@@ -485,15 +597,164 @@ class TestRunChatRefusalFallback:
         ]
 
 
+class TestDeclineLogFields:
+    """Every content-filter decline WARNING ends with the same fields: the model
+    that declined, the turn's origin, whether it is a queued recovery, the
+    prompt's length and the context fill when the provider reports one. It never
+    carries the prompt text."""
+
+    _PROMPT = "summarise the quarterly numbers for the board"
+
+    @staticmethod
+    def _decline_lines(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kiro_crew.dashboard.chat_runner"
+            and r.getMessage().startswith("Model refusal for slot")
+        ]
+
+    async def _run_declined(
+        self,
+        tmp_path,
+        monkeypatch,
+        caplog,
+        events,
+        *,
+        fallback,
+        context,
+        fallback_window=0,
+        unknown=False,
+    ):
+        monkeypatch.setattr(
+            "kiro_crew.dashboard.chat_runner._configured_refusal_fallback", lambda: fallback
+        )
+        state = TestRunChatRefusalFallback._make_state_for_run_chat(tmp_path, monkeypatch)
+        slot = state.get_or_create_slot("s1")
+        prompts: list[str] = []
+        client = TestRunChatRefusalFallback._make_refusing_client(events, prompts)
+        client.context_used_tokens = MagicMock(return_value=context[0])
+        client.context_window_tokens = MagicMock(return_value=context[1])
+        client.context_usage_unknown = MagicMock(return_value=unknown)
+        if fallback_window:
+            _apply = client.set_model.side_effect
+
+            def _swap(mid: str) -> None:
+                _apply(mid)
+                client.context_window_tokens.return_value = fallback_window
+
+            client.set_model.side_effect = _swap
+        state.sessions.get_or_create = AsyncMock(return_value=(client, True, False))
+
+        from kiro_crew.dashboard.chat import _run_chat
+
+        with caplog.at_level(logging.WARNING, logger="kiro_crew.dashboard.chat_runner"):
+            await _run_chat(state, slot, self._PROMPT)
+            if slot.task is not None:
+                await slot.task
+        return self._decline_lines(caplog), prompts
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_explanation_decline_names_model_origin_size_and_context(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from kiro_crew.acp.types import STOP_REASON_REFUSAL, RefusalInfo
+        from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_TEXT_CHUNK, LLMEvent
+
+        events = [
+            LLMEvent(kind=EVENT_TEXT_CHUNK, text="I can't help with that request."),
+            LLMEvent(
+                kind=EVENT_COMPLETE,
+                stop_reason=STOP_REASON_REFUSAL,
+                refusal=RefusalInfo(category="CYBER"),
+            ),
+        ]
+        lines, prompts = await self._run_declined(
+            tmp_path, monkeypatch, caplog, events, fallback="", context=(1200, 200000)
+        )
+
+        assert len(lines) == 1, lines
+        assert "after streamed explanation" in lines[0]
+        assert lines[0].endswith(
+            f"not retrying model='fable-5' origin=user recovery=False "
+            f"prompt_chars={len(prompts[0])} context=1200/200000"
+        )
+        assert self._PROMPT not in lines[0]
+
+    @pytest.mark.asyncio
+    async def test_a_text_less_decline_leaves_out_an_unreported_context(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        events = TestRunChatRefusalFallback._refusal_events(category="CYBER")
+        lines, prompts = await self._run_declined(
+            tmp_path, monkeypatch, caplog, events, fallback="", context=(0, 0)
+        )
+
+        assert len(lines) == 1, lines
+        assert lines[0].endswith(
+            f"visible_output=False] model='fable-5' origin=user recovery=False "
+            f"prompt_chars={len(prompts[0])}"
+        )
+        assert "context=" not in lines[0]
+        assert self._PROMPT not in lines[0]
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_retry_names_the_model_that_declined_not_the_fallback(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        events = TestRunChatRefusalFallback._refusal_events(category="CYBER")
+        lines, prompts = await self._run_declined(
+            tmp_path,
+            monkeypatch,
+            caplog,
+            events,
+            fallback="opus-test",
+            context=(900, 100000),
+            fallback_window=250000,
+        )
+
+        # The primary's decline is retried on the fallback; the fallback declines too,
+        # on the queued recovery turn. The retry line carries the context read before
+        # the swap, not the fallback's window.
+        assert len(lines) == 2, lines
+        assert lines[0].endswith(
+            f"retrying once on refusal fallback 'opus-test' (tool_calls=0) model='fable-5' "
+            f"origin=user recovery=False prompt_chars={len(prompts[0])} context=900/100000"
+        )
+        assert "model='opus-test' origin=user recovery=True" in lines[1]
+        assert not any(self._PROMPT in line for line in lines)
+
+    @pytest.mark.asyncio
+    async def test_a_decline_right_after_a_compaction_leaves_out_the_unmeasured_context(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # After a compaction the provider keeps the window, sets the used count to
+        # 0 and marks the reading unknown until fresh usage arrives. A decline then
+        # must not log ``context=0/<window>``, which reads as an empty context.
+        events = TestRunChatRefusalFallback._refusal_events(category="CYBER")
+        lines, prompts = await self._run_declined(
+            tmp_path,
+            monkeypatch,
+            caplog,
+            events,
+            fallback="opus-test",
+            context=(0, 200000),
+            unknown=True,
+        )
+
+        assert len(lines) == 2, lines
+        assert lines[0].endswith(
+            f"retrying once on refusal fallback 'opus-test' (tool_calls=0) model='fable-5' "
+            f"origin=user recovery=False prompt_chars={len(prompts[0])}"
+        )
+        assert not any("context=" in line for line in lines), lines
+
+
 class TestRunChatEarlyExitHandOff:
     """Every ``_run_chat`` exit runs the turn's tail exactly once.
 
-    A local slash command answers without a provider and returns before the
-    turn's ``finally``. The exit guard runs the tail for it, so a message queued
-    behind the command runs next, the cycle sends exactly one terminal
-    chat_done, and the slot's task is released -- and the tail takes its policy
-    from what the turn and the slot recorded, never from where the turn
-    stopped."""
+    A local slash command returns before the turn's ``finally``, so the exit guard runs
+    the tail: queued messages run, one chat_done is sent, the slot's task is released."""
 
     _make_state_for_run_chat = staticmethod(TestRunChatModelRefusal._make_state_for_run_chat)
 
@@ -596,6 +857,7 @@ class TestRunChatEarlyExitHandOff:
         state, slot, prompts = self._setup(tmp_path, monkeypatch)
         slot._last_turn_auth_required = True
         slot.queue_insert(0, "held until login", kind="")
+        mark_signout_retained(slot)
 
         await self._run(state, slot, command)
 
@@ -630,13 +892,15 @@ class TestRunChatEarlyExitHandOff:
     async def test_a_refused_command_leaves_a_deferred_reset_armed(self, tmp_path, monkeypatch):
         """A turn that acquired no session consumes no deferred reset: a refused
         ``/compact`` or ``/quit`` behaves as if the turn never started."""
-        state, slot, _prompts = self._setup(tmp_path, monkeypatch)
+        state, slot, prompts = self._setup(tmp_path, monkeypatch)
         consume = AsyncMock(return_value=False)
         monkeypatch.setattr("kiro_crew.dashboard.chat_runner._consume_pending_reset", consume)
 
         await self._run(state, slot, "/quit")
 
         consume.assert_not_awaited()
+        assert prompts == []
+        assert slot.task is None
 
     @pytest.mark.asyncio
     async def test_a_setup_error_holds_the_queue(self, tmp_path, monkeypatch):
@@ -792,18 +1056,21 @@ class TestRunChatEarlyExitHandOff:
         holds the slot, so a send arriving in that read sees a busy slot and
         queues -- no reservation can take the floor either -- and the cycle
         hands it the floor instead of ending: one terminal chat_done, after the
-        message it ran."""
-        from kiro_crew.apps.builtins.spec_builder.backend.runtime import _reserve_slot_turn
+        message it ran. A reservation is any starter that takes the floor only
+        from a slot that is not ``running``, as an app's turn reservation does."""
         from kiro_crew.dashboard import chat_runner
 
         state, slot, prompts = self._setup(tmp_path, monkeypatch)
         real_payload = chat_runner.chat_done_payload
         reservations: list = []
 
+        def _reserve(the_slot):
+            return None if the_slot.running else "took the floor"
+
         async def _payload(the_state, the_slot, **kw):
             if not reservations:
                 assert the_slot.turn_running, "the floor was released before the read"
-                reservations.append(_reserve_slot_turn(the_state, the_slot))
+                reservations.append(_reserve(the_slot))
                 the_slot.queue_insert(0, "sent during the read", kind="")
             return await real_payload(the_state, the_slot, **kw)
 
@@ -845,6 +1112,8 @@ class TestRunChatEarlyExitHandOff:
             self._fail_first_setup(monkeypatch)
             message = "first"
         slot.queue_insert(0, "held entry", kind="")
+        if hold == "sign-in":
+            mark_signout_retained(slot)
         real_payload = chat_runner.chat_done_payload
         sent: list[str] = []
 
@@ -962,8 +1231,11 @@ class TestRunChatEarlyExitHandOff:
                     ),
                     what="the error blocking response finishing",
                 )
-                assert response.status == 500
-                assert json.loads(response.text)["error"]["type"] == "server_error"
+                assert response.status == 502
+                error = json.loads(response.text)["error"]
+                assert error["type"] == "server_error"
+                assert error["code"] == "turn_failed"
+                assert "failed before it started" in error["message"]
         with pytest.raises(RuntimeError, match="setup broke"):
             await task
         assert prompts == []

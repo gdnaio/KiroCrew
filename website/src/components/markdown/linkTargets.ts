@@ -1,8 +1,10 @@
 import { useContext, useEffect, useState } from 'react'
 import type { Element as HastElement } from 'hast'
 import { safeHttpUrl } from '../../lib/safeUrl'
-import { classifyShortName, sessionKeyFrom } from '../../utils/sessionKeys'
+import { classifyShortName, rosterKeyFrom, sessionKeyFrom } from '../../utils/sessionKeys'
+import { sessionDisplayTitle } from '../../utils/sessionDisplayTitle'
 import { ClosedSessionCtx, LinkUnfurlCtx, type SessionActions, type SidebarFolderActions } from './contexts'
+import { registerModuleStateReset } from '../../lib/moduleStateReset'
 
 /**
  * Where a rendered link or chip points: an in-app artifact route, whether an
@@ -50,6 +52,25 @@ export function unfurlableHref(href: string | null | undefined): string | null {
   return href
 }
 
+/** A link's own text when the author named it, or undefined when the text is
+ *  empty or just the URL again (a bare or autolinked address), which the unfurl
+ *  title may replace. */
+export function authoredLinkLabel(text: string | undefined, href: string): string | undefined {
+  const label = text?.trim()
+  if (!label) return undefined
+  const protocol = /^http:/i.test(href) ? 'http:' : 'https:'
+  const bare = (s: string): string | null => {
+    try {
+      const url = new URL(/^https?:\/\//i.test(s) ? s : `${protocol}//${s}`)
+      return `${url.host}${url.pathname.replace(/\/$/, '')}${url.search}${url.hash}`
+    } catch {
+      return null
+    }
+  }
+  const own = bare(label)
+  return own !== null && own === bare(href) ? undefined : label
+}
+
 /** Resolve the unfurl target for an href under the current gate. A hook (reads
  *  context), so it is called unconditionally by both link components. */
 export function useUnfurlHref(href: string | null | undefined): string | null {
@@ -64,8 +85,8 @@ export function useUnfurlHref(href: string | null | undefined): string | null {
  * Whitespace-only text siblings are ignored (remark leaves a trailing newline
  * text node on `<p><a>…</a></p>`), but any real text, or a second element,
  * disqualifies the paragraph — that link is inline prose and gets a chip.
- * `text` is the anchor's own visible text, used only as the probe argument for a
- * `LinkOverrideCtx` provider.
+ * `text` is the anchor's visible text, formatting included: the probe argument
+ * for a `LinkOverrideCtx` provider and the card's authored label.
  */
 export function soleLinkInParagraph(node?: HastElement): { href: string; text: string } | null {
   if (!node?.children) return null
@@ -80,10 +101,14 @@ export function soleLinkInParagraph(node?: HastElement): { href: string; text: s
   }
   const href = anchor?.properties?.href
   if (!anchor || typeof href !== 'string') return null
-  const text = anchor.children
-    .map((c) => (c.type === 'text' ? c.value : ''))
+  return { href, text: hastText(anchor) }
+}
+
+/** The plain text of a hast subtree, including text inside formatting. */
+function hastText(node: HastElement): string {
+  return node.children
+    .map((c) => (c.type === 'text' ? c.value : c.type === 'element' ? hastText(c) : ''))
     .join('')
-  return { href, text }
 }
 
 /**
@@ -147,8 +172,9 @@ export function classifySessionLink(raw: string, actions: SessionActions): Sessi
   const roster = actions.sessions
   // A full key names its generation exactly, independent of any write time. A
   // short name goes through the roster ONCE, and its outcome also says WHY it did
-  // not resolve — the distinction a "not open" tooltip needs.
-  const fullKey = sessionKeyFrom(raw)
+  // not resolve — the distinction a "not open" tooltip needs. A key of another
+  // shape (a cron-born, title-derived one) counts only as an exact roster key.
+  const fullKey = sessionKeyFrom(raw) ?? rosterKeyFrom(raw, roster)
   const short = fullKey ? null : classifyShortName(raw, roster.keys(), actions.writtenAtEpoch)
   const key = fullKey ?? (short!.kind === 'resolved' ? short!.key : null)
   if (key) {
@@ -163,7 +189,11 @@ export function classifySessionLink(raw: string, actions: SessionActions): Sessi
   return short!.kind === 'no-match' ? { kind: 'not-open' } : { kind: 'unresolved' }
 }
 
+/** A probed row as the gateway has it: `title` is raw, '' when untitled. */
 type ClosedRow = { key: string; title: string }
+/** The row under the name the reader sees, worked out at render or click, so
+ *  a language switch re-localizes "Untitled session"; the cache stays raw. */
+const namedRow = (row: ClosedRow): ClosedRow => ({ key: row.key, title: sessionDisplayTitle(row) })
 /** A probe's answer: the row, a definite "no such session", or a failed request. */
 type ClosedAnswer = ClosedRow | null | 'failed'
 
@@ -203,6 +233,7 @@ export function resetClosedSessionProbes(): void {
   closedAnswers.clear()
   closedListeners.clear()
 }
+registerModuleStateReset(resetClosedSessionProbes)
 
 /**
  * Set on a closed-session target whose check failed (the background probe, or
@@ -220,8 +251,9 @@ export type ClosedSessionFailure = {
 
 export type SessionChipTarget = {
   key: string
-  /** The session as the reader should see it named: its title when a probe has
-   *  one, else the caller's visible label for it, else the raw key. */
+  /** The session as the reader should see it named: a probed row's title
+   *  ("Untitled session" when it has none), else the caller's visible label
+   *  for it, else the raw key. */
   title: string
   open: (key: string) => void
   /** Present only while the closed session's check is failing. */
@@ -305,14 +337,22 @@ export function useSessionChip(raw: string | null, actions: SessionActions, labe
         settle('failed')
         setNotice({ for: key, busy: false })
       } else {
+        // Opened, or `superseded`: the reader moved on to a later pick, so
+        // there is nothing to report at this chip.
         setNotice(null)
       }
     })
   }
-  if (value !== 'failed') return { key, title: value.title, open: () => openRow(value) }
-  // Named for the reader: the title a probe found (a click-time check can fail
+  // `open` gets the reader's name only for its "was deleted" notice; the page
+  // resumes from the row it fetches again, never from this name.
+  if (value !== 'failed') {
+    const named = namedRow(value)
+    return { key, title: named.title, open: () => openRow(named) }
+  }
+  // Named for the reader: the row a probe found (a click-time check can fail
   // after the background probe answered), else the visible label, else the key.
-  const title = closedAnswers.get(key)?.title ?? (label?.trim() || key)
+  const cached = closedAnswers.get(key)
+  const title = cached ? sessionDisplayTitle(cached) : (label?.trim() || key)
   const shown = notice?.for === key
   const failure: ClosedSessionFailure = {
     shown,
@@ -328,7 +368,7 @@ export function useSessionChip(raw: string | null, actions: SessionActions, labe
         // Dropping here silently would leave Try again answered by nothing.
         if (next === null) { openRow({ key, title }); return }
         settle(next)
-        openRow(next)
+        openRow(namedRow(next))
       })
     },
   }

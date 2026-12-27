@@ -6,22 +6,20 @@
  * rejection's untranslated `deadline exceeded` in every locale, trading a spinner for a
  * worse bug -- which is why the git panel and the knowledge search stay unbounded.
  *
- * Scope is stated as the CONSTANT set, not as a share of the client's `fetch('/api/...`
- * sites: that ratio was the argument for a general bound, but any unrelated edit to the API
- * client moves it, so it cannot be a rule. Scope is the four constants below, each carrying
- * its own rationale; an interim per-endpoint bound is a legal addition while the transport
- * default is pending. The general bound belongs
- * in the shared transport and cannot be blanket -- the long-poll endpoints and the streaming
- * reader must opt out -- and when it lands these constants are RETIRED. Retirement tracked in
- * #11420. The replacement MUST
- * keep rejecting with a `TimeoutError`-named `Error`: `isDeadlineError` and `searchErrorCause`
- * key on that name, so a transport that rejects any other shape silently degrades every
- * cause-keyed notice added here back to the generic "failed" copy.
+ * So a bound is opted into per read, never a transport default: a default would reach the
+ * consumers that render the raw message, and the long-poll endpoints and the streaming reader
+ * must stay unbounded. A read opts in through `withDeadline` or the transport's
+ * `withJournaledDeadline` (which also journals the expiry), with its budget justified where it
+ * is declared; the file reads' budgets are in `api/client/files.ts`. Every bound MUST reject
+ * with a `TimeoutError`-named `Error`: `isDeadlineError` and `searchErrorCause` key on that
+ * name, so any other shape degrades every cause-keyed notice to the generic "failed" copy.
  *
  * RETRY is not uniform and that is deliberate: a listing takes one bounded attempt, since a retry
  * re-enters the bound and doubles it, while the @-menu search alone keeps the shared throttle
  * ladder so a 429 recovers instead of reading as an absence of matches.
  */
+
+import { ApiError } from '../api/apiError'
 
 /** An `Error` and not a `DOMException`, which the abort reason would otherwise be:
  *  the i18n gate exempts `Error` as a diagnostic callee, `DOMException` it reports. */
@@ -29,6 +27,14 @@ function timeoutReason(): Error {
   const e = new Error('deadline exceeded')
   e.name = 'TimeoutError'
   return e
+}
+
+/** What a bound may keep of the attempt's own rejection. */
+export interface DeadlineOptions {
+  /** A non-2xx the server already answered stays that refusal (an `ApiError`) when
+   *  the deadline cuts only its body: the status is the verdict, the body its
+   *  explanation. Off by default, where a caller names the timeout's own cause. */
+  keepRefusal?: boolean
 }
 
 /** Run `attempt` under a deadline, rejecting with TimeoutError if it has not
@@ -42,9 +48,20 @@ export function withDeadline<T>(
   ms: number,
   outer: AbortSignal | undefined,
   attempt: (signal: AbortSignal) => Promise<T>,
+  { keepRefusal = false }: DeadlineOptions = {},
 ): Promise<T> {
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(timeoutReason()), ms)
+  // Set when the deadline fires. The rejection is decided by this, not by the
+  // error the attempt throws: a browser aborting a body read that has started
+  // rejects with a plain AbortError and drops the reason, which a caller would
+  // read as a cancellation.
+  let expired: Error | null = null
+  const timer = setTimeout(() => {
+    // A request the caller already cancelled stays a cancellation.
+    if (ac.signal.aborted) return
+    expired = timeoutReason()
+    ac.abort(expired)
+  }, ms)
   const relay = () => ac.abort(outer?.reason)
   // A listener added to an already-aborted signal never fires, so we would
   // otherwise sit out the full deadline on an abandoned request.
@@ -56,9 +73,12 @@ export function withDeadline<T>(
     outer?.removeEventListener('abort', relay)
   }
   try {
-    return attempt(ac.signal).finally(release)
+    return attempt(ac.signal).then(
+      (value) => { release(); return value },
+      (e: unknown) => { release(); throw expired && !(keepRefusal && e instanceof ApiError) ? expired : e },
+    )
   } catch (e) {
-    release()   // a synchronous throw never reaches the `finally` above
+    release()   // a synchronous throw never reaches the handlers above
     throw e
   }
 }

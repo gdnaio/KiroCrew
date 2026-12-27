@@ -14,8 +14,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
+from kiro_crew.crew_log import emit as crew_log_emit
 from kiro_crew.crew_log import projection
 from kiro_crew.dashboard.handlers import work_ledger as routes
+from kiro_crew.testing.wait import default_timeout
 
 CONDUCTOR = "chat-9-conductor"
 WORKER = "chat-9-worker"
@@ -35,24 +37,29 @@ _SLOTS: dict[str, _Slot] = {}
 
 
 @pytest.fixture(autouse=True)
-# nosemgrep: kirocrew.test-autouse-shared-monkeypatch -- the autouse pin of test_work_ledger_projection.py and the modules split out of it, moved verbatim; none of them calls monkeypatch.undo()
-def _isolated(tmp_path, monkeypatch):
+def _isolated(tmp_path, _floor_monkeypatch):
     """An isolated data home and an open route; the gate itself stays live."""
-    monkeypatch.setenv("KIROCREW_HOME", str(tmp_path / "home"))
+    _floor_monkeypatch.setenv("KIROCREW_HOME", str(tmp_path / "home"))
     _SLOTS.clear()
     # Each test runs on its own event loop and an ``asyncio.Lock`` binds to the
     # loop it is first contended on, so a lock left from one test would fail the
     # next test's contended wait with "bound to a different event loop".
     routes._BOARD_LOCKS._locks.clear()
+    # The emitter caches an open handle per session id for the process, and a handle
+    # writes the file it was opened on. A test reusing an earlier test's unit id would
+    # otherwise append into that test's data home, which pytest has already deleted.
+    crew_log_emit.reset_caches()
 
     async def _recognized(*a: Any, **k: Any) -> None:
         return None
 
-    monkeypatch.setattr(routes, "_recognize_session", _recognized)
-    monkeypatch.setattr(routes, "_is_restricted_session", lambda *a: False)
-    monkeypatch.setattr(routes, "reaches_a_channel", lambda state, sk: False)
+    _floor_monkeypatch.setattr(routes, "_recognize_session", _recognized)
+    _floor_monkeypatch.setattr(routes, "_is_restricted_session", lambda *a: False)
+    _floor_monkeypatch.setattr(routes, "reaches_a_channel", lambda state, sk: False)
     yield
     _SLOTS.clear()
+    crew_log_emit.drain_for_shutdown(timeout=default_timeout())
+    crew_log_emit.reset_caches()
 
 
 @pytest.fixture
@@ -200,7 +207,9 @@ def _real_units(monkeypatch, *, worker_lands: bool = True) -> None:
     CrewLog.create(lg.KIND_SESSION, "u-worker", owner="raymond", agent="kirocrew", slot=WORKER)
 
     def _append(unit: str, data: dict[str, Any]) -> bool:
-        if unit == "u-worker" and not worker_lands:
+        # ``worker_lands=False`` is a worker's report whose record does not land: the
+        # board's copy in the conductor's unit (the one the fold reads) is refused.
+        if data.get("actor") == "worker" and not worker_lands:
             return False
         projection.open_session_log(unit).append("work/recorded", data, src="gateway")
         return True

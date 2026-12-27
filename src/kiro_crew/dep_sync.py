@@ -74,9 +74,7 @@ reachable.
 
 from __future__ import annotations
 
-import asyncio
 import configparser
-import functools
 import os
 import re
 import shlex
@@ -273,7 +271,7 @@ def rejected_specs(specs: list[str]) -> list[str]:
     bad: list[str] = []
     for spec in specs:
         head = _NAME_END.split(spec.strip(), 1)[0].strip()
-        if not _PLAIN_NAME.match(head):
+        if not _PLAIN_NAME.fullmatch(head):
             bad.append(f"{spec!r} is not a plain requirement name")
         elif head.lower().endswith(_ARCHIVE_SUFFIXES):
             # A bare `foo.whl` is a legal NAME by character set, but pip resolves it
@@ -786,7 +784,8 @@ def venv_not_mapped_to(origin: str | None, repo: Path) -> str | None:
         )
     mapped = os.path.normcase(str(Path(origin).resolve()))
     root = os.path.normcase(str(Path(repo).resolve()))
-    if mapped != root and not mapped.startswith(root + os.sep):
+    # A drive or filesystem root (``C:\``, ``/``) already ends in a separator.
+    if mapped != root and not mapped.startswith(root.rstrip(os.sep) + os.sep):
         return (
             f"the target venv imports this project from {Path(origin).resolve()}, "
             f"which is outside {Path(repo).resolve()}, so a dependency install "
@@ -990,6 +989,26 @@ def _refuse(
     return REFUSED
 
 
+def _floor_refusal_remedy(spec: str, target_py: Path, repo: Path) -> str:
+    """The remedy for a venv whose interpreter is below *spec*: a new venv, then the reinstall.
+
+    A reinstall into the same venv is no remedy, since pip refuses it with
+    ``Requires-Python`` for the reason the refusal names. uv is handed the
+    declared spec itself, so a patch-level, exact or exclusive floor picks an
+    interpreter pip then accepts. The gateway is stopped first: it may run from
+    that venv, and on Windows a running one holds the console script. Each
+    argument is quoted for the shell the person pastes into: POSIX quoting off
+    Windows, and cmd's double quotes on it, which ``_refuse`` also uses.
+    """
+    interpreter = Path(os.path.abspath(target_py))
+    quote = (lambda s: f'"{s}"') if sys.platform == "win32" else shlex.quote
+    return (
+        "Stop the gateway and rebuild that venv on a supported interpreter "
+        f"(e.g. `uv venv --python {quote(spec)} --seed {quote(str(interpreter.parent.parent))}` "
+        f"then `{quote(str(interpreter))} -m pip install -e {quote(str(repo))}`)."
+    )
+
+
 def sync(
     repo: Path, target_py: Path, emit: Emit = _print_emit, timeout: float | None = None
 ) -> int:
@@ -1052,6 +1071,7 @@ def sync(
                 "cannot be imported.",
                 target_py,
                 repo,
+                remedy=_floor_refusal_remedy(floor_spec, target_py, repo),
             )
 
     if not specs:
@@ -1099,10 +1119,14 @@ def sync(
             # killed mid-install may well have installed some of the set. A killed
             # install is rerunnable and a partial set is this module's already
             # accepted exposure; an unbounded one hangs the caller instead.
+            # The remedy is the reinstall, so it says to stop the gateway first, as
+            # `_refuse` does: `sync_or_reinstall` runs this branch while a process
+            # holds the console script, and a reinstall run then deletes the
+            # editable .pth before it fails on that script.
             emit(
                 f"dep-sync: installing the declared requirements exceeded "
                 f"{timeout}s and was stopped, so the set may be partially "
-                f"installed. Finish the sync from a terminal: "
+                f"installed. Stop the gateway and finish the sync from a terminal: "
                 f'"{target_py}" -m pip install -e "{repo}"',
                 True,
             )
@@ -1267,6 +1291,7 @@ def sync_or_reinstall(
                 "so pip will refuse to install it.",
                 target_py,
                 repo,
+                remedy=_floor_refusal_remedy(floor_spec, target_py, repo),
             )
 
     # `-e <repo>` rather than `-e .` with a cwd: the target is explicit in the argv
@@ -1328,42 +1353,6 @@ def _cancelled(cancel: threading.Event | None, emit: Emit) -> bool:
         return False
     emit("dep-sync: the install was cancelled before pip started; nothing was changed", True)
     return True
-
-
-async def sync_or_reinstall_supervised(
-    executor: Any,
-    repo: Path,
-    target_py: Path,
-    emit: Emit,
-    *,
-    timeout: float | None,
-) -> int:
-    """:func:`sync_or_reinstall` on *executor*, with a cancel that reaches it.
-
-    For the update routes, which move the checkout and then reinstall into the
-    venv of the running gateway. A cancelled await cannot stop an executor
-    thread, so cancelling the awaiting task (a gateway shutdown does) also sets
-    the install's cancel event: an install still queued, or cancelled before
-    :func:`sync_or_reinstall`'s last check ahead of pip, then never starts pip.
-    The dependency-only branch runs a few more probes inside :func:`sync` after
-    that check, and a cancel landing there still starts its pip. A pip already
-    running is left to finish (see
-    :func:`sync_or_reinstall`), and the cancel propagates at once rather than
-    spend the shutdown's budget waiting for it.
-    """
-    stop = threading.Event()
-    install = functools.partial(
-        sync_or_reinstall, repo, target_py, emit, timeout=timeout, cancel=stop
-    )
-
-    # A job still queued when the cancel lands is cancelled by ``run_in_executor``
-    # itself; the event reaches one already running.
-    fut = asyncio.get_running_loop().run_in_executor(executor, install)
-    try:
-        return int(await fut)
-    except asyncio.CancelledError:
-        stop.set()
-        raise
 
 
 def main(argv: list[str] | None = None) -> int:

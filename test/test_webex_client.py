@@ -11,6 +11,7 @@ from typing import Any
 
 import aiohttp
 import pytest
+from stray_line_helpers import too_deep_to_decode
 
 from kiro_crew.messaging.split import chunk_utf8_bytes
 from kiro_crew.webex import client as webex_client
@@ -599,9 +600,27 @@ class TestRedeliveryHandling:
             async def send_json(self, payload: dict) -> None:
                 raise ConnectionResetError("closed")
 
+        class _KeptTasks(set):
+            """The client's task set, also keeping every task it was given."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.every: list[asyncio.Task] = []
+
+            def add(self, task: asyncio.Task) -> None:
+                self.every.append(task)
+                super().add(task)
+
+        tasks = _KeptTasks()
+        c._handler_tasks = tasks
         c._ws = DeadWs()
         c._handle_frame(_frame())
-        await asyncio.gather(*c._handler_tasks, return_exceptions=False)
+        # The handler task starts the ack task before it ends, so the second round
+        # awaits the ack too; then read how each one ended.
+        for _ in range(2):
+            await asyncio.wait_for(asyncio.gather(*tasks.every, return_exceptions=True), timeout=30)
+        assert len(tasks.every) == 2, "the handler and its ack both ran"
+        assert [t.exception() for t in tasks.every] == [None, None]
 
     @pytest.mark.asyncio
     async def test_no_socket_means_no_ack_attempt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1422,10 +1441,9 @@ class TestReadLoopFrameDispatch:
             aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, "not json", None),
             # Pathologically nested JSON: json.loads recurses per level and
             # converts the overflow to RecursionError via Py_EnterRecursiveCall
-            # (never a hard crash). Depth is deliberately large — the C scanner
-            # on modern CPython tolerates thousands of levels, so a small depth
+            # (never a hard crash). The depth is probed: one the scanner accepts
             # parses fine and tests nothing.
-            aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, b"[" * 50000 + b"]" * 50000, None),
+            aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, too_deep_to_decode().encode(), None),
         ]
         # An over-long integer literal is well-formed JSON syntax whose int()
         # conversion raises plain ValueError (digit limit, 3.10.7+/3.11+), NOT

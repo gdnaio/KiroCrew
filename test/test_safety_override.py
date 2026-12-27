@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from conftest import drain_breadcrumb_writes
+from kiro_crew import platform_compat
 from kiro_crew.safety_override import (
     ActivationResult,
     OverrideStatus,
@@ -88,6 +88,8 @@ class TestActivation:
             mock_sel.return_value = MagicMock()
             result = override.activate("slack")
         callback.assert_called_once_with("slack", result.ttl)
+        # The callback announces a grant, so one must really be live after it fires.
+        assert result.active is True and override.is_active()
 
     def test_activation_count_increments(self, override: SafetyOverride) -> None:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
@@ -121,7 +123,7 @@ class TestExpiry:
             mock_sel.return_value = MagicMock()
             override.activate("slack", ttl=1)
         # Manually expire it
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         assert not override.is_active()
 
     def test_expiry_fires_callback(self, override: SafetyOverride) -> None:
@@ -131,7 +133,7 @@ class TestExpiry:
             mock_sel.return_value = MagicMock()
             override.activate("slack", ttl=1)
         # Manually expire
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             result = override.is_active()
@@ -143,7 +145,7 @@ class TestExpiry:
         with patch("kiro_crew.safety_override.sel", return_value=mock_sel_instance):
             override.activate("slack", ttl=1)
         # Force expiry
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         mock_sel_instance2 = MagicMock()
         with patch("kiro_crew.safety_override.sel", return_value=mock_sel_instance2):
             override.is_active()
@@ -190,7 +192,7 @@ class TestDeactivation:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack")
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             assert not override.is_active()  # trips lazy expiry
@@ -254,6 +256,7 @@ class TestDeactivation:
         mock_sel_instance = MagicMock()
         with patch("kiro_crew.safety_override.sel", return_value=mock_sel_instance):
             override.deactivate("slack")
+        assert (override.is_active(), override._expires_at) == (False, 0.0)
         mock_sel_instance.log_api_access.assert_not_called()
 
     def test_deactivate_lapsed_unpolled_grant_reports_inactive(
@@ -265,7 +268,7 @@ class TestDeactivation:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack")
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         assert override._active is True  # lazy expiry has NOT run
         mock_sel_instance = MagicMock()
         with patch("kiro_crew.safety_override.sel", return_value=mock_sel_instance):
@@ -283,7 +286,7 @@ class TestDeactivation:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack")
-            override._expires_at = time.monotonic() - 60  # lapsed, within 300s grace
+            override._expires_at = platform_compat.deadline_now() - 60  # lapsed, within 300s grace
             assert not override.is_active()
             override.deactivate("slack")
             result = override.renew("slack")
@@ -309,7 +312,7 @@ class TestRenewal:
             mock_sel.return_value = MagicMock()
             override.activate("slack", ttl=1)
         # Expire it but stay within grace window (_RENEW_GRACE_SECS = 300)
-        override._expires_at = time.monotonic() - 60  # 60s past expiry, < 300s grace
+        override._expires_at = platform_compat.deadline_now() - 60  # 60s past expiry, < 300s grace
         override._active = False  # mark expired
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
@@ -321,7 +324,7 @@ class TestRenewal:
             mock_sel.return_value = MagicMock()
             override.activate("slack", ttl=1)
         # Expire it way beyond grace window
-        override._expires_at = time.monotonic() - 400  # 400s past expiry > 300s grace
+        override._expires_at = platform_compat.deadline_now() - 400  # 400s past expiry > 300s grace
         override._active = False
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
@@ -386,7 +389,7 @@ class TestStatus:
         assert status.remaining_secs > 0
         assert status.activated_at_iso is not None
         assert status.expires_at_iso is not None
-        # Verify ISO 8601 format
+        # ISO 8601 date-time strings put a "T" between the date and the time.
         assert "T" in status.activated_at_iso
         assert "T" in status.expires_at_iso
 
@@ -418,7 +421,7 @@ class TestRemainingSecs:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack", ttl=1)
-        override._expires_at = time.monotonic() - 5
+        override._expires_at = platform_compat.deadline_now() - 5
         assert override.remaining_secs() == 0
 
 
@@ -562,7 +565,7 @@ class TestSelFaultTolerance:
         # left no bookkeeping behind.
         assert override.is_active()
         assert override._source == "dashboard"
-        assert override._expires_at - time.monotonic() <= 30 + 1
+        assert override._expires_at - platform_compat.deadline_now() <= 30 + 1
         assert override._last_renewed_at == 0.0
 
     def test_renew_refuses_when_permanent_activation_lands_during_audit(
@@ -631,7 +634,7 @@ class TestSelFaultTolerance:
             ):
                 # The deadline passes mid-audit and is_active() bookkeeping
                 # runs (e.g. from the operator's off flow reading status).
-                override._expires_at = time.monotonic() - 1  # lapsed, in grace
+                override._expires_at = platform_compat.deadline_now() - 1  # lapsed, in grace
                 override._active = False
                 # The operator's explicit off: early-return no-op on a lapsed
                 # grant, deadline stays intact.
@@ -672,20 +675,20 @@ class TestSelFaultTolerance:
         SecurityEventLog._instance = None
         SecurityEventLog._initialized = False
         real_sel = SecurityEventLog(base_dir=tmp_path)
-        monkeypatch.setattr("kiro_crew.safety_override.sel", lambda: real_sel)
-
-        real_os_open = os.open
-
-        def _boom(path, *a, **k):
-            if str(path).endswith("security_events.jsonl"):
-                raise PermissionError("SEL file unwritable (chmod 000)")
-            return real_os_open(path, *a, **k)
-
-        monkeypatch.setattr(os, "open", _boom)
         try:
-            result = override.activate("dashboard")
+            with monkeypatch.context() as mp:
+                mp.setattr("kiro_crew.safety_override.sel", lambda: real_sel)
+
+                real_os_open = os.open
+
+                def _boom(path, *a, **k):
+                    if str(path).endswith("security_events.jsonl"):
+                        raise PermissionError("SEL file unwritable (chmod 000)")
+                    return real_os_open(path, *a, **k)
+
+                mp.setattr(os, "open", _boom)
+                result = override.activate("dashboard")
         finally:
-            monkeypatch.undo()
             SecurityEventLog._instance = None
             SecurityEventLog._initialized = False
 
@@ -719,7 +722,7 @@ class TestCallbacks:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("config")
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.is_active()
@@ -732,7 +735,7 @@ class TestCallbacks:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack")
-        override._expires_at = time.monotonic() - 1
+        override._expires_at = platform_compat.deadline_now() - 1
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             assert not override.is_active()
@@ -800,7 +803,8 @@ class TestScopedGrants:
             mock_sel.return_value = MagicMock()
             override.activate_scoped("s", source="dashboard", ttl=60)
             # Fast-forward past the TTL.
-            with patch("kiro_crew.safety_override.time.monotonic", return_value=time.monotonic() + 120):
+            later = platform_compat.deadline_now() + 120
+            with patch("kiro_crew.platform_compat.deadline_now", return_value=later):
                 assert override.is_scope_active("s") is False
         # Purged from the internal map after expiry.
         assert "s" not in override._scoped
@@ -831,11 +835,11 @@ class TestScopedGrants:
     def test_renew_scoped_extends_expiry(self, override: SafetyOverride) -> None:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
-            base = time.monotonic()
-            with patch("kiro_crew.safety_override.time.monotonic", return_value=base):
+            base = platform_compat.deadline_now()
+            with patch("kiro_crew.platform_compat.deadline_now", return_value=base):
                 override.activate_scoped("s", source="dashboard", ttl=100)
             # 90s later a tool call renews it — expiry slides forward.
-            with patch("kiro_crew.safety_override.time.monotonic", return_value=base + 90):
+            with patch("kiro_crew.platform_compat.deadline_now", return_value=base + 90):
                 r = override.renew_scoped("s", source="dashboard", ttl=100)
                 assert r.renewed is True
                 # Now ~100s of remaining window, not the ~10s left before renewal.
@@ -844,12 +848,12 @@ class TestScopedGrants:
     def test_renew_capped_at_ceiling(self, override: SafetyOverride) -> None:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
-            base = time.monotonic()
-            with patch("kiro_crew.safety_override.time.monotonic", return_value=base):
+            base = platform_compat.deadline_now()
+            with patch("kiro_crew.platform_compat.deadline_now", return_value=base):
                 override.activate_scoped("s", source="dashboard", ttl=100)
             # Past the 24h ceiling from first activation → cannot renew further.
             with patch(
-                "kiro_crew.safety_override.time.monotonic",
+                "kiro_crew.platform_compat.deadline_now",
                 return_value=base + SafetyOverride._MAX_TTL + 10,
             ):
                 r = override.renew_scoped("s", source="dashboard", ttl=100)
@@ -876,7 +880,7 @@ class TestDeclaredGrant:
             mock_sel.return_value = MagicMock()
             override.activate_declared()
             # Push far past any conceivable deadline.
-            override._expires_at = time.monotonic() - 1
+            override._expires_at = platform_compat.deadline_now() - 1
             assert override.is_active() is True
 
     def test_declared_grant_survives_the_24h_ceiling(self, override: SafetyOverride) -> None:
@@ -884,9 +888,9 @@ class TestDeclaredGrant:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate_declared()
-            base = time.monotonic()
+            base = platform_compat.deadline_now()
             with patch(
-                "kiro_crew.safety_override.time.monotonic",
+                "kiro_crew.platform_compat.deadline_now",
                 return_value=base + SafetyOverride._MAX_TTL + 60,
             ):
                 assert override.is_active() is True
@@ -909,7 +913,7 @@ class TestDeclaredGrant:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate_declared()
-            override._expires_at = time.monotonic() - 1
+            override._expires_at = platform_compat.deadline_now() - 1
             assert override.is_active() is True
         cb.assert_not_called()
 
@@ -990,7 +994,8 @@ class TestDeclaredGrantGovernance:
         with patch(
             "kiro_crew.platform.governance_profiles.governance_permits", return_value=permitted
         ) as gp:
-            so_mod.declared_grant_permitted()
+            permitted_result = so_mod.declared_grant_permitted()
+        assert permitted_result is True
         assert gp.call_args.args == ("yolo_duration", "permanent")
         assert gp.call_args.kwargs["session_key"] == HOST_SESSION_KEY
         assert gp.call_args.kwargs["fail_closed"] is True
@@ -1046,9 +1051,9 @@ class TestUntilShutdownDuration:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
             mock_sel.return_value = MagicMock()
             override.activate("slack")
-        base = time.monotonic()
+        base = platform_compat.deadline_now()
         with patch(
-            "kiro_crew.safety_override.time.monotonic",
+            "kiro_crew.platform_compat.deadline_now",
             return_value=base + SafetyOverride._MAX_TTL + 60,
         ):
             assert override.is_active() is True
@@ -1214,7 +1219,7 @@ class TestGrantLifetimeCopy:
             mock_sel.return_value = MagicMock()
             so.activate_declared()
         text = describe_grant_lifetime()
-        assert "restart" in text
+        assert "until you stop" in text
         assert "remaining" not in text
         assert "-1" not in text
 
@@ -1226,7 +1231,7 @@ class TestGrantLifetimeCopy:
             mock_sel.return_value = MagicMock()
             so.activate("slack")
         text = describe_grant_lifetime()
-        assert "restart" in text
+        assert "until you stop" in text
         assert "min remaining" not in text
 
     def test_timed_grant_still_reports_minutes(self) -> None:
@@ -1243,8 +1248,8 @@ class TestGrantLifetimeCopy:
 
     def test_new_grant_description_matches_the_grant(self) -> None:
         _, describe_new_grant = self._helpers()
-        assert "restart" in describe_new_grant(0)
-        assert "restart" in describe_new_grant(-1)
+        assert "until you stop" in describe_new_grant(0)
+        assert "until you stop" in describe_new_grant(-1)
         assert describe_new_grant(3600) == "auto-expires in 1h"
 
     def test_no_slack_surface_renders_a_raw_remaining_figure(self) -> None:
@@ -1256,7 +1261,16 @@ class TestGrantLifetimeCopy:
         src_dir = pathlib.Path(h.__file__).parent
         # The native handler's owners render its ``!yolo`` replies, so they are
         # scanned with it; the helper-call floor below fails if that copy leaves.
-        names = ("handler.py", "events.py") + tuple(
+        names = (
+            "handler.py",
+            "events.py",
+            "events_block_text.py",
+            "events_home_tab.py",
+            "events_inbound.py",
+            "events_queue.py",
+            "events_slash.py",
+            "events_voice.py",
+        ) + tuple(
             f"handler_runtime/{path.name}"
             for path in sorted((src_dir / "handler_runtime").glob("[!_]*.py"))
         )
@@ -1504,9 +1518,7 @@ class TestBreadcrumbPathResolvedAtEnqueueTime:
         """
         import kiro_crew.safety_override as so_mod
 
-        monkeypatch.setattr(so_mod, "flush_breadcrumb_writes", lambda timeout=5.0: False)
-        try:
+        with monkeypatch.context() as mp:
+            mp.setattr(so_mod, "flush_breadcrumb_writes", lambda timeout=5.0: False)
             with pytest.raises(TimeoutError):
                 drain_breadcrumb_writes(timeout=0.01)
-        finally:
-            monkeypatch.undo()

@@ -11,15 +11,15 @@
  * so the trigger is activated by keyboard — the path jsdom does handle.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Provider } from 'react-redux'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter } from 'react-router-dom'
 import { createTestStore } from './helpers'
+import chatReducer from '../store/chatSlice'
+import { updateSlot } from '../store/dashboardSlice'
 import { ThemeProvider } from '../hooks/useTheme'
-import { SETTINGS_CREW_MEMBERS_PREVIEW_ID } from '../hooks/useSettingHighlight'
-import { SETTINGS_REGISTRY } from '../components/commandPalette/settingsRegistry.gen'
 import type { RootState } from '../store'
 import type { ChatFolder } from '../types'
 
@@ -42,7 +42,14 @@ vi.mock('framer-motion', async () => {
       }
       return React.createElement(tag, { ...clean, ref }, props.children as React.ReactNode)
     })
-  const motion = new Proxy({}, { get: (_t, tag: string) => make(tag) })
+  // One component per tag: a fresh type on every read would remount the subtree.
+  const byTag = new Map<string, ReturnType<typeof make>>()
+  const motion = new Proxy({}, {
+    get: (_t, tag: string) => {
+      if (!byTag.has(tag)) byTag.set(tag, make(tag))
+      return byTag.get(tag)
+    },
+  })
   return {
     motion,
     AnimatePresence: ({ children }: { children?: React.ReactNode }) => React.createElement(React.Fragment, null, children),
@@ -62,6 +69,8 @@ vi.mock('../pages/chat/ChatSettings', () => ({
 const mocks = vi.hoisted(() => ({
   createChatSlot: vi.fn(), listInstances: vi.fn(), chatFolders: vi.fn(),
   instancesCapabilities: vi.fn(), crewPeerPost: vi.fn(), dashboardConfig: vi.fn(),
+  listApps: vi.fn(), prepareAppSession: vi.fn(), chatSlotProject: vi.fn(),
+  chatSlotAgent: vi.fn(),
 }))
 vi.mock('../api/client', () => ({
   SEARCH_MIN_CHARS: 2,
@@ -90,28 +99,26 @@ import {
 } from '../utils/errorReport'
 // Not mocked: the gate reads real localStorage, so the fixture that turns crew
 // on is the same write the Settings > Developer > Feature Previews toggle performs.
-import { PREVIEW_CREW, PREVIEW_REMOTE_CREW_CHAT } from '../utils/previewFlags'
+import { PREVIEW_REMOTE_CREW_CHAT } from '../utils/previewFlags'
 import enManual from '../i18n/locales/en.manual.json'
 import { openCrewWindow, closeCrewWindow } from '../pages/chat/crew-window/crewWindowStore'
+import { setCrewModeCatalog } from '../lib/crewMode'
+import { applyLockedControls, LOCKED_FEATURE_PREVIEWS } from '../utils/editionLocks'
+import en from '../i18n/locales/en.json'
 
-/** Where the router is: the "Crew Members" entry navigates rather than creates,
- *  so its tests read the destination back instead of a create call. */
-function LocationProbe() {
-  const loc = useLocation()
-  return <div data-testid="location">{loc.pathname}{loc.search}</div>
-}
-
-function renderSidebar(opts: { warm?: Record<string, unknown>; defaultAgent?: string; onOpenPeerSession?: (id: string, key: string) => void; connected?: boolean; folders?: ChatFolder[] } = {}) {
+function renderSidebar(opts: { warm?: Record<string, unknown>; defaultAgent?: string; onOpenPeerSession?: (id: string, key: string) => void; connected?: boolean; firstSocketPending?: boolean; folders?: ChatFolder[]; apps?: unknown[] } = {}) {
   const store = createTestStore({
     dashboard: {
       // The creators are gateway-gated, so a case asserting a create reaches the
       // server needs a live gateway; the offline cases pass `connected: false`.
-      status: {}, connected: opts.connected ?? true, slots: [], approvalMode: 'normal',
+      status: {}, connected: opts.connected ?? true, firstSocketPending: opts.firstSocketPending ?? false, slots: [], approvalMode: 'normal',
       channelTrusted: false, refreshTrigger: 0, unreadSlots: [], updateProgress: null,
       subagentRunning: {}, subagentDetails: {}, subagentText: {},
       sessionDefaultColor: null, sessionColorsMode: 'tint', sessionColorsPalette: 'horizon', sessionColorsIntensity: 'clear',
     } as unknown as RootState['dashboard'],
-    chat: { activeSlot: null } as unknown as RootState['chat'],
+    // The slice's full initial state: the notice reads the open chat's messages, and a
+    // case that creates a second chat switches away from the first one.
+    chat: { ...chatReducer(undefined, { type: '@@test/init' }), activeSlot: null },
     // Omitted entirely unless a test asks for a connected peer, which is also
     // the shape every other sidebar harness renders under — the sidebar's read
     // of the instances slice has to stay guarded.
@@ -122,6 +129,8 @@ function renderSidebar(opts: { warm?: Record<string, unknown>; defaultAgent?: st
   // alone is replaced by the Proxy's default [] mid-test.
   mocks.chatFolders.mockResolvedValue(opts.folders ?? [])
   qc.setQueryData(['chat-folders'], opts.folders ?? [])
+  mocks.listApps.mockResolvedValue(opts.apps ?? [])
+  qc.setQueryData(['apps'], opts.apps ?? [])
   const view = render(
     <QueryClientProvider client={qc}>
       <Provider store={store}>
@@ -132,13 +141,12 @@ function renderSidebar(opts: { warm?: Record<string, unknown>; defaultAgent?: st
               history={[]} historyHasMore={false} defaultAgent={opts.defaultAgent ?? ''} installedAgents={[]}
               onOpenPeerSession={opts.onOpenPeerSession}
               />
-            <LocationProbe />
           </MemoryRouter>
         </ThemeProvider>
       </Provider>
     </QueryClientProvider>,
   )
-  return view
+  return { ...view, qc, store }
 }
 
 function openCreateMenu() {
@@ -157,6 +165,12 @@ function findCreateMenuItem(label: string | RegExp) {
   return screen.findByRole('menuitem', { name: label })
 }
 
+/** Move focus onto a menu row inside act(): Radix flips the row's highlight
+ *  state on focus and blur, so a bare `.focus()` lands after the last barrier. */
+function focusRow(row: HTMLElement) {
+  act(() => { row.focus() })
+}
+
 beforeEach(() => {
   localStorage.clear()
   sessionStorage.clear()
@@ -165,6 +179,9 @@ beforeEach(() => {
   __resetNavSeamForTests()
   installSoftNavigate(() => {})
   cfg.value = { tagColumnsEnabled: false, confirmCloseSession: false }
+  // Reset first: a test's one-shot or rejected answer must not reach the next test.
+  mocks.createChatSlot.mockReset()
+  mocks.chatSlotAgent.mockReset()
   mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1' })
   mocks.instancesCapabilities.mockResolvedValue({ version_match: true, version: '0.9.0', local_version: '0.9.0' })
   mocks.dashboardConfig.mockResolvedValue({ default_memory_mode: 'persistent' })
@@ -181,6 +198,35 @@ afterEach(() => {
 })
 
 describe('create-button caret menu', () => {
+  const workspaceApp = (enabled: boolean, name = 'ws') => ({
+    name, enabled,
+    manifest: { contributes: { sessionCreateItems: [{ id: 'new-workspace', label: `New ${name} session`, endpoint: `/api/apps/${name}/create` }] } },
+  })
+
+  it('lists an enabled app\'s session row with its app named, and creates on its project', async () => {
+    mocks.prepareAppSession.mockResolvedValue({ project_dir: '/mnt/ws' })
+    renderSidebar({ apps: [workspaceApp(true), workspaceApp(false, 'off')] })
+    openCreateMenu()
+    const row = await findCreateMenuItem(/New ws session/)
+    expect(row.textContent).toContain('ws')
+    expect(screen.queryByRole('menuitem', { name: /New off session/ })).toBeNull()
+    fireEvent.click(row)
+    await waitFor(() => expect(mocks.createChatSlot.mock.calls.at(-1)?.[14]).toBe('/mnt/ws'))
+    // The row it was dispatched from rides last, so the server can name the app's title notice.
+    expect(mocks.createChatSlot.mock.calls.at(-1)?.[16]).toEqual({ app: 'ws', id: 'new-workspace' })
+    expect(mocks.chatSlotProject).not.toHaveBeenCalled()
+    expect(mocks.prepareAppSession).toHaveBeenCalledWith(expect.objectContaining({ app: 'ws', endpoint: '/api/apps/ws/create' }))
+  })
+
+  it('creates no session when the app answers without a project', async () => {
+    mocks.prepareAppSession.mockResolvedValue({})
+    renderSidebar({ apps: [workspaceApp(true)] })
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(/New ws session/))
+    expect(await screen.findByTestId('new-chat-error')).toBeTruthy()
+    expect(mocks.createChatSlot).not.toHaveBeenCalled()
+  })
+
   it('lists "New chat" in the caret menu', async () => {
     renderSidebar()
     openCreateMenu()
@@ -195,18 +241,9 @@ describe('create-button caret menu', () => {
     expect(await findCreateMenuItem(/import a session from a file/i)).toBeTruthy()
   })
 
-  it('explains the Crew Members entry at the point of choice', async () => {
-    // The Members page is on, so the crew gloss describes the page itself.
-    localStorage.setItem(PREVIEW_CREW, '1')
-    renderSidebar()
-    openCreateMenu()
-    await findCreateMenuItem('New chat')
-    expect(screen.getByText(/Opens the Crewmates page/)).toBeTruthy()
-  })
-
   it('leaves the plain entries single-line', async () => {
-    // "New chat" / "New folder" need no gloss; only the Crew Members entry,
-    // which does not create a chat, carries one.
+    // "New chat" / "New folder" need no gloss; only the private modes, which
+    // say what they do with memory, carry one.
     renderSidebar()
     openCreateMenu()
     await findCreateMenuItem('New chat')
@@ -219,6 +256,26 @@ describe('create-button caret menu', () => {
     }
   })
 
+  it('orders the rows: the two everyday creates, a rule, then the other kinds of session', async () => {
+    // New chat and New folder first (the two things people make all day), one
+    // separator, then the private modes and import. No folders are seeded and no
+    // peer is warm, so these six are the whole menu.
+    renderSidebar()
+    openCreateMenu()
+    await findCreateMenuItem('New chat')
+    const menu = screen.getByRole('menu')
+    const rows = Array.from(menu.querySelectorAll('[role="menuitem"], [role="separator"]'))
+      .map(el => el.getAttribute('role') === 'separator' ? '---' : el.getAttribute('data-testid') ?? el.textContent?.trim())
+    expect(rows).toEqual([
+      'new-plain-chat',
+      'new-folder',
+      '---',
+      'new-incognito-chat',
+      'new-temporary-chat',
+      expect.stringMatching(/import a session from a file/i),
+    ])
+  })
+
   it('"New chat" creates a plain session', async () => {
     renderSidebar()
     openCreateMenu()
@@ -226,66 +283,34 @@ describe('create-button caret menu', () => {
     await waitFor(() => expect(mocks.createChatSlot).toHaveBeenCalled())
     // `mode` is the FOURTH positional argument of createChatSlot.
     expect(mocks.createChatSlot.mock.calls.at(-1)?.[3]).toBe('')
+    // No Sessions New row was picked, so none is named.
+    expect(mocks.createChatSlot.mock.calls.at(-1)?.[16]).toBeUndefined()
   })
 
-  // "Crew Members" — Crew Mode retired, and the entry that used to create a
-  // `mode: 'crew'` session is now the door to the Members page. It is NOT
-  // preview-gated: the flag only decides where the click lands.
-  it('lists Crew Members whatever the preview flag says, and never creates a session', async () => {
-    // Asserted on a plain `localStorage.clear()` (the beforeEach), which is the
-    // state a fresh install is in — the state the old entry was hidden in.
+  // The Mates door is gone from this menu: every row here creates something and
+  // is named "New …"; a row that navigated instead read as an unnamed create
+  // action on every open. Mates is reached from the rail. The retired Crew Mode
+  // ingress stays gone too.
+  it('offers no Mates door and no Crew Mode ingress among the create entries', async () => {
+    // Asserted on a plain `localStorage.clear()` (the beforeEach): a fresh install.
     renderSidebar()
     openCreateMenu()
     // Anchor on a sibling entry first: an empty query below would also pass if
     // the menu simply failed to open.
     await findCreateMenuItem('New chat')
-    const item = screen.getByTestId('open-crew-members')
-    expect(item.textContent).toContain('Crewmates')
-    // The retired ingress and its experimental tag are gone, not merely hidden.
+    expect(screen.queryByTestId('open-crew-members')).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: /^Mates\b/ })).toBeNull()
+    expect(screen.queryByText(/Opens the Bots page/)).toBeNull()
+    expect(screen.queryByText(/Opens Settings first/)).toBeNull()
     expect(screen.queryByTestId('new-crew-chat')).toBeNull()
     expect(screen.queryByText('New Crew Mode chat')).toBeNull()
-    expect(item.querySelector('[data-testid="crew-experimental-tag"]')).toBeNull()
-    fireEvent.click(item)
-    await waitFor(() => expect(screen.getByTestId('location').textContent).not.toBe('/'))
+    expect(screen.queryByTestId('crew-experimental-tag')).toBeNull()
     expect(mocks.createChatSlot).not.toHaveBeenCalled()
-  })
-
-  it('opens the Members page when the preview flag is on', async () => {
-    localStorage.setItem(PREVIEW_CREW, '1')
-    renderSidebar()
-    openCreateMenu()
-    fireEvent.click(await screen.findByTestId('open-crew-members'))
-    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/members'))
-  })
-
-  it('opens the Feature Previews card that turns the page on when the flag is off', async () => {
-    // Not a toast telling the user to go and find the switch: the click lands
-    // ON the switch, ringed, via the same `?highlight=` deep link Settings
-    // search uses.
-    renderSidebar()
-    openCreateMenu()
-    const item = await screen.findByTestId('open-crew-members')
-    // The gloss discloses the detour BEFORE the click, instead of promising the
-    // page and then landing somewhere else (UX review on #9519).
-    expect(item.textContent).toMatch(/Opens Settings first/)
-    expect(item.textContent).not.toMatch(/Opens the Crewmates page/)
-    fireEvent.click(item)
-    await waitFor(() => expect(screen.getByTestId('location').textContent)
-      .toBe(`/settings/developer?highlight=${SETTINGS_CREW_MEMBERS_PREVIEW_ID}`))
-  })
-
-  it('deep-links to an id the settings registry still knows', () => {
-    // Registry ids derive from the card's LABEL, so a relabel silently breaks
-    // an inlined string — this pins the constant to a live entry on the
-    // developer tab, the same guard `SETTINGS_DEFAULT_MODEL_ID` carries.
-    const entry = SETTINGS_REGISTRY.find(e => e.id === SETTINGS_CREW_MEMBERS_PREVIEW_ID)
-    expect(entry, `no registry entry for ${SETTINGS_CREW_MEMBERS_PREVIEW_ID}`).toBeDefined()
-    expect(entry?.tab).toBe('developer')
   })
 
   // "New chat on crew" — creating a session that runs on a connected peer. The
   // row mirrors "New chat in folder": a dynamic list behind one submenu. It is
-  // preview-gated on its OWN flag (not the Crew Members page's), so both conditions have to
+  // preview-gated on its own flag, so both conditions have to
   // hold: a warm peer AND the opt-in.
   it('offers no crew entry when no peer holds a live tunnel', async () => {
     // Absent, not disabled. A disabled row on a single-machine install
@@ -357,10 +382,10 @@ describe('create-button caret menu', () => {
     fireEvent.click(await screen.findByTestId('new-chat-on-crew-i-nobita'))
     await waitFor(() => expect(mocks.crewPeerPost).toHaveBeenCalled())
     // The user opens another crew session while the create is in flight.
-    openCrewWindow({ instanceId: 'i-other', key: 'elsewhere' })
+    act(() => { openCrewWindow({ instanceId: 'i-other', key: 'elsewhere' }) })
     await act(async () => { finish({ key: 'peer-new-1' }) })
     expect(JSON.parse(sessionStorage.getItem('kirocrew.crewWindow') || 'null')).toEqual({ instanceId: 'i-other', key: 'elsewhere' })
-    closeCrewWindow()
+    act(() => { closeCrewWindow() })
   })
 
   it('refuses a crew create across a version mismatch before minting anything', async () => {
@@ -393,19 +418,19 @@ describe('create-button caret menu', () => {
       fireEvent.keyDown(trigger, { key: 'ArrowRight' })
     }
     let row = await screen.findByTestId('new-chat-on-crew-i-nobita')
-    row.focus()
+    focusRow(row)
     await user.keyboard('{Enter}')
     const alert = await screen.findByTestId('new-chat-on-crew-error')
     expect(mocks.crewPeerPost).toHaveBeenCalledTimes(1)
 
     row = await screen.findByTestId('new-chat-on-crew-i-nobita')
-    row.focus()
+    focusRow(row)
     await user.keyboard('{Enter}')
     await waitFor(() => expect(mocks.crewPeerPost).toHaveBeenCalledTimes(2))
     await screen.findByTestId('new-chat-on-crew-error')
 
     row = await screen.findByTestId('new-chat-on-crew-i-nobita')
-    row.focus()
+    focusRow(row)
     await user.keyboard('{ArrowDown}')
     const handoff = screen.getByRole('menuitem', { name: /^Ask the agent$/i })
     expect(handoff).toHaveFocus()
@@ -475,6 +500,265 @@ describe('create-button caret menu', () => {
     await waitFor(() => expect(screen.queryByTestId('new-chat-on-crew-spinner-i-nobita')).toBeNull())
     expect(screen.queryByText(pendingText)).toBeNull()
     if (!ok) expect(await screen.findByTestId('new-chat-on-crew-error')).toBeTruthy()
+  })
+})
+
+// The row that makes, in one click, the chat type a plain New does not
+// (`dashboard.new_chat_crew_mode`). Conductor mode is an agent switch to the
+// conductor after a plain create, so the wire proof is the create plus whether
+// a switch to the conductor follows it.
+describe('the other chat type in the New menu', () => {
+  // A row's accessible name is its label alone, never its tip glyph's name.
+  const CONDUCTOR_ROW = en.pages.chatSidebar.new_conductor_mode_chat
+  const PLAIN_ROW = en.pages.chatSidebar.new_plain_chat
+  const TIP = en.pages.chatSidebar.new_chat_conductor_mode_tip
+  const HINT = en.pages.chatSidebar.new_conductor_mode_chat_hint
+  /** A gateway that runs conductor mode on `kirocrew-conductor`, `kirocrew` the default. */
+  function gatewayRunsConductor(defaultAgent = 'kirocrew') {
+    setCrewModeCatalog('kirocrew-conductor', ['kirocrew-conductor'], defaultAgent)
+  }
+  function newChats(crewDefault: boolean, memoryMode = 'persistent') {
+    mocks.dashboardConfig.mockResolvedValue({ default_memory_mode: memoryMode, new_chat_crew_mode: crewDefault })
+  }
+  const switchedToConductor = () => mocks.chatSlotAgent.mock.calls.some(c => c[1] === 'kirocrew-conductor' && c[2] === 'template')
+  /** Every create has run its `onSuccess`: TanStack marks a mutation
+   *  `success` only after its options' `onSuccess` has returned. */
+  const createsSettled = (qc: QueryClient) => waitFor(() => {
+    const all = qc.getMutationCache().getAll()
+    expect(all.length).toBeGreaterThan(0)
+    expect(all.every(m => m.state.status === 'success')).toBe(true)
+  })
+
+  beforeEach(() => {
+    gatewayRunsConductor()
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew', agent_kind: 'template', memory_mode: 'persistent' })
+    mocks.chatSlotAgent.mockResolvedValue({ ok: true, agent: 'kirocrew-conductor', agent_kind: 'template', workspace: 'default' })
+  })
+
+  it.each([
+    ['plain', false, CONDUCTOR_ROW, true],
+    ['conductor mode', true, PLAIN_ROW, false],
+  ])('with New chats starting %s, the row names and makes the other type', async (_default, crewDefault, label, conductor) => {
+    newChats(crewDefault)
+    const { qc, store } = renderSidebar()
+    openCreateMenu()
+    const row = await findCreateMenuItem(label)
+    expect(row.getAttribute('data-chat-type')).toBe(conductor ? 'conductor' : 'plain')
+    // The label names the type. What conductor mode does is the row's InfoTip;
+    // the lock stays visible as the conductor row's hint line, and a plain row
+    // has none. Hint and tip are the row's description, since a menu keeps Tab
+    // from reaching the tip's glyph. The icon names the type (the conductor mode
+    // bolt, or the bolt struck out), never New chat's plus.
+    expect(row).toHaveAccessibleName(label)
+    if (conductor) {
+      expect(within(row).getByTestId('new-inverse-chat-hint').textContent).toBe(HINT)
+      expect(row).toHaveAccessibleDescription(`${HINT} ${TIP}`)
+    } else {
+      expect(screen.queryByTestId('new-inverse-chat-hint')).toBeNull()
+      expect(row).toHaveAccessibleDescription(TIP)
+    }
+    expect(within(row).getByRole('button', { name: 'More information' })).toHaveAttribute('title', TIP)
+    expect(row.querySelector(conductor ? 'svg.lucide-zap' : 'svg.lucide-zap-off')).not.toBeNull()
+    expect(row.querySelector('svg.lucide-message-square-plus')).toBeNull()
+    expect(screen.getByTestId('new-plain-chat').querySelector('svg.lucide-message-square-plus')).not.toBeNull()
+    // Right under New chat, before New folder.
+    const ids = Array.from(screen.getByRole('menu').querySelectorAll('[role="menuitem"]')).map(el => el.getAttribute('data-testid'))
+    expect(ids.slice(0, 3)).toEqual(['new-plain-chat', 'new-inverse-chat', 'new-folder'])
+    fireEvent.click(row)
+    // The switch to the conductor runs inside the create, before the chat opens,
+    // so once it is the active chat every request the create makes has been made.
+    await waitFor(() => expect(store.getState().chat.activeSlot).toBe('chat-new-1'))
+    expect(mocks.createChatSlot).toHaveBeenCalledTimes(1)
+    // The person's own New chat: their start mode, default folder, no agent.
+    const call = mocks.createChatSlot.mock.calls[0]
+    expect(call[1]).toBeUndefined()
+    expect(call[11]).toBe(true)
+    expect(call[13]).toBe(true)
+    expect(switchedToConductor()).toBe(conductor)
+    // The could-not-start notices are decided in the create's onSuccess.
+    await createsSettled(qc)
+    expect(screen.queryByTestId('new-chat-error')).toBeNull()
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+  })
+
+  it('a click on the row\'s tip glyph shows the tip and makes no chat', async () => {
+    newChats(false)
+    renderSidebar()
+    openCreateMenu()
+    const row = await findCreateMenuItem(CONDUCTOR_ROW)
+    fireEvent.click(within(row).getByRole('button', { name: 'More information' }))
+    expect(screen.getByRole('tooltip').textContent).toBe(TIP)
+    // Radix closes a menu on a pick, so a menu still open is the glyph's click
+    // stopping short of the row.
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    expect(mocks.createChatSlot).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [false, false],
+    [true, true],
+  ])('+ New still makes the default type (conductor mode default %s)', async (crewDefault, conductor) => {
+    newChats(crewDefault)
+    const { store } = renderSidebar()
+    fireEvent.click(screen.getByRole('button', { name: 'New chat session' }))
+    await waitFor(() => expect(store.getState().chat.activeSlot).toBe('chat-new-1'))
+    expect(mocks.createChatSlot).toHaveBeenCalledTimes(1)
+    expect(switchedToConductor()).toBe(conductor)
+  })
+
+  it('relabels the open menu when the default changes, and makes what it names', async () => {
+    newChats(false)
+    const { qc, store } = renderSidebar()
+    openCreateMenu()
+    await findCreateMenuItem(CONDUCTOR_ROW)
+    act(() => { qc.setQueryData(['dashboardConfig'], { default_memory_mode: 'persistent', new_chat_crew_mode: true }) })
+    const row = await findCreateMenuItem(PLAIN_ROW)
+    expect(screen.queryByRole('menuitem', { name: CONDUCTOR_ROW })).toBeNull()
+    fireEvent.click(row)
+    await waitFor(() => expect(store.getState().chat.activeSlot).toBe('chat-new-1'))
+    expect(switchedToConductor()).toBe(false)
+  })
+
+  it('says so when conductor mode could not start, and keeps the plain chat', async () => {
+    newChats(false)
+    mocks.chatSlotAgent.mockRejectedValue(new Error('refused'))
+    renderSidebar()
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(CONDUCTOR_ROW))
+    const notice = await screen.findByTestId('new-chat-error')
+    expect(notice.textContent).toContain(enManual.pages.chatPage.conductor_link_not_started)
+    expect(mocks.createChatSlot).toHaveBeenCalledTimes(1)
+  })
+
+  it('says so in a neutral notice when the plain row\'s chat runs a conductor anyway (a default folder pinned to one)', async () => {
+    newChats(true)
+    // The server applies the default folder's agent pin to a create that names no agent.
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew-conductor', agent_kind: 'template', memory_mode: 'persistent' })
+    const { qc } = renderSidebar()
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(PLAIN_ROW))
+    // Nothing failed, so it is a status, not an alert. It names the composer's
+    // chip that makes the chat plain.
+    const notice = await screen.findByTestId('new-chat-notice')
+    expect(notice).toHaveAttribute('role', 'status')
+    expect(notice.textContent).toContain(en.pages.chatSidebar.new_plain_chat_not_started)
+    await createsSettled(qc)
+    expect(screen.queryByTestId('new-chat-error')).toBeNull()
+    expect(mocks.createChatSlot).toHaveBeenCalledTimes(1)
+    expect(switchedToConductor()).toBe(false)
+  })
+
+  it('the notice offers no switch of its own: its only button closes it, and closing it sends nothing', async () => {
+    newChats(true)
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew-conductor', agent_kind: 'template', memory_mode: 'persistent' })
+    renderSidebar({ defaultAgent: 'kirocrew' })
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(PLAIN_ROW))
+    const notice = await screen.findByTestId('new-chat-notice')
+    // The composer's Conductor mode chip is the one control that turns it off.
+    const buttons = within(notice).getAllByRole('button')
+    expect(buttons.map(b => b.getAttribute('aria-label'))).toEqual([enManual.components.errorNotice.dismiss])
+    fireEvent.click(buttons[0])
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+    expect(mocks.chatSlotAgent).not.toHaveBeenCalled()
+  })
+
+  it('the notice shows only while its chat is the one open', async () => {
+    newChats(true)
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew-conductor', agent_kind: 'template', memory_mode: 'persistent' })
+    const { store } = renderSidebar({ defaultAgent: 'kirocrew' })
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(PLAIN_ROW))
+    await screen.findByTestId('new-chat-notice')
+    act(() => { store.dispatch({ type: 'chat/setActiveSlot', payload: 'other-chat' }) })
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+    act(() => { store.dispatch({ type: 'chat/setActiveSlot', payload: 'chat-new-1' }) })
+    expect(screen.getByTestId('new-chat-notice')).toBeTruthy()
+  })
+
+  it('the notice goes once its chat has its first message or a running turn, when the chip can no longer turn it off', async () => {
+    newChats(true)
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew-conductor', agent_kind: 'template', memory_mode: 'persistent' })
+    const { store } = renderSidebar({ defaultAgent: 'kirocrew' })
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(PLAIN_ROW))
+    await screen.findByTestId('new-chat-notice')
+    // A running turn locks it too: the gateway switches no chat mid-turn.
+    act(() => { store.dispatch(updateSlot({ key: 'chat-new-1', running: true })) })
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+    act(() => { store.dispatch(updateSlot({ key: 'chat-new-1', running: false })) })
+    expect(screen.getByTestId('new-chat-notice')).toBeTruthy()
+    act(() => { store.dispatch({ type: 'chat/appendMessage', payload: { role: 'user', content: 'first message' } }) })
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+  })
+
+  it('the notice goes once the chip has turned conductor mode off, since pressing it again would turn it back on', async () => {
+    newChats(true)
+    mocks.createChatSlot.mockResolvedValue({ key: 'chat-new-1', agent: 'kirocrew-conductor', agent_kind: 'template', memory_mode: 'persistent' })
+    const { store } = renderSidebar({ defaultAgent: 'kirocrew' })
+    openCreateMenu()
+    fireEvent.click(await findCreateMenuItem(PLAIN_ROW))
+    await screen.findByTestId('new-chat-notice')
+    act(() => { store.dispatch(updateSlot({ key: 'chat-new-1', agent: 'kirocrew', agent_kind: 'template' })) })
+    expect(screen.queryByTestId('new-chat-notice')).toBeNull()
+  })
+
+  it.each([
+    ['the build has no conductor mode', () => { applyLockedControls([LOCKED_FEATURE_PREVIEWS]) }, () => newChats(false)],
+    ['the default agent is itself a conductor', () => gatewayRunsConductor('kirocrew-conductor'), () => newChats(false)],
+    ['New chats are Incognito', () => {}, () => newChats(false, 'incognito')],
+    ['the gateway runs no conductor mode', () => setCrewModeCatalog(undefined, undefined, 'kirocrew'), () => newChats(true)],
+  ])('offers no other-type row when %s', async (_why, arrange, config) => {
+    arrange()
+    config()
+    const { qc } = renderSidebar()
+    openCreateMenu()
+    await findCreateMenuItem('New folder')
+    // The row waits for the config read, so its absence counts only once it landed.
+    await waitFor(() => expect(qc.getQueryState(['dashboardConfig'])?.status).toBe('success'))
+    expect(screen.queryByTestId('new-inverse-chat')).toBeNull()
+  })
+
+  it('a failed read of the New chat setting says so in the row\'s place, and reopening the menu retries it', async () => {
+    mocks.dashboardConfig.mockRejectedValue(new Error('boom'))
+    const { qc } = renderSidebar()
+    openCreateMenu()
+    await findCreateMenuItem('New folder')
+    await waitFor(() => expect(qc.getQueryState(['dashboardConfig'])?.status).toBe('error'))
+    const notice = await screen.findByTestId('new-inverse-chat-error')
+    expect(notice.textContent).toContain(en.pages.chatSidebar.new_chat_type_read_failed)
+    expect(screen.queryByTestId('new-inverse-chat')).toBeNull()
+    // The notice's next step is true: the closed menu unmounts the row, and the
+    // row that mounts when it reopens reads the setting again.
+    newChats(false)
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    openCreateMenu()
+    await findCreateMenuItem(CONDUCTOR_ROW)
+    expect(screen.queryByTestId('new-inverse-chat-error')).toBeNull()
+  })
+
+  it('offline the row dims and refuses the pick', async () => {
+    newChats(false)
+    renderSidebar({ connected: false })
+    openCreateMenu()
+    const row = await screen.findByTestId('new-inverse-chat')
+    expect(row.getAttribute('aria-disabled')).toBe('true')
+    fireEvent.click(row)
+    // Radix closes a menu on a pick, so a menu still open is the refusal firing.
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    expect(screen.getByTestId('new-menu-offline-reason')).toBeInTheDocument()
+    expect(mocks.createChatSlot).not.toHaveBeenCalled()
+  })
+
+  it('while the first socket opens the row gives the menu\'s one reason', async () => {
+    newChats(false)
+    renderSidebar({ connected: false, firstSocketPending: true })
+    openCreateMenu()
+    const row = await screen.findByTestId('new-inverse-chat')
+    expect(row.getAttribute('aria-disabled')).toBe('true')
+    expect(row.getAttribute('title')).toBe(enManual.app.gateway_connecting)
+    expect(screen.getByTestId('new-menu-offline-reason').textContent).toBe(enManual.app.gateway_connecting)
   })
 })
 

@@ -41,13 +41,16 @@ import asyncio
 import logging
 import re
 import uuid
+from typing import Any
 
 from aiohttp import web
 
 from kiro_crew.agent_sdk import fits_tool_result
-from kiro_crew.dashboard.chat_utils import dashboard_slot_key
+from kiro_crew.dashboard.app_token_refusal import app_token_refusal
+from kiro_crew.dashboard.body_numbers import body_int
 from kiro_crew.dashboard.handlers.source_providers import is_owner_dashboard_request
-from kiro_crew.dashboard.state import DashboardState
+from kiro_crew.dashboard.slot_ownership import own_session_key
+from kiro_crew.dashboard.state import DashboardState, _displaying_slot
 from kiro_crew.member_memory_auth import session_key_is_attested
 from kiro_crew.sel import sel
 from kiro_crew.session_directive import MAX_TOOL_RESULT_CHARS
@@ -58,6 +61,7 @@ from kiro_crew.validation import (
     ASK_WAIT_SLICE_SECS,
     ValidationError,
     format_ask_answers,
+    validate_ask_brief,
     validate_ask_user_question,
 )
 
@@ -67,16 +71,30 @@ _ASK_ID_RE = re.compile(r"[0-9a-f]{32}")
 _ASK_SEND_REASONS = frozenset({"composer", "queued"})
 
 
-def _slot_key_from_session(session_key: str) -> str:
-    """The slot key of the tab displaying *session_key*, or ``""`` if none.
+def _slot_key_from_session(state: Any, session_key: str) -> str:
+    """The slot key of the open tab showing *session_key*, or ``""`` if none.
 
     The question card is addressed by slot key — what the frontend compares
-    against ``activeSlot`` — while MCP callers hold a session key. The slot name
-    is looked up rather than derived by stripping a prefix: a channel-born
+    against ``activeSlot`` — while MCP callers hold a session key. The tab is
+    looked up (``_displaying_slot``), never derived from the key: a channel-born
     conversation runs under its own channel key while its tab is open, so
-    ``slack:<ts>`` must resolve to the ``slack_<ts>`` the frontend matches.
+    ``slack:<ts>`` must resolve to the ``slack_<ts>`` the frontend matches, and a
+    Task Runner result chat (``task-review-<token>``) and a workflow result tab
+    (``workflow-<run>``) are named apart from the key their turns run on.
     """
-    return dashboard_slot_key(session_key)
+    slot = _displaying_slot(state, session_key)
+    return slot.key if slot is not None else ""
+
+
+def _runs_on_its_own_session(state: Any, slot_key: str, session_key: str) -> bool:
+    """Whether *session_key* is the session the gateway minted for the tab *slot_key*.
+
+    True for a Task Runner result chat, the one tab whose own session is not a
+    ``dashboard:`` key (``slot_ownership.own_session_key``). False for a tab linked
+    to a conversation that began elsewhere, a channel's thread or a cron job.
+    """
+    slot = (getattr(state, "_slots", None) or {}).get(slot_key) if slot_key else None
+    return slot is not None and own_session_key(slot) == session_key
 
 
 def _deny_app_token(request: web.Request, operation: str) -> web.Response | None:
@@ -93,8 +111,8 @@ def _deny_app_token(request: web.Request, operation: str) -> web.Response | None
 
     Denying app tokens outright also removes the need to bind each pending
     ``ask_id`` to an originating app: with only dashboard-user tokens accepted,
-    the sole party that can answer is the single dashboard owner — the actor the
-    card is addressed to.
+    the parties that can answer are the owner and the Shared Crew collaborators
+    the card is addressed to (``_deny_non_collaborator``).
 
     Callers are the dashboard UI answering or dismissing a card, so no
     legitimate caller is an app.
@@ -113,12 +131,12 @@ def _deny_app_token(request: web.Request, operation: str) -> web.Response | None
         )
     except Exception:
         logger.warning("SEL audit failed for app-token denial", exc_info=True)
-    return web.json_response(
-        {
-            "error": "app token not permitted for this endpoint",
-            "code": "app_token_forbidden",
-        },
-        status=403,
+    return app_token_refusal(
+        "use the owner-wide /api/ask-question routes",
+        "Question cards are answered in the dashboard. An app reads and answers the "
+        "cards of a session it owns through the /api/chat/slots/{slot}/question routes, "
+        "which need permissions.sessionApproval and a permissions.api entry that covers "
+        "them.",
     )
 
 
@@ -164,6 +182,96 @@ def _deny_non_owner(request: web.Request, operation: str) -> web.Response | None
     return _owner_denial_response(request, "forbidden", "owner_only")
 
 
+#: The refusal a Crew Mode worker's ``ask_question`` gets: its conductor answers it.
+CREW_WORKER_ASK_CODE = "crew_worker_asks_conductor"
+CREW_WORKER_ASK_ERROR = (
+    "You are a conductor mode worker, so you do not ask the person directly: your "
+    "conductor answers your questions. Call work_report with status 'question' "
+    "(reason 'needs_human' when only the person can decide) and say what you need "
+    "in the summary. Your conductor answers, or asks the person in its own chat, "
+    "and its answer reaches you as a user message. Then stop and wait for it."
+)
+
+#: The same instruction when the worker's conductor tab is closed. The worker
+#: still reports to it (owner decision: a worker never puts a question in front of
+#: the person), and learns why no answer comes yet: the question waits on the
+#: ledger, and the worker's own pane tells the person to reopen the conductor.
+CREW_WORKER_ASK_CLOSED_ERROR = (
+    "You are a conductor mode worker, so you do not ask the person directly. Your "
+    "conductor's tab is closed right now. Call work_report with status 'question' "
+    "(reason 'needs_human' when only the person can decide) and say what you need "
+    "in the summary; your conductor reads it when the person reopens it, and its "
+    "answer reaches you as a user message. Then stop and wait for it."
+)
+
+
+def _crew_worker_refusal(state: Any, slot_key: str, session_key: str) -> web.Response | None:
+    """A 409 for a Crew Mode worker's question card, else ``None``. No I/O.
+
+    A worker never puts a live question card in front of the person: its question
+    goes to its conductor as a ledger ``question`` report (which wakes the
+    conductor), and the conductor alone asks the person. A root and a plain chat
+    still ask. Fails open on a fault: a broken stamp read must not silence a
+    plain chat's question. Inert (``None`` for every session) until
+    ``crew_mode.APPROVAL_ROUTING_LIVE`` is on, which the Crew panel part turns on.
+    """
+    try:
+        from kiro_crew import crew_mode
+        from kiro_crew.dashboard.session_control_parts.crew_filing import _frame_parents
+
+        if not crew_mode.APPROVAL_ROUTING_LIVE:
+            return None
+        # The lineage the slot frame reads: the session tree's edges (an adoption
+        # moves a worker, a release lets it go) over the birth stamps, so a released
+        # or adopted session is judged the way the sidebar shows it.
+        crew_root, _is_root = crew_mode.live_stamps(
+            state._slots, _frame_parents(state), settled=crew_mode.lineage_is_settled()
+        ).get(slot_key, ("", False))
+    except Exception:
+        logger.debug("ask_question: could not tell whether %s is a worker", slot_key, exc_info=True)
+        return None
+    if not crew_root:
+        return None
+    try:
+        sel().log_tool_invocation(
+            session_key=session_key,
+            source="dashboard",
+            tool_name="ask_question",
+            outcome="denied",
+            request_id=CREW_WORKER_ASK_CODE,
+        )
+    except Exception:
+        logger.warning("SEL audit failed for a worker's ask_question", exc_info=True)
+    live_root = crew_root in getattr(state, "_slots", {})
+    return web.json_response(
+        {
+            "error": CREW_WORKER_ASK_ERROR if live_root else CREW_WORKER_ASK_CLOSED_ERROR,
+            "code": "crew_worker_asks_conductor",
+            "conductor_open": live_root,
+        },
+        status=409,
+    )
+
+
+def _deny_non_collaborator(request: web.Request, operation: str) -> web.Response | None:
+    """Require the owner or a Shared Crew collaborator. Returns 403 or None.
+
+    Reading, answering and dismissing a question card is a collaboration right:
+    every collaborator sees the card and the first valid answer wins through the
+    shared decision registry. ``collaborators.is_collaborator_request`` admits the
+    owner (``is_owner_dashboard_request``) and a dashboard session whose verified
+    actor a membership boundary admitted (an allowlisted tailnet login behind
+    serve, or an enterprise assertion). Every caller the owner gate refuses for
+    another reason, a Slack-allowlist dashboard token among them, is refused here
+    exactly as before.
+    """
+    from kiro_crew.shared_crew.collaborators import is_collaborator_request
+
+    if is_collaborator_request(request):
+        return None
+    return _deny_non_owner(request, operation)
+
+
 async def api_ask_question(request: web.Request) -> web.Response:
     """POST /api/ask-question — show a question card and block for the answer.
 
@@ -182,9 +290,7 @@ async def api_ask_question(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response(
-            {"error": "invalid JSON", "code": "invalid_json"}, status=400
-        )
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     if not isinstance(body, dict):
         # Valid JSON is not necessarily an object: `[]`, `null` and bare scalars
         # all parse, then blow up on `.get()` as a 500 instead of a 400.
@@ -198,7 +304,7 @@ async def api_ask_question(request: web.Request) -> web.Response:
             {"error": "session_key is required", "code": "missing_session_key"},
             status=400,
         )
-    slot_key = _slot_key_from_session(session_key)
+    slot_key = _slot_key_from_session(state, session_key)
     # Refuse to address a slot that does not exist: otherwise the caller blocks
     # for the full window on a card no client will ever render. An empty slot key
     # is the same dead end — the conversation has no open tab to render into.
@@ -211,15 +317,18 @@ async def api_ask_question(request: web.Request) -> web.Response:
             status=404,
         )
 
+    refused = _crew_worker_refusal(state, slot_key, session_key)
+    if refused is not None:
+        return refused
+
     try:
         questions = validate_ask_user_question(body)
     except ValidationError as exc:
-        return web.json_response(
-            {"error": str(exc), "code": "invalid_questions"}, status=400
-        )
+        return web.json_response({"error": str(exc), "code": "invalid_questions"}, status=400)
+    brief = validate_ask_brief(body)
 
     try:
-        timeout_secs = int(body.get("timeout_secs") or state._QUESTION_TIMEOUT_DEFAULT)
+        timeout_secs = body_int(body.get("timeout_secs") or state._QUESTION_TIMEOUT_DEFAULT)
     except (TypeError, ValueError):
         return web.json_response(
             {"error": "timeout_secs must be an integer", "code": "invalid_field_type"},
@@ -244,17 +353,74 @@ async def api_ask_question(request: web.Request) -> web.Response:
             slot_key=slot_key,
             questions=questions,
             timeout=timeout_secs,
+            **({"brief": brief} if brief else {}),
         )
     except ValueError as exc:
         # Raised when redaction collapses two questions into the same key, which
         # is only detectable after the redaction pass — so it surfaces here as a
         # 400 rather than from validate_ask_user_question.
-        return web.json_response(
-            {"error": str(exc), "code": "duplicate_question_key"}, status=400
-        )
+        return web.json_response({"error": str(exc), "code": "duplicate_question_key"}, status=400)
     if answers is None:
         return web.json_response({"status": "timeout", "ask_id": ask_id})
+    _answer_reaches_turn(state, session_key)
     return web.json_response({"status": "answered", "ask_id": ask_id, "answers": answers})
+
+
+def _answer_reaches_turn(state: Any, session_key: str) -> None:
+    """Someone answered the turn's question card: those words now reach the turn.
+
+    The answer goes back to the model as tool output, so a linked turn a shared
+    Slack user opened now carries someone else's words too, and its approval cards
+    go back to the owner alone (``slack.turn_requester``).
+    """
+    from kiro_crew.slack.turn_requester import forget_turn_requester
+
+    slot = (getattr(state, "_slots", None) or {}).get(_slot_key_from_session(state, session_key))
+    if slot is not None:
+        forget_turn_requester(slot)
+
+
+def pending_question_cards(state: DashboardState, slot_key: str | None = None) -> list[dict]:
+    """Every question card still awaiting an answer, or only *slot_key*'s.
+
+    The one listing behind ``GET /api/ask-question/pending`` (every slot, owner
+    only) and ``GET /api/chat/slots/{slot}/question`` (one slot, for its owner
+    app), so both describe a card the same way.
+    """
+    out: list[dict] = [
+        {
+            "ask_id": ask_id,
+            "slot": p.get("slot", ""),
+            "questions": p.get("questions", []),
+            # The card's brief rides with it, as on its ``question_card`` frame.
+            **({"brief": p["brief"]} if p.get("brief") else {}),
+            "ts": p.get("ts", 0),
+        }
+        for ask_id, p in state._pending_questions.items()
+        if slot_key is None or p.get("slot", "") == slot_key
+    ]
+    for key, slot in list((getattr(state, "_slots", None) or {}).items()):
+        if slot_key is not None and key != slot_key:
+            continue
+        for card_id, rec in list((getattr(slot, "_question_pending", None) or {}).items()):
+            # Blocking entries are already listed above, from the authoritative
+            # wait registry; a record with no stored questions has nothing to
+            # render, so it is a status-only marker and is skipped rather than
+            # emitted as an empty card.
+            if rec.get("blocking") or not rec.get("questions"):
+                continue
+            out.append(
+                {
+                    "card_id": card_id,
+                    "slot": key,
+                    "questions": rec.get("questions", []),
+                    # Rides with the card so a reload routes the answer the way
+                    # the live frame did (steer for a native mid-turn card).
+                    "native": bool(rec.get("native")),
+                    "ts": rec.get("ts", 0),
+                }
+            )
+    return out
 
 
 async def api_ask_question_pending(request: web.Request) -> web.Response:
@@ -276,44 +442,17 @@ async def api_ask_question_pending(request: web.Request) -> web.Response:
       dismiss it (the client no longer knows the ``card_id``) — a stuck state
       that only sending a message could clear.
 
-    Owner-only on the same grounds as the other endpoints: the payload is the
-    question text addressed to the owner.
+    Open to the owner and every collaborator (``_deny_non_collaborator``): the
+    payload is the question text addressed to whoever shares the session.
     """
     state: DashboardState = request.app["state"]
     deny = _deny_app_token(request, "ask_question_pending")
     if deny is not None:
         return deny
-    deny = _deny_non_owner(request, "ask_question_pending")
+    deny = _deny_non_collaborator(request, "ask_question_pending")
     if deny is not None:
         return deny
-    out: list[dict] = [
-        {
-            "ask_id": ask_id,
-            "slot": p.get("slot", ""),
-            "questions": p.get("questions", []),
-            "ts": p.get("ts", 0),
-        }
-        for ask_id, p in state._pending_questions.items()
-    ]
-    for slot_key, slot in list((getattr(state, "_slots", None) or {}).items()):
-        for card_id, rec in list((getattr(slot, "_question_pending", None) or {}).items()):
-            # Blocking entries are already listed above, from the authoritative
-            # wait registry; a record with no stored questions has nothing to
-            # render, so it is a status-only marker and is skipped rather than
-            # emitted as an empty card.
-            if rec.get("blocking") or not rec.get("questions"):
-                continue
-            out.append(
-                {
-                    "card_id": card_id,
-                    "slot": slot_key,
-                    "questions": rec.get("questions", []),
-                    # Rides with the card so a reload routes the answer the way
-                    # the live frame did (steer for a native mid-turn card).
-                    "native": bool(rec.get("native")),
-                    "ts": rec.get("ts", 0),
-                }
-            )
+    out = pending_question_cards(state)
     return web.json_response(
         {
             "pending": out,
@@ -340,14 +479,14 @@ async def api_ask_question_dismiss(request: web.Request) -> web.Response:
     of that record; the answer half retires through the ordinary user message the
     card's submit sends.
 
-    Owner-only on the same grounds as the other endpoints: it mutates the
-    owner's own session status.
+    Open to the owner and every collaborator (``_deny_non_collaborator``): any of
+    them may retire a card they all see.
     """
     state: DashboardState = request.app["state"]
     deny = _deny_app_token(request, "ask_question_dismiss")
     if deny is not None:
         return deny
-    deny = _deny_non_owner(request, "ask_question_dismiss")
+    deny = _deny_non_collaborator(request, "ask_question_dismiss")
     if deny is not None:
         return deny
     try:
@@ -383,31 +522,15 @@ async def api_ask_question_dismiss(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-async def api_ask_question_answer(request: web.Request) -> web.Response:
-    """POST /api/ask-question/{ask_id}/answer — resolve a pending question.
+def _parse_answer_body(
+    body: dict,
+) -> "tuple[dict[str, str] | None, str | None] | web.Response":
+    """The ``(answers, reason)`` an answer body asks for, or the 400 refusing it.
 
-    Body: ``{answers: {question: answer}}``, or ``{"dismissed": true}`` to
-    unblock the caller with no answer.
+    Shared by ``POST /api/ask-question/{ask_id}/answer`` and the app-facing
+    ``POST /api/chat/slots/{slot}/question/answer`` so both bound and coerce an
+    answer the same way.
     """
-    state: DashboardState = request.app["state"]
-    deny = _deny_app_token(request, "ask_question_answer")
-    if deny is not None:
-        return deny
-    deny = _deny_non_owner(request, "ask_question_answer")
-    if deny is not None:
-        return deny
-    ask_id = request.match_info["ask_id"]
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response(
-            {"error": "invalid JSON", "code": "invalid_json"}, status=400
-        )
-    if not isinstance(body, dict):
-        return web.json_response(
-            {"error": "body must be a JSON object", "code": "invalid_body"}, status=400
-        )
-
     reason: str | None = None
     if body.get("dismissed"):
         answers: dict[str, str] | None = None
@@ -416,7 +539,11 @@ async def api_ask_question_answer(request: web.Request) -> web.Response:
         # ("queued"), so the agent neither reads the question as declined nor
         # waits for a message that has not arrived yet.
         raw_reason = body.get("reason")
-        reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _ASK_SEND_REASONS else "dismissed"
+        reason = (
+            raw_reason
+            if isinstance(raw_reason, str) and raw_reason in _ASK_SEND_REASONS
+            else "dismissed"
+        )
     else:
         raw = body.get("answers")
         if not isinstance(raw, dict) or not raw:
@@ -475,7 +602,54 @@ async def api_ask_question_answer(request: web.Request) -> web.Response:
                 status=400,
             )
 
-    if not state.resolve_question(ask_id, answers, reason=reason):
+    return answers, reason
+
+
+def _resolve_or_not_found(
+    state: DashboardState,
+    ask_id: str,
+    answers: dict[str, str] | None,
+    reason: str | None,
+    *,
+    request: web.Request | None = None,
+    body: dict | None = None,
+) -> web.Response:
+    """Resolve *ask_id* and answer ``{"ok": true}``, or the 404 for a gone ask.
+
+    With *request* (the browser answer route), the verified responder and the
+    body's ``response_id`` ride into the resolution through the shared decision
+    registry, so two collaborators answering at once settle it once.
+    """
+    responder = None
+    response_id = ""
+    if request is not None:
+        from kiro_crew.shared_crew import decisions as shared_decisions
+
+        response_id, response_id_ok = shared_decisions.read_response_id(body or {})
+        if not response_id_ok:
+            return web.json_response(
+                {"error": "invalid response_id", "code": "invalid_response_id"}, status=400
+            )
+        responder = shared_decisions.request_principal(request)
+    if not state.resolve_question(
+        ask_id, answers, reason=reason, responder=responder, response_id=response_id
+    ):
+        if request is not None:
+            # A different answer that lost the race is audited as the conflict.
+            late = shared_decisions.decisions_for(state)
+            decision_id = shared_decisions.question_decision_id(ask_id)
+            settled = shared_decisions.lost_race_reply(
+                (
+                    late.classify_late(
+                        decision_id, response_id, shared_decisions.request_principal(request)
+                    )
+                    if response_id
+                    else late.classify(decision_id, response_id)
+                ),
+                response_id,
+            )
+            if settled is not None:
+                return shared_decisions.respond(settled)
         recorded_reason = state.recent_question_resolutions().get(ask_id)
         if recorded_reason:
             return web.json_response(
@@ -496,6 +670,35 @@ async def api_ask_question_answer(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def api_ask_question_answer(request: web.Request) -> web.Response:
+    """POST /api/ask-question/{ask_id}/answer — resolve a pending question.
+
+    Body: ``{answers: {question: answer}}``, or ``{"dismissed": true}`` to
+    unblock the caller with no answer.
+    """
+    state: DashboardState = request.app["state"]
+    deny = _deny_app_token(request, "ask_question_answer")
+    if deny is not None:
+        return deny
+    deny = _deny_non_collaborator(request, "ask_question_answer")
+    if deny is not None:
+        return deny
+    ask_id = request.match_info["ask_id"]
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"error": "body must be a JSON object", "code": "invalid_body"}, status=400
+        )
+    parsed = _parse_answer_body(body)
+    if isinstance(parsed, web.Response):
+        return parsed
+    answers, reason = parsed
+    return _resolve_or_not_found(state, ask_id, answers, reason, request=request, body=body)
+
+
 # ── Agent asks: the blocking MCP ``ask_question`` ─────────────────────────────
 #
 # ``POST /api/agent-ask/open``, ``/api/agent-ask/{ask_id}/wait`` and
@@ -511,11 +714,16 @@ async def api_ask_question_answer(request: web.Request) -> web.Response:
 # own key and has no dashboard slot, so it can never address its parent's tab.
 
 
+def _claimed_session(request: web.Request) -> str:
+    """The session key the caller names, before :func:`_attested_session` vouches for it."""
+    return request.headers.get("X-Session-Key", "").strip()
+
+
 async def _attested_session(request: web.Request) -> str | None:
     """The caller's session key when this transport can vouch for it, else None."""
     if request.get("internal_auth") is not True:
         return None
-    session_key = request.headers.get("X-Session-Key", "").strip()
+    session_key = _claimed_session(request)
     if not session_key:
         return None
     # Attestation reads key files, so it runs off the event loop.
@@ -554,9 +762,7 @@ def _unattested(request: web.Request, operation: str) -> web.Response:
         request,
         operation,
         message,
-        web.json_response(
-            {"error": message, "code": "session_unattested"}, status=403
-        ),
+        web.json_response({"error": message, "code": "session_unattested"}, status=403),
     )
 
 
@@ -566,9 +772,14 @@ async def api_agent_ask_open(request: web.Request) -> web.Response:
     Body: ``{questions: [...], ask_id?}``. Responds ``{ask_id, clients}``. A
     caller-chosen ``ask_id`` makes a retried open idempotent for its owner.
     ``clients: 0`` means no dashboard is attached; nothing stays open and the
-    tool reports that no card could be shown.
+    tool reports that no card could be shown. So does a question from a Bot's job
+    wake, even when the wake was stopped and a typed turn opened while it waited.
     """
+    from kiro_crew.dashboard.handlers.browser_card_ask import arrived_asking_nobody, note_arrival
+
     state: DashboardState = request.app["state"]
+    # Before any await: the key is the one attestation reads, and the mark only refuses.
+    note_arrival(state, _claimed_session(request), request)
     session_key = await _attested_session(request)
     if session_key is None:
         return _unattested(request, "agent_ask_open")
@@ -580,24 +791,29 @@ async def api_agent_ask_open(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "body must be a JSON object", "code": "invalid_body"}, status=400
         )
+    slot_key = _slot_key_from_session(state, session_key)
     # A surfaced channel session answers to its channel, so the owner's card must not feed it.
-    if not session_key.startswith("dashboard:"):
+    # A Task Runner result chat is the owner's own tab, on a session minted for it.
+    if not (
+        session_key.startswith("dashboard:")
+        or _runs_on_its_own_session(state, slot_key, session_key)
+    ):
         message = "only dashboard sessions can ask the owner"
         return _denied(
             request,
             "agent_ask_open",
             message,
-            web.json_response(
-                {"error": message, "code": "not_dashboard_session"}, status=403
-            ),
+            web.json_response({"error": message, "code": "not_dashboard_session"}, status=403),
             session_key=session_key,
         )
-    slot_key = _slot_key_from_session(session_key)
     if not slot_key or slot_key not in state._slots:
         return web.json_response(
             {"error": "no dashboard tab for this session", "code": "slot_not_found"},
             status=404,
         )
+    refused = _crew_worker_refusal(state, slot_key, session_key)
+    if refused is not None:
+        return refused
     try:
         questions = validate_ask_user_question(body)
     except ValidationError as exc:
@@ -608,7 +824,9 @@ async def api_agent_ask_open(request: web.Request) -> web.Response:
     elif isinstance(requested, str) and _ASK_ID_RE.fullmatch(requested):
         ask_id = requested
     else:
-        return web.json_response({"error": "ask_id must be 32 hex chars", "code": "invalid_ask_id"}, status=400)
+        return web.json_response(
+            {"error": "ask_id must be 32 hex chars", "code": "invalid_ask_id"}, status=400
+        )
     existing = state._agent_asks.get(ask_id)
     if existing is not None:
         # The ask is still registered, as when its owner retries an open whose reply was lost.
@@ -619,18 +837,22 @@ async def api_agent_ask_open(request: web.Request) -> web.Response:
                 request,
                 "agent_ask_open",
                 message,
-                web.json_response(
-                    {"error": message, "code": "ask_id_conflict"}, status=409
-                ),
+                web.json_response({"error": message, "code": "ask_id_conflict"}, status=409),
                 session_key=session_key,
             )
         return web.json_response({"ask_id": ask_id, "clients": 1})
+    brief: dict[str, str] | None = None
     try:
-        clients = await state.open_agent_ask(ask_id, slot_key, session_key, questions)
+        if arrived_asking_nobody(request):
+            clients: int | None = 0
+        else:
+            brief = validate_ask_brief(body)
+            # A card with no brief is opened exactly as it always was.
+            clients = await state.open_agent_ask(
+                ask_id, slot_key, session_key, questions, **({"brief": brief} if brief else {})
+            )
     except ValueError as exc:
-        return web.json_response(
-            {"error": str(exc), "code": "duplicate_question_key"}, status=400
-        )
+        return web.json_response({"error": str(exc), "code": "duplicate_question_key"}, status=400)
     try:
         if clients is None:
             outcome = "capacity"
@@ -655,6 +877,25 @@ async def api_agent_ask_open(request: web.Request) -> web.Response:
             },
             status=429,
         )
+    if clients:
+        # The open card, as a note a chat app can carry (behind the
+        # bridge_approvals preview); scheduled, never awaited.
+        from kiro_crew.notifications.bridge_question_note import schedule_pending_question
+
+        opened = state._agent_asks.get(ask_id) or {}
+        slot = state._slots.get(slot_key)
+        schedule_pending_question(
+            state,
+            ask_id=ask_id,
+            slot_key=slot_key,
+            session_key=session_key,
+            questions=opened.get("questions") or questions,
+            session_title=str(getattr(slot, "display_title", "") or ""),
+            # The card's own copy, redacted whole when the card was stored, before the
+            # note cuts it: a cut first could leave a credential too short to match.
+            brief=(getattr(state, "_pending_questions", {}).get(ask_id) or {}).get("brief") or None,
+            ttl_s=float(state._AGENT_ASK_WINDOW_DEFAULT),
+        )
     return web.json_response({"ask_id": ask_id if clients else "", "clients": clients})
 
 
@@ -678,15 +919,15 @@ async def api_agent_ask_wait(request: web.Request) -> web.Response:
                 request,
                 "agent_ask_wait",
                 message,
-                web.json_response(
-                    {"error": message, "code": "question_not_found"}, status=404
-                ),
+                web.json_response({"error": message, "code": "question_not_found"}, status=404),
                 session_key=session_key,
             )
         return web.json_response(
             {"error": "no such ask for this session", "code": "question_not_found"},
             status=404,
         )
+    if isinstance(outcome, dict) and outcome.get("status") == "answered":
+        _answer_reaches_turn(state, session_key)
     return web.json_response(outcome)
 
 
@@ -705,9 +946,7 @@ async def api_agent_ask_withdraw(request: web.Request) -> web.Response:
                 request,
                 "agent_ask_withdraw",
                 message,
-                web.json_response(
-                    {"error": message, "code": "question_not_found"}, status=404
-                ),
+                web.json_response({"error": message, "code": "question_not_found"}, status=404),
                 session_key=session_key,
             )
         return web.json_response(

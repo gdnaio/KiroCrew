@@ -17,6 +17,7 @@ import {
 import { api } from '../api/client'
 import { Badge } from '../components/ui'
 import ErrorNotice from '../components/ErrorNotice'
+import { useConfirm } from '../components/ConfirmDialog'
 import SimpleSelect from '../components/SimpleSelect'
 import { framablePreviewUrl, safeHttpUrl } from '../lib/safeUrl'
 import { useCloudDeploymentEnabled } from '../hooks/useCloudDeploymentEnabled'
@@ -219,13 +220,15 @@ function LiveSiteFrame({ url, slug }: { url: string; slug: string }) {
  * token-gated base URL when the app's local copy is servable, null otherwise.
  * Shared react-query key with the gallery thumb so detail + gallery mint one
  * token per slug per TTL window. */
-export function useAppPreview(slug: string, enabled: boolean) {
-  const { data } = useQuery<{ available: boolean; base?: string; remote_framable?: boolean }>({
-    queryKey: ['webapp-preview', slug],
+export function useAppPreview(slug: string, enabled: boolean, publicUrl = '') {
+  const { data } = useQuery<{ available: boolean; base?: string; remote_framable?: boolean; remote_url?: string }>({
+    // The URL is in the key: a new deployment URL asks the gateway again instead
+    // of waiting out a verdict about the old one.
+    queryKey: ['webapp-preview', slug, publicUrl.trim()],
     queryFn: async () => {
       const r = await fetch(`/api/artifacts/${encodeURIComponent(slug)}/app-preview`)
       if (!r.ok) return { available: false }
-      return (await r.json()) as { available: boolean; base?: string; remote_framable?: boolean }
+      return (await r.json()) as { available: boolean; base?: string; remote_framable?: boolean; remote_url?: string }
     },
     staleTime: 5 * 60_000,
     // The backend token expires after 15 minutes and staleTime alone never
@@ -237,12 +240,14 @@ export function useAppPreview(slug: string, enabled: boolean) {
   })
   return {
     base: data?.available && data.base ? data.base : null,
-    // Only trust a remote CloudFront iframe when the gateway probed the
-    // deployed site's headers and confirmed browsers will frame it —
+    // Only trust a remote CloudFront iframe when the gateway confirmed this
+    // install deployed the host and probed that browsers will frame it —
     // pre-existing base stacks still send X-Frame-Options: SAMEORIGIN, which
     // renders as a silent blank. Anything short of an explicit "yes" (probe
-    // failure, legacy response, still loading) falls to the hero.
-    remoteFramable: data?.remote_framable === true,
+    // failure, legacy response, still loading) falls to the hero. The URL is
+    // the one the gateway vetted; callers frame it only while it still equals
+    // the artifact's public_url, so a URL rewritten after the answer is not.
+    remoteUrl: data?.remote_framable === true && data.remote_url ? data.remote_url : null,
   }
 }
 
@@ -307,6 +312,16 @@ export default function WebAppArtifactCard({
     ttlProgressPct(lc?.expires_at ?? null, lc?.ttl_hours ?? 0),
   )
   const queryClient = useQueryClient()
+  const { confirm, cancel, confirmDialog, confirmOpen } = useConfirm()
+  // Consent and teardown callbacks belong to the displayed deployment.
+  const activeSlug = useRef<string | null>(null)
+  useEffect(() => {
+    activeSlug.current = artifact.slug
+    return () => {
+      activeSlug.current = null
+      cancel()
+    }
+  }, [artifact.slug, cancel])
 
   // Live countdown timer. Eagerly resync on every lifecycle change (e.g. a
   // post-teardown refetch flipping status to 'expired') and depend on stable
@@ -339,12 +354,13 @@ export default function WebAppArtifactCard({
   }, [arch])
 
   const teardownMut = useMutation({
-    mutationFn: () => api.artifactTeardown(artifact.slug),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['artifact', artifact.slug] })
-      onTornDown?.()
+    mutationFn: ({ slug }: { slug: string; onTornDown?: () => void }) => api.artifactTeardown(slug),
+    onSuccess: (_data, target) => {
+      queryClient.invalidateQueries({ queryKey: ['artifact', target.slug] })
+      if (activeSlug.current === target.slug) target.onTornDown?.()
     },
   })
+  const teardownBlocked = useRef(false)
 
   const [urlCopied, setUrlCopied] = useState(false)
   const handleCopy = useCallback(async () => {
@@ -393,7 +409,7 @@ export default function WebAppArtifactCard({
   // Local-first preview: the app's local copy (like html/widget artifacts)
   // beats iframing the remote deployment — no dependency on remote frame
   // headers, CDN propagation, or the deployment even existing.
-  const { base: previewBase, remoteFramable } = useAppPreview(artifact.slug, !!meta)
+  const { base: previewBase, remoteUrl } = useAppPreview(artifact.slug, !!meta, meta?.deploy_target?.public_url || '')
   // The direct deploy. Its `needsAgent` flag is what turns the button below into
   // the chat hand-off — and only after the backend has said this app has no built
   // static root to publish, so the honest label appears instead of a "Deploy"
@@ -416,37 +432,69 @@ export default function WebAppArtifactCard({
     navigate('/chat')
   }, [navigate, artifact.slug, deployProfile, defaultProfile, meta?.deploy_target?.profile])
 
+  // The card can expire while its confirmation remains open.
+  teardownBlocked.current = !meta || lc?.status === 'expired'
+    || countdown === 'expired' || teardownMut.isPending
+
   // Guard AFTER all hooks so the hook call order never changes between renders.
   if (!meta) {
-    return <div className="text-muted text-sm p-4">{i18nT('components.webAppArtifactCard.no_app_metadata_available')}</div>
+    return (
+      <div className="text-muted text-sm p-4">
+        {confirmDialog}
+        {i18nT('components.webAppArtifactCard.no_app_metadata_available')}
+      </div>
+    )
   }
 
   const { deploy_target, architecture, lifecycle, cost, origin_session } = meta
   const safeUrl = safeHttpUrl(deploy_target.public_url)
-  const isExpired = lifecycle.status === 'expired' || teardownMut.isSuccess || countdown === 'expired'
+  // Mutation state survives a card's switch to another deployment.
+  const ownTeardown = teardownMut.variables?.slug === artifact.slug
+  const isExpired = lifecycle.status === 'expired'
+    || (teardownMut.isSuccess && ownTeardown)
+    || countdown === 'expired'
   const isDeploying = lifecycle.status === 'deploying'
   // Not deployed yet: no live http(s) URL, not expired, not mid-deploy → show the
   // Deploy affordance instead of the infra control card (artifact-first model —
   // the app artifact exists before any deploy).
   const notDeployed = !deploy_target.public_url && !isExpired && !isDeploying
-  const frameUrl = !isExpired && !isDeploying && remoteFramable ? framablePreviewUrl(deploy_target.public_url) : null
+  const frameUrl = !isExpired && !isDeploying && remoteUrl === (deploy_target.public_url || '').trim()
+    ? framablePreviewUrl(remoteUrl)
+    : null
   const costLabel = cost.model === 'ttl-window'
     ? i18nT('components.webAppArtifactCard.estimated_cost_over_ttl_window', { hours: cost.window_hours })
     : i18nT('components.webAppArtifactCard.estimated_monthly_cost')
 
-  const handleTeardown = () => {
-    const resourceList = architecture.resources
-      .map((r: { type: string; id: string }) => `  ${r.type}: ${r.id}`)
-      .join('\n')
-    const msg = i18nT('components.webAppArtifactCard.tear_down_confirm', { resources: resourceList })
-    if (!window.confirm(msg)) return
-    teardownMut.mutate()
+  const handleTeardown = async () => {
+    if (confirmOpen) return
+    const target = { slug: artifact.slug, onTornDown }
+    // Split at a catalog-only marker so resource names cannot add paragraphs.
+    const resourceMarker = '\0'
+    const [beforeResources = '', afterResources = ''] = i18nT('components.webAppArtifactCard.tear_down_confirm', {
+      resources: resourceMarker,
+    }).split(resourceMarker).map(part => part.trim())
+    if (await confirm({
+      title: i18nT('components.webAppArtifactCard.tear_down_confirm_button'),
+      body: (
+        <>
+          {beforeResources && <p className="m-0">{beforeResources}</p>}
+          <ul className="list-disc pl-5 my-3">
+            {architecture.resources.map((resource, index) => <li key={index}>{resource.type}: {resource.id}</li>)}
+          </ul>
+          {afterResources && <p className="m-0">{afterResources}</p>}
+        </>
+      ),
+      confirmLabel: i18nT('components.webAppArtifactCard.tear_down_confirm_button'),
+    }) !== true) return
+    if (teardownBlocked.current) return
+    teardownMut.mutate(target)
   }
 
   // ---------------------------------------------------------------- not deployed
   if (notDeployed) {
     return (
       <div className="space-y-4">
+        {confirmDialog}
         {/* Hero CTA: the artifact exists, the infra doesn't — invite the deploy. */}
         <div className="rounded-xl border border-border bg-gradient-to-br from-accent-subtle via-card to-card p-5">
           <div className="flex items-start justify-between gap-3">
@@ -569,6 +617,7 @@ export default function WebAppArtifactCard({
   // ------------------------------------------------------- deployed / expired
   return (
     <div className="space-y-4">
+      {confirmDialog}
       {/* Browser-framed hero: chrome bar (URL + actions) over the live site
           preview. Expired deployments show a tombstone instead — a dead URL
           must never render as something that looks alive. */}
@@ -731,14 +780,14 @@ export default function WebAppArtifactCard({
             aria-label={i18nT('components.webAppArtifactCard.cancel_tear_down')}
           >
             <Trash2 className="lucide-inline" />
-            {teardownMut.isPending ? i18nT('components.webAppArtifactCard.tearing_down') : i18nT('components.webAppArtifactCard.cancel_tear_down')}
+            {teardownMut.isPending && ownTeardown ? i18nT('components.webAppArtifactCard.tearing_down') : i18nT('components.webAppArtifactCard.cancel_tear_down')}
           </button>
           <span className="text-[10px] text-muted">{i18nT('components.webAppArtifactCard.owner_only_confirm_gated')}</span>
         </div>
       </div>
 
       {/* No hand-off: on the artifact page this card sits beside the comments sidebar, whose composer draft is local state the hand-off would discard. */}
-      {teardownMut.error && (
+      {teardownMut.error && ownTeardown && (
         <ErrorNotice
           title={i18nT('components.webAppArtifactCard.teardown_failed')}
           message={teardownMut.error instanceof Error

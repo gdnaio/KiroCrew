@@ -1,11 +1,15 @@
 #!/bin/sh
-# KiroCrew first-time setup script (public build)
+# Kiro Crew first-time setup script (public build, contributor / from-source layout)
 # Usage: source setup.sh   (bash or zsh), or: bash setup.sh
+#
+# Builds the clone it sits in, so the install follows the clone's branch (`main`
+# is the Nightly lane). For Stable on a laptop or server, use the signed wheel:
+#   curl -fsSL https://download.crew.kiro.dev/cli.sh | sh
 #
 # Sets up KiroCrew using only public tooling:
 #   1. Node.js (via ensure-node.sh)
 #   2. Optional tools (git-lfs, ffmpeg for voice)
-#   3. Optional ACP adapter + Kiro CLI prerequisite disclosure
+#   3. Optional ACP adapter + the default agent's sign-in hint
 #   4. Build frontend (npm/vite) + backend (pip)
 #   5. PATH config
 #   6. Agent config (kirocrew setup --agent-only)
@@ -20,7 +24,9 @@ else
 fi
 cd "$_kirocrew_dir" || return 1
 
-ACP_NPM_PKG="@agentclientprotocol/claude-agent-acp"
+# ACP_NPM_PKG and acp_adapter_spec (the exact pinned version).
+# shellcheck source=scripts/lib/acp-adapter-pin.sh
+. "$_kirocrew_dir/scripts/lib/acp-adapter-pin.sh"
 
 echo "👻 KiroCrew Setup"
 echo ""
@@ -151,30 +157,26 @@ if ! _check ffmpeg; then
 fi
 echo ""
 
-# ── 3. Optional ACP adapter and Kiro CLI prerequisite ──
+# ── 3. Optional ACP adapter and the default agent ──
 
 echo "── Step 3: Agent Backends ──"
 if _check claude-agent-acp; then
     echo "  ✅ claude-agent-acp ($(which claude-agent-acp))"
 elif _check npm; then
-    echo "  → Installing $ACP_NPM_PKG via npm..."
-    if npm install -g "$ACP_NPM_PKG" >/dev/null 2>&1; then
-        echo "  ✅ claude-agent-acp installed"
+    if ! ACP_NPM_SPEC="$(acp_adapter_spec "$_kirocrew_dir")"; then
+        echo "  ⚠️  Could not read the pinned $ACP_NPM_PKG version (packaging/acp-adapters/package.json) — skipping"
     else
-        echo "  ⚠️  npm i -g $ACP_NPM_PKG failed — install it manually before selecting this backend"
+        echo "  → Installing $ACP_NPM_SPEC via npm..."
+        if npm install -g "$ACP_NPM_SPEC" >/dev/null 2>&1; then
+            echo "  ✅ claude-agent-acp installed"
+        else
+            echo "  ⚠️  npm i -g $ACP_NPM_SPEC failed — install it manually before selecting this backend"
+        fi
     fi
 else
     echo "  ⚠️  npm not found — install the optional agent backend later:"
-    echo "       npm i -g $ACP_NPM_PKG"
+    echo "       npm i -g $(acp_adapter_spec "$_kirocrew_dir" || printf '%s@<version>' "$ACP_NPM_PKG")"
 fi
-if _check kiro-cli; then
-    echo "  ✅ kiro-cli ($(which kiro-cli))"
-else
-    echo "  ⚠️  Kiro CLI is required for the default agent."
-    echo "       Install it separately from https://kiro.dev/cli/"
-fi
-echo "  Sign in separately with: kiro-cli login"
-echo "  This script does not install Kiro CLI or handle sign-in."
 echo ""
 
 # ── 4. Build (npm/vite frontend + pip backend) ──
@@ -251,6 +253,25 @@ else
     cd - > /dev/null 2>&1
     return 1 2>/dev/null || exit 1
 fi
+# Every KAS spawn runs the built-in KAS engine (acp/kas_route.py), so setup
+# never ends without it. `--if-in-use` exits 0 on a host that cannot run it. A
+# failure is recorded here and fails setup at the very end, after the remaining
+# steps, so the retry is the only thing left to do.
+_kc_kas_failed=0
+echo "→ Installing the built-in KAS engine (kirocrew kas install)..."
+if ! "$_venv/bin/kirocrew" kas install --if-in-use; then
+    _kc_kas_failed=1
+    echo "  ❌ Could not install the built-in KAS engine (setup continues, then fails at the end)"
+fi
+# A host the engine cannot run on (an old glibc, an OS or CPU with no published
+# build) has no Kiro agent, so say that another harness is the way on.
+if [ -n "$("$_venv/bin/python" -c 'from kiro_crew.agent_sdk.kas_bundle import host_unsupported_reason; print(host_unsupported_reason())' 2>/dev/null)" ]; then
+    echo "  ⚠  This host cannot run the built-in KAS engine, so it has no Kiro agent."
+    echo "       Pick another agent harness in Settings > Agent Harness."
+else
+    echo "  The default agent runs Kiro Crew's built-in KAS engine."
+    echo "  Sign in separately with: kirocrew kas login (or from the dashboard)"
+fi
 # Symlink CLI so `kirocrew` works on PATH
 mkdir -p "$HOME/.local/bin"
 ln -sf "$_venv/bin/kirocrew" "$HOME/.local/bin/kirocrew"
@@ -272,15 +293,12 @@ _path_line="export PATH=\"\$HOME/.local/bin:\$PATH\""
 _add_to_rc() {
     _rc="$1"
     if [ ! -f "$_rc" ]; then return; fi
-    if grep -qF "$_path_line" "$_rc" 2>/dev/null; then
+    if LC_ALL=C command grep -qxF "$_path_line" "$_rc" 2>/dev/null; then
         echo "  ✅ Already in $_rc"
         return
     fi
-    # Remove any old KiroCrew PATH entry and replace with current
-    if grep -qF "KiroCrew" "$_rc" 2>/dev/null; then
-        sed -i.bak '/# KiroCrew/d;/KiroCrew.*bin/d;/\.local\/bin/d' "$_rc"
-        rm -f "${_rc}.bak"
-    fi
+    # Every line already in the file may be the person's, .local/bin ones
+    # included, so it is asked first and only appended to.
     printf "→ Add ~/.local/bin to PATH permanently in %s? [Y/n] " "$_rc"
     read _answer
     case "${_answer:-Y}" in
@@ -316,3 +334,8 @@ echo "    Install ollama (https://ollama.com), then: ollama pull qwen3-embedding
 
 # Cleanup
 cd - > /dev/null 2>&1
+if [ "$_kc_kas_failed" -eq 1 ]; then
+    echo ""
+    echo "  ❌ The built-in KAS engine is not installed. Retry when online: kirocrew kas install"
+    return 1 2>/dev/null || exit 1
+fi

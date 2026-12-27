@@ -183,6 +183,81 @@ class TestProjectGroup:
         assert "[PROJECT] Active project directory: /tmp/proj" in on
         assert "[PROJECT] Active project directory" not in off
 
+    def test_remote_session_names_the_guest_directory_not_the_gateway_project(
+        self, tmp_path, monkeypatch
+    ):
+        from kiro_crew import session_environment as se
+
+        se.remember_remote_workspace("s-remote", "Coder MicroVM", "/workspace/crew-session")
+        se.remember_remote_memory("s-remote", 6 * 1024**3, 16 * 1024**3)
+        # Force the resource line on so its gateway qualifier is exercised too.
+        status = type(
+            "S",
+            (),
+            {
+                # The builder asks for the remote wording for a remote session,
+                # and hands it the cached reading of the workspace machine.
+                "context_line": lambda self, remote=False, workspace_memory=None: (
+                    f"[RESOURCES] The gateway machine is tight (remote-scoped, "
+                    f"workspace={workspace_memory})."
+                    if remote
+                    else "[RESOURCES] Host memory is tight (~3 GB free)."
+                ),
+                "posture": "tight",
+                "available_gb": 3.0,
+                "pressure_gb": 4.0,
+            },
+        )()
+        monkeypatch.setattr("kiro_crew.resource_status.probe", lambda: status)
+        try:
+            b = _builder(tmp_path)
+            msg, _ = b.build_message("hi", True, "s-remote", project="/Users/me/repo")
+            off, _ = b.build_message(
+                "hi",
+                True,
+                "s-remote",
+                project="/Users/me/repo",
+                context_groups=ALL_GROUPS - {CONTEXT_GROUP_PROJECT},
+            )
+        finally:
+            se.forget_remote_workspace("s-remote")
+        assert "remote environment (Coder MicroVM)" in msg
+        assert "/workspace/crew-session" in msg
+        assert "[PROJECT] Active project directory: /Users/me/repo" not in msg
+        assert (
+            f"[RESOURCES] The gateway machine is tight (remote-scoped, "
+            f"workspace={(6 * 1024**3, 16 * 1024**3)})."
+        ) in msg
+        assert "Host memory is tight" not in msg
+        assert "remote environment" not in off
+        # Forgotten (switched back to local): the plain line returns.
+        local, _ = b.build_message("hi", True, "s-remote", project="/Users/me/repo")
+        assert "[PROJECT] Active project directory: /Users/me/repo" in local
+
+    def test_resources_off_switch_starts_no_remote_read(self, tmp_path, monkeypatch):
+        from kiro_crew import session_environment as se
+
+        reads = []
+        monkeypatch.setattr(se, "refresh_remote_memory_soon", lambda key: reads.append(key))
+        status = type(
+            "S",
+            (),
+            {
+                "context_line": lambda self, remote=False, workspace_memory=None: "",
+                "posture": "ample",
+                "available_gb": 30.0,
+                # The documented [RESOURCES] off switch.
+                "pressure_gb": 0.0,
+            },
+        )()
+        monkeypatch.setattr("kiro_crew.resource_status.probe", lambda: status)
+        se.remember_remote_workspace("s-off", "Coder MicroVM", "/workspace/crew-session")
+        try:
+            _builder(tmp_path).build_message("hi", True, "s-off", project="/Users/me/repo")
+        finally:
+            se.forget_remote_workspace("s-off")
+        assert reads == []
+
 
 class TestEpisodicMemoryGate:
     """Episodes ride in the budgeted activity block; both halves follow inheritance."""
@@ -192,9 +267,9 @@ class TestEpisodicMemoryGate:
         store = builder.get_memory_for(None)
         store._vector_store = SimpleNamespace(
             get_episodic_context=lambda query_text, cap: "[EPISODIC-SENTINEL]",
-            get_semantic_context=lambda query_text, cap, facts_only=False: "",
+            get_semantic_context=lambda query_text, cap, facts_only=False, **_stage_modes: "",
             get_preferences_context=lambda query_text="", cap=0: "[PREFERENCE-SENTINEL]",
-            get_lessons_context=lambda query_text, cap, project_dir=None, recall_query=None, background=False, hard_cap=0, directive_budget=0, experience_budget=0: "",
+            get_lessons_context=lambda query_text, cap, project_dir=None, recall_query=None, background=False, hard_cap=0, directive_budget=0, experience_budget=0, **_stage_modes: "",
             startup_lesson_query=lambda query_text: None,
             has_any_lesson=lambda: True,
         )
@@ -248,3 +323,131 @@ class TestContextScopeMarker:
         assert "project (" in scope
         assert "memory (" not in scope
         assert "lessons (" not in scope
+
+
+class TestSubagentCriticalRules:
+    """A sub-agent's reply goes to its parent agent, not to a chat UI.
+
+    The channel variant tells the model to end choices with an [OPTIONS:] line
+    that "renders interactive buttons in the UI", which contradicts the spawn
+    prefix's "Do NOT include [OPTIONS: ...]" and makes children end reports
+    with button rows meant for a person.
+    """
+
+    _UI_CLAUSES = (
+        "you MUST end your response",
+        "renders interactive buttons",
+        "UI file viewer",
+        "click-to-copy chip",
+        "option label",
+        "the user can see what changed",
+    )
+
+    def test_subagent_key_gets_the_subagent_variant(self, tmp_path):
+        ctx = _builder(tmp_path).build_session_context(session_key="subagent:abc")
+        rules = context_module._CRITICAL_RULES_SUBAGENT
+        assert ctx.startswith(rules)
+        for clause in self._UI_CLAUSES:
+            assert clause not in rules, clause
+        assert "absolute path" in rules
+        assert "Do not assume anyone's gender." in rules
+
+    def test_the_runtime_block_has_no_sentence_for_a_person(self, tmp_path):
+        """A child's reader is its parent: it keeps its two identity lines, not the advice
+        on suggesting another interface to a user."""
+        builder = _builder(tmp_path)
+        child = builder.build_session_context(session_key="subagent:abc")
+        person = builder.build_session_context(session_key="dashboard:x")
+
+        head = "[CURRENT AGENT] kirocrew\n[RUNTIME] KiroCrew subagent\n\n"  # brand-ok: prompt bytes
+        assert head in child
+        assert "You ARE this agent running in" not in child
+        line = "You ARE this agent running in KiroCrew dashboard."  # brand-ok: prompt bytes
+        assert line in person
+
+    def test_other_runtimes_keep_their_variants(self):
+        assert context_module._critical_rules_for("dashboard:x", None) == (
+            context_module._CRITICAL_RULES
+        )
+        assert context_module._critical_rules_for("cron:x", None) == (
+            context_module._CRITICAL_RULES_CHANNEL
+        )
+
+    def test_subagent_rules_carry_one_options_mention(self):
+        """The done-report clause's [OPTIONS:] half has no reader in a child; the rest stays."""
+        from kiro_crew.context_assembly import output_contract as oc
+
+        rules = oc._CRITICAL_RULES_SUBAGENT
+        assert rules.count("[OPTIONS:") == 1
+        assert "no [OPTIONS:] unless" not in rules
+        assert "this outranks the [OPTIONS:] rule" not in rules
+        assert oc._ASK_DONE_REPORT not in rules
+        assert (
+            "A report of done work is a statement; an offer of more work is one plain "
+            "sentence, made once. "
+        ) in rules
+        assert oc._ASK_CASES in rules and oc._ASK_SAFETY in rules
+        # One path line, not two.
+        assert rules.count("absolute path") == 1
+        assert (
+            "Name every file you change or reference by its absolute path, never a "
+            "relative path or bare filename. Do not paste the diff of a change unless "
+            "your task asks for it.\n"
+        ) in rules
+
+    def test_ask_core_is_its_three_parts(self):
+        from kiro_crew.context_assembly import output_contract as oc
+
+        assert oc.ASK_CORE == oc._ASK_CASES + oc._ASK_DONE_REPORT + oc._ASK_SAFETY
+
+    def test_a_subagent_is_never_given_an_ask_held_twin(self):
+        """A child keeps its own variant whatever carries the policy beside it."""
+        from kiro_crew.context_assembly import output_contract as oc
+
+        agent = "kirocrew-worker"
+        held = {f"template://{agent}#prompt": "charter\n\n" + oc.ASK_CORE}
+        assert (
+            oc._critical_rules_for(
+                "subagent:abc",
+                None,
+                agent=agent,
+                provider_type="kas",
+                held=held,
+                agent_prompt=oc.ASK_CORE,
+            )
+            is oc._CRITICAL_RULES_SUBAGENT
+        )
+
+    def test_subagent_rules_survive_marker_neutralization(self, tmp_path):
+        """build_message must recognise the new block as the trusted prefix,
+        otherwise its own [END CRITICAL RULES] marker is scrubbed."""
+        msg, _ = _builder(tmp_path).build_message(
+            "sub task",
+            True,
+            session_key="subagent:abc",
+            interactive=False,
+        )
+        # The final message folds the heading's em dash to "--", so check the
+        # body and the closing marker rather than the raw constant.
+        assert "Your reply goes to the agent or script that started you" in msg
+        assert "[END CRITICAL RULES]" in msg
+        assert "renders interactive buttons" not in msg
+
+
+class TestSessionContextOpener:
+    """The [SESSION CONTEXT] opener must not claim content the parent withheld."""
+
+    _CLAIM = "This is your memory, lessons, and conversation history"
+
+    def test_default_opener_names_memory_and_lessons(self, tmp_path):
+        msg, _ = _builder(tmp_path).build_message("q", True, "subagent:abc", interactive=False)
+        assert self._CLAIM in msg
+
+    def test_neutral_opener_when_every_group_is_withheld(self, tmp_path):
+        msg, _ = _builder(tmp_path).build_message(
+            "q", True, "subagent:abc", interactive=False, context_groups=frozenset()
+        )
+        assert self._CLAIM not in msg
+        assert "rules and runtime facts for this turn" in msg
+        assert "CURRENT USER REQUEST below" in msg
+        assert "[END OF SESSION CONTEXT]" in msg

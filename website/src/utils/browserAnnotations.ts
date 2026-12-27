@@ -9,6 +9,8 @@
  * `browserAnnotations.prompt.ts`.
  */
 
+import { sliceCodePoints } from './codePoints'
+
 /** Window event: the panel hands a finished annotation set to ChatPage --
  *  `{ slot, files, draft }`. ChatPage uploads the files into the composer's
  *  attachments and puts `draft` into the composer text (NOT sent), so the
@@ -31,7 +33,6 @@ export interface AnnotationItem {
   tag: string
   role: string
   name: string
-  text: string
   selector: string
   detached: boolean
 }
@@ -41,19 +42,19 @@ const LABEL_MAX = 40
 
 function truncate(s: string, max: number = LABEL_MAX): string {
   const t = s.replace(/\s+/g, ' ').trim()
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t
+  return t.length > max ? `${sliceCodePoints(t, 0, max - 1)}…` : t
 }
 
-/** The element's human label: accessible name first, visible text second. */
-export function annotationLabel(a: Pick<AnnotationItem, 'name' | 'text'>): string {
-  return truncate(a.name || a.text || '')
+/** The element's human label: its accessible name, which falls back to its text in the page. */
+export function annotationLabel(a: Pick<AnnotationItem, 'name'>): string {
+  return truncate(a.name || '')
 }
 
 /** Short identification for the list: `button "Save"`, `combobox "Search"`,
  *  `p "Some paragraph…"`. The ROLE when the element has one, else the tag --
  *  the same vocabulary the draft uses, so the row and the line the agent reads
  *  name the element identically; the label tells two same-kind rows apart. */
-export function describeAnnotationTarget(a: Pick<AnnotationItem, 'tag' | 'role' | 'name' | 'text'>, roleNames?: Readonly<Record<string, string>>): string {
+export function describeAnnotationTarget(a: Pick<AnnotationItem, 'tag' | 'role' | 'name'>, roleNames?: Readonly<Record<string, string>>): string {
   const kind = (a.role && roleNames?.[a.role]) || a.role || a.tag
   const label = annotationLabel(a)
   return label ? `${kind} "${label}"` : kind

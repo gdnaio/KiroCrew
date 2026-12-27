@@ -11,32 +11,30 @@ const {
   sanitizeItems,
   runAnnotateOp,
 } = require("../browser-annotate");
-const { PAGE_HELPERS_SOURCE, WALKER_SOURCE } = require("../browser-ops");
+const { PAGE_HELPERS_SOURCE } = require("../browser-page-helpers");
 
 // ── page-side sources ──
 
-test("overlay: valid JS that splices the walker's shared helpers (same refs, same names)", () => {
+test("overlay: valid JS that splices the shared page helpers (same refs, same names)", () => {
   // Must parse -- a syntax error here would surface only as an executeJavaScript
   // rejection at click time.
   assert.doesNotThrow(() => new Function(OVERLAY_SOURCE));
-  assert.doesNotThrow(() => new Function(WALKER_SOURCE));
-  // The overlay and the walker mint refs through ONE implementation: the helper
-  // fragment is embedded verbatim in both, so `eN` in a chat draft is the `eN`
-  // the agent's snapshot sees.
+  assert.doesNotThrow(() => new Function(`(() => {${PAGE_HELPERS_SOURCE}})()`));
+  // The overlay mints refs through the shared helper fragment, embedded
+  // verbatim, so `eN` in a chat draft names one element for the document's life.
   assert.ok(OVERLAY_SOURCE.includes(PAGE_HELPERS_SOURCE), "overlay embeds PAGE_HELPERS_SOURCE");
-  assert.ok(WALKER_SOURCE.includes(PAGE_HELPERS_SOURCE), "walker embeds PAGE_HELPERS_SOURCE");
   assert.ok(PAGE_HELPERS_SOURCE.includes("function assignRef(el)"));
-  // selectorOf is overlay-only (its single consumer); the agent's walker must
-  // not carry a helper it never calls.
+  // selectorOf is overlay-only (its single consumer); the shared fragment must
+  // not carry a helper only one consumer calls.
   assert.ok(OVERLAY_SOURCE.includes("function selectorOf(el)"));
   assert.ok(!PAGE_HELPERS_SOURCE.includes("selectorOf"));
   // Disconnected refs are pruned on every injection: the map is bounded by the
   // live DOM even across many SPA route changes.
   assert.ok(PAGE_HELPERS_SOURCE.includes("if (!el || !el.isConnected) refs.delete(r);"));
-  // The walker never lists the overlay's own badges -- and the id is baked into
-  // the page-realm source as a literal (the constant does not exist there).
-  assert.ok(WALKER_SOURCE.includes(`if (el.id === ${JSON.stringify(HOST_ID)}) continue;`));
-  assert.ok(!WALKER_SOURCE.includes("ANNOTATE_HOST_ID"));
+  // The overlay's host id is baked into the page-realm source as a literal (the
+  // constant does not exist there).
+  assert.ok(OVERLAY_SOURCE.includes(JSON.stringify(HOST_ID)));
+  assert.ok(!OVERLAY_SOURCE.includes("ANNOTATE_HOST_ID"));
   // Refs survive SPA route changes: the map is keyed on the Document object,
   // so an annotation's ref is still valid after pushState (a real navigation
   // swaps the document and the realm with it).
@@ -112,7 +110,7 @@ test("callExpression: bounds a page-controlled reply INSIDE the page before it i
   assert.strictEqual(out.title.length, REPLY_MAX_TEXT);
   assert.strictEqual(out.items.length, REPLY_MAX_ITEMS);
   assert.strictEqual(out.items[0].name.length, REPLY_MAX_TEXT);
-  assert.deepStrictEqual(Object.keys(out.items[0]).sort(), ["detached", "id", "n", "name", "ref", "role", "selector", "tag", "text"]);
+  assert.deepStrictEqual(Object.keys(out.items[0]).sort(), ["detached", "id", "n", "name", "ref", "role", "selector", "tag"]);
   assert.ok(JSON.stringify(out).length < 200000, "bounded well under the megabyte the page tried to push");
   // Non-object replies degrade to a truthiness flag; null/undefined stay null.
   assert.deepStrictEqual(evalCall(callExpression("stop"), { stop: () => true }), { ok: true });
@@ -123,13 +121,13 @@ test("callExpression: bounds a page-controlled reply INSIDE the page before it i
 
 test("sanitizeItem: keeps the renderer's fields with the expected types, drops malformed items", () => {
   const raw = {
-    id: 3, n: 1, note: "fix", ref: "e9", tag: "button", role: "button", name: "Save", text: "Save",
+    id: 3, n: 1, note: "fix", ref: "e9", tag: "button", role: "button", name: "Save",
     selector: "#save", rect: { x: 1.5, y: 2, width: 3, height: 4 }, detached: false, el: { secret: true },
   };
   // The element handle and its rect are page-side concerns; neither crosses.
   // A `note` field from the page is dropped too: notes are panel-owned.
   assert.deepStrictEqual(sanitizeItem(raw), {
-    id: 3, n: 1, ref: "e9", tag: "button", role: "button", name: "Save", text: "Save",
+    id: 3, n: 1, ref: "e9", tag: "button", role: "button", name: "Save",
     selector: "#save", detached: false,
   });
   assert.strictEqual(sanitizeItem(null), null);
@@ -137,7 +135,7 @@ test("sanitizeItem: keeps the renderer's fields with the expected types, drops m
   assert.strictEqual(sanitizeItem({ id: 1, n: 1 }), null, "missing ref");
   const loose = sanitizeItem({ id: 1, n: 2, ref: "e1", detached: 1 });
   assert.deepStrictEqual(loose, {
-    id: 1, n: 2, ref: "e1", tag: "", role: "", name: "", text: "", selector: "", detached: true,
+    id: 1, n: 2, ref: "e1", tag: "", role: "", name: "", selector: "", detached: true,
   });
   assert.deepStrictEqual(sanitizeItems("nope"), []);
   assert.deepStrictEqual(sanitizeItems([raw, null, { id: 2, n: 2, ref: "e2" }]).map((i) => i.id), [3, 2]);
@@ -203,7 +201,7 @@ test("runAnnotateOp poll: sanitizes items, forwards the one-shot picked/edit ids
   const wc = fakeContents({
     poll: () => ({
       ok: true, picking: 1, url: "https://x.test/", title: "X",
-      items: [{ id: 1, n: 1, ref: "e2", tag: "button", role: "button", name: "Save", text: "Save", selector: "#s", detached: false, el: {} }],
+      items: [{ id: 1, n: 1, ref: "e2", tag: "button", role: "button", name: "Save", selector: "#s", detached: false, el: {} }],
       picked: 1, edit: "nope",
     }),
   });

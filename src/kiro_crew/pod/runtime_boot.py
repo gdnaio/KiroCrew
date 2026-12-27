@@ -13,14 +13,19 @@ because that is the namespace the pod suite patches.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import subprocess
 import sys
 from pathlib import Path
 
-from kiro_crew import pinned_fs
-from kiro_crew.pod import launchd
+from kiro_crew import pinned_fs, pod_host_sign_in
+from kiro_crew.inherited_signal_ignores import kept_across_exec
+from kiro_crew.owner_only_files import mkdirs_owner_only
+from kiro_crew.pod import detached, env_overrides, launchd
 from kiro_crew.pod import provision as prov
 from kiro_crew.pod import runtime, runtime_attestation, runtime_home, runtime_ports
+from kiro_crew.pod import sign_in as pod_sign_in
 from kiro_crew.pod import windows as win_backend
 from kiro_crew.pod.config import (
     EXIT_PROVISIONING,
@@ -203,90 +208,64 @@ def pod_context(cfg: PodConfig, name: str) -> tuple[Path, dict[str, str]]:
         checkout,
         skip_model_download=runtime.embeddings_disabled(env_data),
     )
+    # Only the pod's gateway (the unit's main process) is lent the host's sign-in;
+    # a `pod exec` command is another process the host refuses, so it keeps the
+    # pod's own sign-in instead of picking a bundle engine it cannot authenticate.
+    env.pop(pod_host_sign_in.SOCKET_ENV, None)
+    # build_pod_env starts from the CALLER's shell here, not the service's
+    # environment, so the engine pins are the ones the pod's gateway holds.
+    env = env_overrides.pod_engine_env(cfg, name, env)
+    applied, refused = env_overrides.overrides_from_env_data(
+        env_data, checkout=checkout, home=cfg.home_dir(name), base_env=env
+    )
+    if env_overrides.engine_root_unhonoured(env_data, applied):
+        raise PodError(env_overrides.engine_root_boot_refusal(name, refused))
+    env.update(applied)
     return bin_path, env
 
 
-# `pod exec` forwards to a real kirocrew, so it inherits the WHOLE CLI — including
-# verbs that manage the HOST rather than any one instance. This is an ALLOWLIST
-# rather than a denylist because the set of host-scoped verbs is open-ended (a
-# by-name denylist repeatedly missed verbs — `stop`, then `restart`, then
-# `service`): every verb below acts only on `KIROCREW_HOME` state, which
-# `pod exec` has already pointed at the pod.
-# Anything else — present or newly added — is refused until it is deliberately
-# listed, so the failure mode of drift is "temporarily unavailable" rather than
-# "silently operated on the user's live machine".
+# `pod exec` forwards to a real kirocrew, so it inherits the WHOLE CLI, including
+# verbs that manage the HOST rather than one instance. This is an ALLOWLIST because
+# the set of host-scoped verbs is open-ended: an unlisted verb is refused, so drift
+# fails as "unavailable" rather than "operated on the user's live machine".
 #
-# Deliberately EXCLUDED, with the reason each is host-scoped, not pod-scoped:
+# A verb qualifies only if BOTH hold:
+#   (a) every path it writes IMPLICITLY (anywhere the user did not name as a
+#       destination) is inside `config_dir()`; and
+#   (b) it deletes nothing outside `config_dir()`.
+# An explicitly named output (`memory export -o FILE`) is fine.
+#
+# Deliberately EXCLUDED, with the host-scoped effect of each:
 #   setup, update  — rewrite the install and the ~/.local/bin launcher
-#   app            — `apps/bridges_mcp.py` edits `~/.kiro/settings/mcp.json`, the
-#                    HOST registry, which is NOT covered by KIROCREW_HOME or
-#                    KIRO_HOME. (The app agent JSONs it symlinks now follow
-#                    `kiro_agents_dir()`, so those land under the pod's own
-#                    KIRO_HOME — but the settings registry still does not, so a
-#                    pod install/uninstall would still mutate host state.)
-#   stop, restart  — service-aware: `cli_server._stop` short-circuits to
-#                    systemctl when no explicit --port is passed, so they hit the
-#                    LIVE gateway; and `restart` additionally leaves a DETACHED
+#   app            — `apps/bridges_mcp.py` edits the HOST `~/.kiro/settings/mcp.json`,
+#                    which neither KIROCREW_HOME nor KIRO_HOME covers
+#   stop, restart  — `cli_server._stop` goes to systemctl when no --port is passed,
+#                    so they hit the LIVE gateway; `restart` also leaves a DETACHED
 #                    replacement that `pod down` cannot stop
 #   service        — installs/removes the machine-wide systemd unit
 #   gateway        — would race a second gateway against the pod's own unit
-#   pod            — pod management from inside a pod (a nested `pod down` would
-#                    tear down its own supervisor)
+#   pod            — a nested `pod down` would tear down its own supervisor
 #   cloud          — provisions resources in the user's AWS account
 #   browse         — writes browser auth state outside KIROCREW_HOME
 #   manifest       — emits a Slack app manifest tied to the real identity
-#   run            — `task_reporter.save_progress` writes `TASK_PROGRESS.md`
-#                    "next to the spec file" (`Path(run.spec_path).parent`), so
-#                    `run /host/TASK.md` writes `/host/TASK_PROGRESS.md`. An
-#                    IMPLICIT write outside the pod, derived from a path the user
-#                    supplied as an input rather than a destination.
-#   snapshot       — its destination is CONFIGURABLE (`snapshot_dir`, or a
-#                    positional dir) and `--keep N` DELETES older archives beyond
-#                    N. `sanitized_seed_config` only forces tunnel/telegram/wecom
-#                    off, so a pod seeded from the live config inherits the user's
-#                    real backup directory — `snapshot --keep 1` from a pod would
-#                    prune live backups. Destructive and cross-plane.
-#   doctor         — NOT read-only: `cli_doctor._doctor_mcp_tools` does
-#                    `atomic_write(agent_path, ...)` where `agent_path` is
-#                    `_agents_dir() / AGENT_FILENAME` (in `cli_doctor._doctor`), i.e. under the
-#                    real HOME. It auto-adds missing MCP servers, so a pod
-#                    `doctor` rewrites the LIVE agent configuration.
-#   tui, chat      — `cli_chat._tui` resolves its port as
-#                    `getattr(args, "port", None) or cfg…get("port", 5476)` — the
-#                    CONFIG dashboard port, falling back to literal 5476, never
-#                    `KIROCREW_PORT`. A pod's config names no dashboard port, so it
-#                    lands on the LIVE gateway. `chat` is excluded too because
-#                    `chat --tui` branches straight into `_tui` (cli.py:1818), so
-#                    excluding only `tui` left the same hole open. Every OTHER
-#                    client verb (`status`, `logout`, and the credential verb) goes
-#                    through `port_resolution.resolve_client_port`, which DOES honour
-#                    `KIROCREW_PORT` — so this hazard is confined to `_tui`.
-#   logs           — `cli_server._logs_cmd` runs `journalctl -u <SERVICE_NAME>`,
-#                    the HOST service unit, so inside a pod it would show the LIVE
-#                    gateway's journal while appearing to show the pod's. Wrong
-#                    answer rather than damage, but a confidently wrong one.
-#                    `kirocrew pod logs NAME` reads the pod's own unit.
+#   run            — `task_reporter.save_progress` writes `TASK_PROGRESS.md` next to
+#                    the spec file, an implicit write derived from an INPUT path
+#   snapshot       — the destination is configurable (`snapshot_dir`) and `--keep N`
+#                    deletes older archives, so a pod seeded from the live config
+#                    could prune live backups
+#   doctor         — `cli_doctor._doctor_mcp_tools` rewrites the agent file under the
+#                    real HOME (it auto-adds missing MCP servers)
+#   tui, chat      — `cli_chat._tui` takes its port from config or literal 5476, never
+#                    `KIROCREW_PORT`, so it lands on the LIVE gateway; `chat --tui`
+#                    branches into `_tui`. Other client verbs use
+#                    `port_resolution.resolve_client_port`, which honours it.
+#   logs           — `cli_server_service._logs_cmd` reads the HOST unit's journal while looking
+#                    like the pod's; `kirocrew pod logs NAME` reads the pod's own unit
 #   mcp-*          — stdio server entrypoints, not user-facing commands
 #
-# `agent` and `workspace` ARE listed: both dispatchers were checked and operate
-# only on `config_dir()` state (the config.json agents/workspaces maps), never on
-# `~/.kiro/agents`. `workspace` is safe specifically because it asserts every
-# source and destination `is_relative_to(config_dir())`; without that guard it
-# would belong with `snapshot`. `restore` is listed because although its SOURCE
-# archive path is arbitrary, that is a read — everything it writes lands in
-# `config_dir()`.
-#
-# The inclusion test, stated once so it does not have to be rediscovered. A verb
-# qualifies only if BOTH hold:
-#   (a) every path it writes IMPLICITLY — anywhere the user did not name as a
-#       destination — is inside `config_dir()`; and
-#   (b) it deletes nothing outside `config_dir()`.
-# An explicitly-named output destination is fine (`memory export -o FILE` writes
-# where the user pointed it, no differently from shell redirection). What fails is
-# an implicit write derived from an INPUT path (`run` → `TASK_PROGRESS.md` beside
-# the spec), a host registry (`app`), a host service (`service`, `stop`,
-# `restart`), a deletion driven by config (`snapshot --keep`), or a host-scoped
-# read that merely LOOKS pod-scoped (`logs`).
+# `agent` and `workspace` act only on `config_dir()` state; `workspace` is safe because
+# it asserts every source and destination `is_relative_to(config_dir())`. `restore`
+# reads an arbitrary archive but writes only into `config_dir()`.
 _POD_SAFE_VERBS = frozenset(
     {
         "agent",
@@ -313,7 +292,8 @@ _POD_SAFE_VERBS = frozenset(
 # The pod-native equivalent to suggest for the verbs users are most likely to try.
 _POD_EQUIVALENT: dict[str, str] = {
     "stop": "kirocrew pod down {name}",
-    "restart": "kirocrew pod down {name} && kirocrew pod up {name}",
+    # The hint wraps the value in backticks, so this closes and reopens them.
+    "restart": "kirocrew pod down {name}`, then `kirocrew pod up {name}",
     "gateway": "kirocrew pod up {name}",
     "logs": "kirocrew pod logs {name}",
 }
@@ -331,7 +311,10 @@ def require_pod_safe_verb(argv: list[str], name: str) -> None:
     verb = argv[0] if argv else ""
     if verb in _POD_SAFE_VERBS:
         return
-    if verb in _POD_EQUIVALENT:
+    if verb == "restart" and not runtime.IS_WINDOWS:
+        # `pod restart` keeps the pod's HOME; Windows refuses it, so it keeps down/up.
+        hint = f" Use `kirocrew pod restart {name}` instead."
+    elif verb in _POD_EQUIVALENT:
         hint = f" Use `{_POD_EQUIVALENT[verb].format(name=name)}` instead."
     elif verb.startswith("-"):
         hint = " The verb must come first; put global flags after it."
@@ -347,9 +330,11 @@ def require_pod_safe_verb(argv: list[str], name: str) -> None:
 def exec_in_pod(cfg: PodConfig, name: str, argv: list[str]) -> int:
     """``exec`` *argv* as the pod's own kirocrew, in the pod's isolated env.
 
-    Replaces the current process on success, so the child's exit status and its
-    stdio (including a TTY, which matters for ``chat`` / ``tui``) reach the caller
-    untouched. Returns an exit code only when the exec itself fails.
+    On POSIX this replaces the current process on success, so the child's exit
+    status and its stdio (including a TTY, which matters for ``chat`` / ``tui``)
+    reach the caller untouched, and an exit code is returned only when the exec
+    itself fails. Windows has no exec, so there the command runs as a child with
+    inherited stdio and its exit code is returned.
     """
     require_pod_safe_verb(argv, name)
     bin_path, env = pod_context(cfg, name)
@@ -359,24 +344,46 @@ def exec_in_pod(cfg: PodConfig, name: str, argv: list[str]) -> int:
     # edit land outside the pod even with KIROCREW_WORKSPACE set correctly.
     workspace = Path(env["KIROCREW_WORKSPACE"])
     try:
-        workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mkdirs_owner_only(workspace)
         os.chdir(workspace)
     except OSError as exc:
         print(f"FATAL: could not enter the pod workspace {workspace}: {exc}")
         return 70
+    if runtime.IS_WINDOWS:
+        # Windows has no exec: CPython's os.execve there spawns and ends the
+        # caller, so the command's exit code never reaches it (see boot).
+        return _run_in_pod_as_child(bin_path, argv, env)
     try:
-        os.execve(str(bin_path), [str(bin_path), *argv], env)
+        with kept_across_exec():
+            os.execve(str(bin_path), [str(bin_path), *argv], env)
     except OSError as exc:  # pragma: no cover - exec failure is environmental
         print(f"FATAL: could not exec {bin_path}: {exc}")
         return 70
     return 0  # unreachable on success
 
 
-# --------------------------------------------------------------------------- #
+def _run_in_pod_as_child(bin_path: Path, argv: list[str], env: dict[str, str]) -> int:
+    """Run the pod's kirocrew as a child sharing this console and return its code.
+
+    The child inherits stdio and the cwd :func:`exec_in_pod` already entered. A
+    Ctrl+C reaches the child too, so this keeps waiting instead of exiting first
+    and handing the console to a child that is still running.
+    """
+    try:
+        proc = subprocess.Popen([str(bin_path), *argv], env=env)
+    except OSError as exc:
+        print(f"FATAL: could not run {bin_path}: {exc}")
+        return 70
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            continue
+
+
 # Boot — the ExecStart body. Re-entered as ``kirocrew pod _run <name>`` by the
 # systemd unit. Reads the PINNED checkout (never shells git), then exec()s the
 # worktree's own gateway with an isolated HOME; never returns on success.
-# --------------------------------------------------------------------------- #
 def target_supports_flag(checkout: Path, flag: str) -> bool:
     """Whether the gateway in *checkout* will accept *flag* on its argv.
 
@@ -385,34 +392,24 @@ def target_supports_flag(checkout: Path, flag: str) -> bool:
     via ``%i``), but the gateway that argv reaches is the TARGET WORKTREE's own
     binary. The two are independent checkouts, so an updated control plane can
     hand a flag to a gateway too old to declare it -- argparse exits 2, and
-    ``Restart=on-failure`` + ``RestartSec=5`` (the unit carries no
-    ``RestartPreventExitStatus``) turns that into a restart loop every 5s rather
-    than a visible failure. Dev Fleet's whole point is worktrees at different
-    commits, so this is the ordinary case and not an exotic one.
+    ``Restart=on-failure`` + ``RestartSec=5`` turns that into a 5s restart loop.
+    Worktrees at different commits are the ordinary case.
 
-    Read from the checkout's own ``cli.py`` rather than by running
-    ``gateway --help``: the source IS what will execute (provisioning installs the
-    checkout editable), and a subprocess on every pod boot costs an interpreter
-    start for a question a string search answers.
+    Read from the checkout's own ``cli.py`` (installed editable, so the source IS
+    what will execute) rather than spawning ``gateway --help`` on every boot.
 
-    Unreadable source answers False -- the flag is DROPPED, not forced. Refusing
-    to boot would be the fail-closed instinct, but here it is strictly worse: with
-    no ``RestartPreventExitStatus`` a refusal is itself the 5s restart loop this
-    exists to prevent, while dropping the flag leaves that pod at exactly the
-    guarantee it had before this flag existed (the seeded ``tunnel.enabled=False``)
-    -- no regression, just no improvement. The caller says so out loud.
+    Unreadable source answers False: the flag is DROPPED, not forced, because a
+    refusal would itself be the restart loop, while dropping it leaves the seeded
+    ``tunnel.enabled=False`` guarantee in place. The caller says so out loud.
     """
     try:
         src = (checkout / "src" / "kiro_crew" / "cli.py").read_text(encoding="utf-8")
     except OSError:
         return False
-    # Comment lines do not declare anything, and a checkout that only MENTIONS the
-    # flag in prose would otherwise pass the probe and then argparse-exit on it --
-    # the exact restart loop this exists to prevent. The real declaration is a bare
-    # quoted literal on its own line inside ``add_argument(...)``, so matching the
-    # quoted form (rather than ``add_argument("--flag"``) is what keeps this working
-    # against the repo's actual formatting; ``test_the_probe_accepts_this_very_repo``
-    # is the ratchet that catches a refactor moving the declaration elsewhere.
+    # Comment lines are skipped so a checkout that only MENTIONS the flag fails the
+    # probe. The declaration is a bare quoted literal on its own line inside
+    # ``add_argument(...)``; ``test_the_probe_accepts_this_very_repo`` catches a
+    # refactor that moves it.
     for line in src.splitlines():
         stripped = line.strip()
         if stripped.startswith("#"):
@@ -422,123 +419,23 @@ def target_supports_flag(checkout: Path, flag: str) -> bool:
     return False
 
 
-#: Bound on the child-bootstrap probe. A harness that has not reached either
-#: terminal state by now is treated as VIABLE, not as a failure: staying alive on
-#: stdin is exactly what a healthy ``acp`` child does, and a slow host must not
-#: turn a working pod into a refusal.
-_CHILD_VIABILITY_TIMEOUT_SECS = 20.0
-
-
-def _probe_pod_child_bootstrap(pod_env: dict[str, str]) -> None:
-    """Refuse the boot when the pod's kiro-cli child cannot bootstrap.
-
-    Raises :class:`PodError`, which ``boot``'s guard turns into a RECORDED
-    terminal refusal (``_refuse`` + ``EXIT_REFUSED_UNRECOVERABLE``), so a pod
-    whose child cannot start never reaches health 200 and systemd does not
-    restart into the same failure every 5s.
-
-    **Why this exists.** The pod remaps the child's ``HOME`` so its OAuth grants
-    die with the pod, and that remap broke every ACP spawn in a pod for a whole
-    revision while ``/health`` answered 200 the entire time: the failure surfaced
-    only as ``agent_unreachable`` on each provider's Connect/Test, which reads as
-    a Connections bug rather than a boot failure. A pod that cannot run an agent
-    turn is not a working pod, so it must fail at ``pod up``, loudly, with the
-    reason recorded where ``kirocrew pod status`` shows it.
-
-    **The probe is the real spawn path, not an approximation.** It resolves the
-    executable the same way and passes it through
-    ``acp.client.apply_pod_bundle_spawn``, so the bundle-binary substitution the
-    pod child depends on is what gets exercised. Anything cheaper (a bare
-    ``--version``) short-circuits before the harness bootstraps and would have
-    reported the broken revision as healthy -- that is precisely the mistake an
-    earlier round's component test made.
-
-    Three outcomes, and only one refuses:
-
-    * Still running when the bound expires -- a healthy ``acp`` child waiting on
-      stdin. Killed and accepted.
-    * Exited naming its own login gate -- started fine, has no credential.
-      Accepted with a warning, because seeding is best-effort.
-    * Exited any other way -- could not bootstrap. REFUSED, with the captured
-      stderr tail as the recorded reason.
-
-    A missing kiro-cli is NOT a refusal: it is a separate prerequisite Kiro Crew
-    does not bundle, it has its own message elsewhere, and failing the boot for it
-    would break every pod on a host that simply has not installed it.
-    """
-    # Function-local: this runs on the gateway boot path, where a module-level
-    # import would pull the agent stack into every pod process that never spawns a
-    # child. Reached through ``agent_sdk`` -- the ONE sanctioned surface for the
-    # agent backend (``scripts/check_agent_sdk_boundary.py``); application code,
-    # this module included, may not import ``kiro_crew.acp`` directly. The probe's
-    # spawn logic lives there for that reason, and returns a VERDICT because
-    # refusing a boot is a pod concept this function owns, not the SDK's.
-    from kiro_crew.agent_sdk.pod_child_probe import (
-        PROBE_DEAD,
-        PROBE_SIGNED_OUT,
-        PROBE_UNAVAILABLE,
-        probe_pod_child_bootstrap,
-    )
-
-    result = probe_pod_child_bootstrap(pod_env, timeout_secs=_CHILD_VIABILITY_TIMEOUT_SECS)
-    if result.verdict == PROBE_UNAVAILABLE:
-        print("kirocrew-pod: child viability probe skipped (no kiro-cli on this host)")
-        return
-    if result.verdict == PROBE_SIGNED_OUT:
-        print(
-            "kirocrew-pod: child bootstrapped but is signed out; "
-            f"sign in inside the pod. Child said: {result.detail}"
-        )
-        return
-    if result.verdict == PROBE_DEAD:
-        raise PodError(
-            f"the pod's kiro-cli child {result.detail}, so every agent turn in this pod "
-            f"would fail while /health still answered 200. "
-            f"Child: {result.child} with HOME={result.home}."
-        )
-
-
 def boot(cfg: PodConfig, name: str) -> int:
     """Boot the isolated gateway for pod *name*, converting EVERY refusal into a
     recorded terminal exit. Returns an exit code on failure; on POSIX it ``exec``s
     on success and does not return, while on Windows — which has no ``exec`` — it
     supervises the gateway and returns its exit code once it ends.
 
-    **This wrapper is the class closure for "a refusal that escapes the boot path
-    with a non-terminal exit".** Two narrower guards do not cover the class: routing
-    the explicit ``return`` sites through :func:`_refuse` misses a ``raise``, and an
-    AST guard over those returns misses it for the same reason -- a ``raise
-    PodError`` is neither a bare return nor visible to a scan over returns. Such a
-    raise escapes to the CLI's generic handler, which exits 1, a code NOT in
-    :data:`TERMINAL_BOOT_EXIT_CODES`, so systemd retries it and launchd's KeepAlive
-    restarts it every ``ThrottleInterval``: the exact restart loop the terminal-exit
-    contract exists to prevent, reached by the one shape a return-shaped guard
-    cannot see.
+    A ``PodError`` that escaped would reach the CLI's generic handler and exit 1, a
+    code NOT in :data:`TERMINAL_BOOT_EXIT_CODES`, so systemd and launchd would
+    restart into it forever. ``PodError`` is raised from dozens of sites reachable
+    from here, so the conversion is structural: the body cannot raise ``PodError``
+    past this frame. On Windows the body returns the supervised gateway's own exit
+    code, which flows out untranslated.
 
-    Enumerating raises does not close it either. ``PodError`` is raised from roughly
-    forty sites under ``pod/``, many of them transitively reachable from here
-    (``validate_name``, ``read_env_file``, ``write_pod_config``,
-    ``seed_home_from_scenario``, ``_ensure_pod_dir``, the whole ``pinned_fs``
-    refusal surface), and any future one joins them silently. So the conversion is
-    structural instead: the body cannot raise ``PodError`` past this frame, and a
-    refusal added tomorrow is recorded and given a terminal code without anyone
-    remembering to route it.
-
-    ``execve`` replaces the process on the POSIX success path, so nothing after the
-    body can run and the wrapper costs the happy path nothing. On Windows the body
-    returns the supervised gateway's own exit code instead; that code is not in
-    :data:`TERMINAL_BOOT_EXIT_CODES`, so it flows out untranslated and the wrapper
-    still only ever converts refusals.
-
-    **Name validation happens BEFORE the guard, deliberately.** The wrapper records
-    every refusal it catches, and ``_record_refusal`` derives its path from *name* --
-    so catching a NAME-validation failure turned the refusal machinery into a
-    host-write primitive: ``pod _run /tmp/important`` would have written
-    ``/tmp/important.refused`` outside the pod plane. There is no legitimate pod to
-    record against when the name itself is rejected, so that failure exits with the
-    honest error and writes nothing. The guard therefore only ever sees a validated
-    name, which is also what lets ``_record_refusal`` treat a path-shaped name as
-    unreachable rather than merely unlikely.
+    **Name validation happens BEFORE the guard.** ``_record_refusal`` derives its
+    path from *name*, so recording a NAME failure would write outside the pod plane
+    (``pod _run /tmp/important`` -> ``/tmp/important.refused``). That failure exits
+    with the error and writes nothing.
     """
     try:
         runtime.validate_name(name)
@@ -601,6 +498,31 @@ def boot(cfg: PodConfig, name: str) -> int:
     return code
 
 
+#: The pod CLI's unit prefix on an attached host, as ``cloud/host_pod_job_env.py``'s
+#: ``POD_UNIT_PREFIX`` sets it (that module runs in the host job, never in a pod's boot).
+ATTACHED_UNIT_PREFIX = "kchp-pod"
+
+
+def _boot_sign_in(cfg: PodConfig, env_data: dict, host_home: str) -> pod_sign_in.PodSignIn:
+    """The sign-in this boot applies (``pod_sign_in.resolve``).
+
+    A pod of an attached host's registry (:data:`ATTACHED_UNIT_PREFIX`) whose env file
+    records ``api_key`` and finds no key boots signed out (``none``) instead of falling back
+    to ``host``, which would keep a key the service manager's environment carries.
+    """
+    sign_in = pod_sign_in.resolve(env_data, host_home, live_port=cfg.live_port)
+    if (
+        cfg.unit_prefix == ATTACHED_UNIT_PREFIX
+        and sign_in.mode == pod_sign_in.MODE_HOST
+        and pod_sign_in.recorded_mode(env_data) == pod_sign_in.MODE_API_KEY
+    ):
+        return pod_sign_in.PodSignIn(
+            pod_sign_in.MODE_NONE,
+            note="no Kiro API key is saved for pods on this host, so the pod starts signed out",
+        )
+    return sign_in
+
+
 def _boot_unguarded(cfg: PodConfig, name: str) -> int:
     """The boot body. Call :func:`boot`, never this: a ``PodError`` raised here is
     a refusal that must be recorded and given a terminal exit code, and only the
@@ -635,7 +557,7 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
         # `pod up` constrains the flag, but this file is hand-editable, so an
         # unknown value can still reach here. Do NOT merely drop it: omitting
         # --approval does not mean "interactive". The gateway leaves
-        # ``approval_mode`` unset, and slack/events.py falls through to
+        # ``approval_mode`` unset, and slack/events_queue.py falls through to
         # ``cfg.agent.approval_mode``, which config/loader_builders.py defaults to
         # "auto" -- auto-approve every tool. Dropping would therefore be the
         # LEAST restrictive outcome. Pin interactive explicitly instead.
@@ -676,12 +598,11 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
         # seeds keep the existing config-only path.
         runtime_home.write_pod_config(home_dir, seed)
     # Independent of the scenario/directory-seed split above: every pod, seeded
-    # or blank, gets its own OAuth-grant-cache home, with the runtime identity
-    # store snapshotted in so the harness can resolve its access token (see
-    # ``_seed_pod_os_home`` and ``build_pod_env``'s ``KIROCREW_OS_HOME``
-    # docstring). The host's SSO cache is NOT copied -- ``.aws/sso/cache`` is
-    # created EMPTY and holds only grants this pod itself mints. Create-only per
-    # file, so re-running boot against an already-seeded home is a no-op.
+    # or blank, gets its own OAuth-grant-cache home (see ``_seed_pod_os_home`` and
+    # ``build_pod_env``'s ``KIROCREW_OS_HOME`` docstring). Nothing from the host is
+    # copied in -- ``.aws/sso/cache`` is created EMPTY and holds only grants this
+    # pod itself mints -- and an old kiro-cli sign-in copy is removed. Re-running
+    # boot against an existing home leaves its grants alone.
     #
     # A REFUSAL here is fatal, not skippable. This directory becomes the pod
     # child's ``HOME``; if a component is a planted symlink, booting anyway hands
@@ -708,13 +629,94 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
             f"{home_dir / 'os-home'} for a replaced component, then "
             f"`kirocrew pod down {name}` and bring it up again.",
         )
-    # Past every terminal refusal: clear any marker an earlier refused boot left,
+    # ``build_pod_env`` points the child's ``KIRO_HOME`` at ``<pod home>/kiro``, and
+    # kiro-cli 3.x takes its first lock at ``$KIRO_HOME/settings/cli.json.lock``
+    # without creating that folder from inside the pod's sandbox, so the folder must
+    # exist before the bootstrap probe below spawns the child. Build both levels
+    # here, with the same link refusal and owner-only mode as the pod home itself.
+    try:
+        runtime._ensure_pod_dir(home_dir / "kiro", what="pod kiro home")
+        runtime._ensure_pod_dir(home_dir / "kiro" / "settings", what="pod kiro settings")
+    except PodError as exc:
+        return _refuse(
+            cfg,
+            name,
+            EXIT_REFUSED_UNRECOVERABLE,
+            f"{exc}. Refusing to boot without a verified pod kiro home -- the pod's "
+            f"kiro-cli would write its settings outside the pod. Inspect {home_dir / 'kiro'} "
+            f"for a replaced component, then `kirocrew pod down {name}` and bring it up again.",
+        )
+    # Past every pre-exec refusal: clear any marker an earlier refused boot left,
     # so the record means "the LAST boot refused" rather than "a boot once did".
     _clear_refusal(cfg, name)
 
     print(f"kirocrew-pod: name={name} port={port} home={home_dir} checkout={checkout}")
+    host_home = env_data.get(pod_host_sign_in.HOST_HOME_KEY, "")
+    # Read here, outside every sandbox: the saved pod key is in the host's .env.
+    sign_in = _boot_sign_in(cfg, env_data, host_home)
     embedless = runtime.embeddings_disabled(env_data)
-    pod_env = runtime.build_pod_env(cfg, home_dir, port, checkout, skip_model_download=embedless)
+    pod_env = runtime.build_pod_env(
+        cfg,
+        home_dir,
+        port,
+        checkout,
+        skip_model_download=embedless,
+        host_home=host_home,
+    )
+    unsigned_env = dict(pod_env)
+    # After the scrub, so the key handed over is the one saved for pods.
+    pod_sign_in.apply_to_env(pod_env, sign_in)
+    # Applied after the scrub, which is safe because only allowlisted test-seam
+    # keys are read; a hand-edited value that fails the check is named and dropped.
+    # The probe also sees the data home's .env pins the gateway loads after exec;
+    # pod_env itself stays without them so the gateway's own .env load owns them.
+    overrides, refused_overrides = env_overrides.overrides_from_env_data(
+        env_data,
+        checkout=checkout,
+        home=home_dir,
+        # The probe needs no sign-in: the handed key stays with the gateway alone.
+        base_env=env_overrides.service_engine_env(
+            {k: v for k, v in pod_env.items() if k != "KIRO_API_KEY"}, home_dir
+        ),
+    )
+    if env_overrides.engine_root_unhonoured(env_data, overrides):
+        # A kept fake root that does not resolve (or a probe that timed out) must not
+        # boot the real engine.
+        return _refuse(
+            cfg, name, 3, env_overrides.engine_root_boot_refusal(name, refused_overrides)
+        )
+    # Past the last refusal before the exec: only a boot that goes on writes what its
+    # sign-in needs, so one refused here leaves the pod's settings and record as the
+    # last boot applied them. A failed exec below withdraws the record.
+    if sign_in.mode == pod_sign_in.MODE_API_KEY:
+        try:
+            pod_sign_in.write_pod_config_flags(home_dir)
+        except (PodError, OSError) as exc:
+            # Not a refusal: the pod still boots, signed in as before.
+            print(f"kirocrew-pod: sign-in: {exc}; the pod signs in as before")
+            sign_in = pod_sign_in.PodSignIn()
+            pod_env = dict(unsigned_env)
+    if sign_in.mode != pod_sign_in.MODE_API_KEY:
+        # Settings an earlier api_key boot turned on go back, so this mode boots as before.
+        try:
+            pod_sign_in.clear_pod_config_flags(home_dir)
+        except (PodError, OSError) as exc:
+            print(f"kirocrew-pod: sign-in: {exc}; the key's settings stay on")
+    if sign_in.note:
+        print(f"kirocrew-pod: sign-in: {sign_in.note}")
+    try:
+        # What `pod status --json` and `pod ls --json` report as `sign_in`.
+        pod_sign_in.record_applied(home_dir, sign_in.mode, sign_in.problem)
+    except (PodError, OSError) as exc:
+        print(f"kirocrew-pod: sign-in: could not record the mode ({exc})")
+        # An earlier boot's record must not speak for this one (the lend reads it).
+        with contextlib.suppress(OSError):
+            (home_dir / pod_sign_in.RECORD_NAME).unlink()
+    for reason in refused_overrides:
+        print(f"kirocrew-pod: ignoring env override: {reason}")
+    pod_env.update(overrides)
+    for key, val in overrides.items():
+        print(f"kirocrew-pod: env override {key}={val}")
     if pod_env.get(runtime.SKIP_MODEL_DOWNLOAD_ENV) == "1":
         # Keyed on the env the pod will RUN with, not on the env file: a switch the
         # service manager's environment already exports is inherited by build_pod_env
@@ -735,16 +737,13 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
             f"kirocrew-pod: embeddings off ({runtime.SKIP_MODEL_DOWNLOAD_ENV}=1, {source}) — the "
             f"model is not downloaded and memory/knowledge search uses the keyword fallback"
         )
-    # Last gate before the gateway serves: a pod whose kiro-cli child cannot
-    # bootstrap answers /health 200 while every agent turn fails, so it must
-    # refuse HERE rather than present itself as up. Raises PodError, which
-    # ``boot``'s guard records as a terminal refusal.
-    _probe_pod_child_bootstrap(pod_env)
+    # No harness runs kiro-cli, so the boot spawns no agent child: a KAS pod's
+    # engine is checked by its own spawn, which refuses with the reason.
     # Everything this function printed is still sitting in Python's block-buffered
     # stdout (the journal is a pipe, not a tty), and the exec below REPLACES the
     # process image, discarding that buffer. A refusal survives because it returns
-    # and exits, which flushes; the success path does not, so the probe's own
-    # "signed out" and boot banner lines were being lost. Flush before the exec.
+    # and exits, which flushes; the success path does not, so the boot banner
+    # lines were being lost. Flush before the exec.
     sys.stdout.flush()
     sys.stderr.flush()
     argv = ["gateway"]
@@ -768,13 +767,12 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
     if target_supports_flag(checkout, "--no-tunnel"):
         argv.append("--no-tunnel")
     else:
-        # This gateway predates the flag, so it does not RECEIVE the new guarantee:
-        # it keeps the pod's seeded ``tunnel.enabled=False`` and behaves exactly as
-        # it did before the flag existed. No regression, no improvement -- and
-        # deliberately nothing more.
+        # This checkout's gateway has no ``--no-tunnel`` flag, so it does not get
+        # the guarantee: it keeps the pod's seeded ``tunnel.enabled=False`` and
+        # nothing more.
         #
-        # Config is NOT re-pinned here to hand it the guarantee anyway. That was
-        # tried and the premise does not hold: ``KiroCrewConfig.load()`` deep-merges
+        # Config is NOT re-pinned to hand it the guarantee:
+        # ``KiroCrewConfig.load()`` deep-merges
         # ``config.local.json`` OVER ``config.json`` with the overlay winning, and
         # ``kirocrew config set`` writes that overlay by default -- so pinning
         # ``config.json`` is not pinning the setting. Nor would it be sufficient if
@@ -782,9 +780,9 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
         # (``cfg.tunnel.enabled or current_context().tunnel.enabled()``) and no
         # config file reaches the provider half at all.
         #
-        # Refusing the boot is likewise unavailable: the refusal exit is non-zero
-        # and ``Restart=on-failure`` + ``RestartSec=5`` (the unit carries no
-        # ``RestartPreventExitStatus``) turns a refusal into a 5s restart loop.
+        # Refusing the boot is no answer either: under ``Restart=on-failure`` +
+        # ``RestartSec=5``, a non-zero exit outside ``TERMINAL_BOOT_EXIT_CODES``
+        # (the only codes ``RestartPreventExitStatus`` exempts) is a 5s restart loop.
         print(
             "kirocrew-pod: --no-tunnel not found in this checkout's cli.py, so the "
             "flag was not passed -- this pod keeps the tunnel behaviour it had "
@@ -810,5 +808,34 @@ def _boot_unguarded(cfg: PodConfig, name: str) -> int:
             pod_env,
             gateway_pid_record=runtime_attestation._pod_pid_record_path(cfg, name, port),
         )
-    os.execve(str(bin_path), [str(bin_path), *argv], pod_env)
+    if os.environ.get(detached.RUN_ID_ENV):
+        # Started by the detached backend: the gateway keeps the run id, and its own
+        # log rotation bounds what it writes from here on.
+        detached.attach_gateway_output(home_dir, pod_env)
+    try:
+        with kept_across_exec():
+            os.execve(str(bin_path), [str(bin_path), *argv], pod_env)
+    except OSError as exc:
+        import errno
+
+        # No gateway started, so the mode recorded above speaks for no pod: withdraw
+        # it before either exit, so the lend and `pod status` read none.
+        with contextlib.suppress(OSError, ValueError):
+            pinned_fs.unlink_pinned(home_dir / pod_sign_in.RECORD_NAME, what="pod sign-in record")
+        # The script passed the exists/X_OK check above, yet the OS cannot run it:
+        # the interpreter its shebang names is gone (ENOENT, e.g. a Python upgrade
+        # removed it), it is no script (ENOEXEC), or its interpreter is not
+        # executable (EACCES). A restart in 5s meets the same venv, so this is the
+        # missing-venv refusal. Any other errno (ENOMEM, EAGAIN) is a host state
+        # a restart may clear, so it still escapes for the service manager.
+        if exc.errno not in (errno.ENOENT, errno.ENOEXEC, errno.EACCES):
+            raise
+        return _refuse(
+            cfg,
+            name,
+            EXIT_PROVISIONING,
+            f"could not exec {bin_path}: {exc.strerror} (errno {exc.errno}). Its venv "
+            f"cannot start -- the interpreter it was built with may be gone; remove "
+            f"{checkout / '.venv'} so it is rebuilt, then `kirocrew pod up {name}`",
+        )
     return 0  # unreachable on success

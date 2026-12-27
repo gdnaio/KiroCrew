@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import sqlite3
 import sys
 import wave
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 import pytest
 
 import kiro_crew.whatsapp.client as wac
+from kiro_crew.testing.wait import async_wait_until
 from kiro_crew.whatsapp.client import (
     MISSING_EXTRA_HINT,
     STATE_BANNED,
@@ -102,12 +104,44 @@ def test_session_exists_true_and_false(tmp_path):
     assert c.session_exists() is True
 
 
+def _store(path: Path, *, device: bool) -> None:
+    """A whatsmeow store as the SDK client leaves it: the schema always, and a
+    device row only once a pairing succeeded."""
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE whatsmeow_device (jid TEXT PRIMARY KEY, lid TEXT)")
+        if device:
+            conn.execute(
+                "INSERT INTO whatsmeow_device VALUES ('447700900000.0:1@s.whatsapp.net', '')"
+            )
+    conn.close()
+
+
+def test_a_store_with_no_paired_device_is_not_a_session(tmp_path):
+    db = tmp_path / "session.db"
+    _store(db, device=False)
+    c = WhatsAppClient(str(db))
+    assert db.stat().st_size > 0
+    assert c.session_exists() is False, "an unpaired store is not a session"
+    db.unlink()
+    _store(db, device=True)
+    assert c.session_exists() is True
+
+
+def test_a_store_sqlite_cannot_read_keeps_the_size_answer(tmp_path):
+    db = tmp_path / "session.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE other (x)")
+    conn.close()
+    assert WhatsAppClient(str(db)).session_exists() is True
+
+
 # ── connect(): missing extra ────────────────────────────────────────────────
 def test_connect_raises_without_extra(monkeypatch):
     monkeypatch.setattr(wac, "neonize_available", lambda: False)
     c = WhatsAppClient("/tmp/none.db")
     # Matches the DISTRIBUTION name: the message names neonize rather than the
-    # `kirocrew[whatsapp]` extra, which pip cannot resolve from any index.
+    # `kirocrew[whatsapp]` extra: Kiro Crew is not on PyPI, so pip can fetch a
+    # different project for it.
     with pytest.raises(RuntimeError, match="neonize"):
         asyncio.run(c.connect())
     assert "neonize" in MISSING_EXTRA_HINT
@@ -179,6 +213,14 @@ class MessageEv:
     pass
 
 
+class ClientOutdatedEv:
+    pass
+
+
+class ConnectFailureEv:
+    pass
+
+
 def _install_fake_neonize(monkeypatch):
     """Register fake neonize.aioze.{client,events} in sys.modules."""
     client_mod = ModuleType("neonize.aioze.client")
@@ -191,6 +233,8 @@ def _install_fake_neonize(monkeypatch):
         "LoggedOutEv": LoggedOutEv,
         "TemporaryBanEv": TemporaryBanEv,
         "MessageEv": MessageEv,
+        "ClientOutdatedEv": ClientOutdatedEv,
+        "ConnectFailureEv": ConnectFailureEv,
     }.items():
         setattr(events_mod, name, obj)
     base = ModuleType("neonize")
@@ -223,6 +267,8 @@ def test_connect_registers_handlers_and_starts_idle(monkeypatch, tmp_path):
         LoggedOutEv,
         TemporaryBanEv,
         MessageEv,
+        ClientOutdatedEv,
+        ConnectFailureEv,
     }
     # QR is registered on the dedicated callback slot, never as a numbered event:
     # `client.event(QR)` is never dispatched by neonize, so a handler placed there
@@ -270,6 +316,8 @@ def test_qr_handler_swallows_observer_error(monkeypatch, tmp_path):
 
     c.on_qr = boom
     asyncio.run(c._client.qr_callback(None, b"c1"))  # must not raise
+    assert c.latest_qr == ["c1"]
+    assert c.state == STATE_PAIRING
     asyncio.run(c.disconnect())
 
 
@@ -321,6 +369,112 @@ def test_logged_out_and_ban_handlers(monkeypatch, tmp_path):
     asyncio.run(c.disconnect())
 
 
+def test_whatsapp_refusing_the_client_version_reports_an_error(monkeypatch, tmp_path):
+    # A paired device: neonize delivers numbered events only once a device ID exists.
+    c = _connect(monkeypatch, tmp_path, session=True)
+    assert ClientOutdatedEv in c._client.handlers
+    asyncio.run(c._client.handlers[ClientOutdatedEv](None, SimpleNamespace()))
+    assert c.state == STATE_ERROR
+    assert "outdated (405)" in c.state_detail
+    asyncio.run(c.disconnect())
+
+
+def test_a_connect_failure_event_reports_its_message(monkeypatch, tmp_path):
+    c = _connect(monkeypatch, tmp_path, session=True)
+    assert ConnectFailureEv in c._client.handlers
+    handler = c._client.handlers[ConnectFailureEv]
+    asyncio.run(handler(None, SimpleNamespace(Reason=1, Message="bad request")))
+    assert (c.state, c.state_detail) == (STATE_ERROR, "connect failure: bad request")
+    asyncio.run(handler(None, SimpleNamespace(Reason=1, Message="")))
+    assert (c.state, c.state_detail) == (STATE_ERROR, "connect failure")
+    asyncio.run(c.disconnect())
+
+
+class _FailingDialClient(_FakeNewAClient):
+    """neonize's shape for a first dial that fails: ``connect()`` returns at once
+    with a task that then ends in that error, and ``idle()`` awaits the task."""
+
+    async def connect(self):
+        async def _dial() -> None:
+            raise RuntimeError("failed to dial whatsapp servers")
+
+        self.connect_task = asyncio.get_running_loop().create_task(_dial())
+        return self.connect_task
+
+    async def idle(self):
+        await self.connect_task
+
+
+@pytest.mark.parametrize(
+    ("paired", "state", "failed"),
+    [(False, STATE_UNPAIRED, True), (True, STATE_ERROR, False)],
+)
+def test_a_first_dial_that_fails_reports_its_error(monkeypatch, tmp_path, paired, state, failed):
+    monkeypatch.setattr(wac, "neonize_available", lambda: True)
+    _install_fake_neonize(monkeypatch)
+    monkeypatch.setattr(sys.modules["neonize.aioze.client"], "NewAClient", _FailingDialClient)
+    db = tmp_path / "session.db"
+    if paired:
+        _store(db, device=True)
+    c = WhatsAppClient(str(db))
+
+    async def run() -> None:
+        await c.connect()
+        assert c._idle_task is not None
+        await asyncio.wait({c._idle_task})
+
+    asyncio.run(run())
+    # `error` is the badge's "Paired, but not connected": never for a device
+    # that never paired, which keeps reading "Not paired" with the failure.
+    assert (c.state, c.state_detail) == (state, "failed to dial whatsapp servers")
+    assert getattr(c, "connect_failed", False) is failed
+
+
+def test_no_pairing_code_within_the_wait_says_so(monkeypatch, tmp_path):
+    monkeypatch.setattr(wac, "_FIRST_CODE_WAIT_S", 0.0, raising=False)
+    monkeypatch.setattr(wac, "neonize_available", lambda: True)
+    _install_fake_neonize(monkeypatch)
+    c = WhatsAppClient(str(tmp_path / "session.db"))
+
+    async def run() -> None:
+        await c.connect()
+        assert getattr(c, "_first_code_timer", None) is not None, "no deadline was armed"
+        await async_wait_until(lambda: c.state != STATE_PAIRING)
+
+    asyncio.run(run())
+    assert c.state == STATE_UNPAIRED
+    assert c.state_detail.startswith("WhatsApp sent no pairing code within 0 s;")
+    assert c.connect_failed is True
+    # A code that still comes moves the state on and clears the failure.
+    asyncio.run(c._client.qr_callback(None, b"2@late-code"))
+    assert (c.state, c.connect_failed) == (STATE_PAIRING, False)
+
+
+def test_the_first_code_deadline_leaves_a_code_a_paired_device_and_a_stop_alone(
+    monkeypatch, tmp_path
+):
+    c = _connect(monkeypatch, tmp_path)
+    timer = getattr(c, "_first_code_timer", None)
+    assert timer is not None, "a never-paired connect arms the deadline"
+    asyncio.run(c.disconnect())
+    assert timer.cancelled(), "a stop disarms it"
+
+    c = _connect(monkeypatch, tmp_path)
+    client = c._client
+    asyncio.run(client.qr_callback(None, b"2@first-code"))
+    c._no_first_code(client)
+    assert (c.state, c.connect_failed) == (STATE_PAIRING, False), "a code already came"
+    c._set_state(STATE_PAIRING, "waiting for first QR")
+    c._no_first_code(object())
+    assert c.state == STATE_PAIRING, "armed for another SDK client"
+    asyncio.run(c.disconnect())
+
+    (tmp_path / "paired").mkdir()
+    paired = _connect(monkeypatch, tmp_path / "paired", session=True)
+    assert paired._first_code_timer is None
+    asyncio.run(paired.disconnect())
+
+
 def test_message_handler_forwards_and_swallows_errors(monkeypatch, tmp_path):
     c = _connect(monkeypatch, tmp_path)
     got: list[Any] = []
@@ -345,6 +499,8 @@ def test_message_handler_noop_without_callback(monkeypatch, tmp_path):
     c = _connect(monkeypatch, tmp_path)
     c.on_message = None
     asyncio.run(c._client.handlers[MessageEv](None, "evt"))  # no-op
+    # The handler task is tracked while it runs and released on the early return.
+    assert c._handler_tasks == set()
     asyncio.run(c.disconnect())
 
 
@@ -386,6 +542,52 @@ def test_disconnect_swallows_stop_error():
     c._client = Fake()
     asyncio.run(c.disconnect())  # must not raise
     assert c._client is None
+
+
+def _loop_probing_session_exists(monkeypatch, *, result: bool) -> list[bool]:
+    """Replace ``session_exists`` with a spy that records, per call, whether an
+    event loop is running in the calling thread: true only when the coroutine
+    called it inline instead of handing it to a worker thread."""
+    on_loop: list[bool] = []
+
+    def spy(self) -> bool:
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return result
+
+    monkeypatch.setattr(WhatsAppClient, "session_exists", spy)
+    return on_loop
+
+
+def test_connect_checks_for_a_session_off_the_event_loop(monkeypatch, tmp_path):
+    """The session probe is an ``exists()`` plus a ``stat()`` on the store, and
+    the one gateway loop also carries every other channel and the liveness
+    heartbeat, so it runs on a worker thread like the rest of ``connect``'s
+    filesystem work."""
+    on_loop = _loop_probing_session_exists(monkeypatch, result=False)
+    c = _connect(monkeypatch, tmp_path)
+    assert on_loop == [False], "the session probe must run on a worker thread"
+    # Still snapshotted before the client is built: no session -> pairing.
+    assert c.state == STATE_PAIRING
+
+
+def test_disconnect_checks_for_a_session_off_the_event_loop(monkeypatch):
+    on_loop = _loop_probing_session_exists(monkeypatch, result=True)
+    c = WhatsAppClient("/tmp/none.db")
+
+    class Fake:
+        async def stop(self):
+            pass
+
+    c._client = Fake()
+    c._set_state(STATE_CONNECTED)
+    asyncio.run(c.disconnect())
+    assert on_loop == [False], "the session probe must run on a worker thread"
+    # A session on disk after a live connection dropped reads as an error.
+    assert c.state == STATE_ERROR
 
 
 def test_logout_without_a_live_client_raises():
@@ -448,6 +650,8 @@ def test_load_identity_swallows_errors():
 
     c._client = Fake()
     asyncio.run(c._load_identity())  # must not raise
+    assert c.me.jid == ""
+    assert c.push_name == ""
 
 
 # ── outbound: send_text ─────────────────────────────────────────────────────
@@ -627,6 +831,26 @@ def test_send_typing_swallows_errors(monkeypatch):
     asyncio.run(c.send_typing("447700900000@s.whatsapp.net", True))  # must not raise
 
 
+def test_edit_text_hands_the_edits_own_id_to_on_sent(monkeypatch):
+    # An edit is a fresh send with its own id, and its echo carries the new
+    # text with ``from_me`` set: in the self-chat an untracked one is answered
+    # as if the operator had typed the agent's own reply.
+    c = WhatsAppClient("/tmp/none.db")
+
+    class Fake:
+        async def edit_message(self, chat, message_id, new_message):
+            return SimpleNamespace(ID="EDIT1")
+
+    c._client = Fake()
+    _install_fake_jid(monkeypatch)
+    seen: list[str] = []
+    ok = asyncio.run(
+        c.edit_text("447700900000@s.whatsapp.net", "ORIG1", "new", on_sent=seen.append)
+    )
+    assert ok is True
+    assert seen == ["EDIT1"]
+
+
 # ── outbound: list_groups ───────────────────────────────────────────────────
 def test_list_groups_empty_without_client():
     c = WhatsAppClient("/tmp/none.db")
@@ -732,7 +956,7 @@ _PNG = base64.b64decode(
 
 
 def _wav(seconds: int, rate: int = 22050) -> bytes:
-    """*seconds* of silent PCM WAV, the container the bundled Piper voice emits."""
+    """*seconds* of silent PCM WAV, the container the system engine emits."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
@@ -906,6 +1130,25 @@ def test_a_voice_notes_duration_is_read_from_the_wav_header(monkeypatch):
     c, fake = _media_client(monkeypatch)
     asyncio.run(c.send_voice_bytes("447700900000@s.whatsapp.net", _wav(3), mimetype="audio/wav"))
     assert fake.sent[0].audioMessage.seconds == 3
+
+
+def test_an_ogg_opus_notes_duration_is_read_from_its_last_page(monkeypatch):
+    """Polly's Ogg/Opus has no WAV header: the last page's granule (48 kHz) answers."""
+    c, fake = _media_client(monkeypatch)
+    page = b"OggS\x00\x04" + (48000 * 4).to_bytes(8, "little") + b"\x00" * 20
+    data = b"OggS\x00\x02" + b"\x00" * 30 + page
+    asyncio.run(
+        c.send_voice_bytes("447700900000@s.whatsapp.net", data, mimetype="audio/ogg; codecs=opus")
+    )
+    assert fake.sent[0].audioMessage.seconds == 4
+
+
+def test_an_unfinished_ogg_page_costs_the_label_only(monkeypatch):
+    """Granule -1 marks a page where no packet ends; as seconds it overflows uint32."""
+    c, fake = _media_client(monkeypatch)
+    data = b"OggS\x00\x00" + b"\xff" * 8 + b"\x00" * 20
+    asyncio.run(c.send_voice_bytes("447700900000@s.whatsapp.net", data, mimetype="audio/ogg"))
+    assert fake.sent[0].audioMessage.seconds == 0
 
 
 def test_a_caller_supplied_duration_wins_over_the_header(monkeypatch):

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import json
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,7 +22,23 @@ from kiro_crew.dashboard.handlers.secrets import (
     _unused_stored_secrets,
     setup_secrets_routes,
 )
+from kiro_crew.platform_compat import symlink_or_junction
 from kiro_crew.secrets import SecretVault
+
+
+def _channels_settings_path() -> str:
+    """The click path to the channel settings tab, as the English dashboard labels it.
+
+    Read from the UI index the dashboard build generates, so a rename of the tab
+    fails here instead of leaving the refusal pointing at a tab that is gone.
+    """
+    from kiro_crew.ui_index import load_index
+
+    idx = load_index()
+    english = idx.labels["en"]
+    page = english[idx.by_id["page.settings"]["label_key"]]
+    tab = english[idx.by_id["settings.tab.channels"]["label_key"]]
+    return f"{page} → {tab}"
 
 
 class _FakeState:
@@ -65,6 +85,53 @@ def empty_vault_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["save", "delete"])
+@pytest.mark.parametrize(
+    ("name", "reference", "endpoint", "again"),
+    [
+        ("TYPESAFE_API_KEY", "secret://TYPESAFE_API_KEY", "", True),
+        ("TYPESAFE_API_KEY", "secret://TYPESAFE_API_KEY", "http://127.0.0.1:9/v1", False),
+        ("TYPESAFE_API_KEY", "", "", False),
+        ("TYPESAFE_API_KEY", "secret://TEST_KEY", "", False),
+        ("TEST_KEY", "secret://TYPESAFE_API_KEY", "", False),
+        ("TEST_KEY", "secret://TEST_KEY", "", False),
+    ],
+)
+async def test_only_the_decision_models_own_key_has_it_asked_again(
+    vault_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    name: str,
+    reference: str,
+    endpoint: str,
+    again: bool,
+) -> None:
+    """What it last failed with may have been the old key. No other entry can be."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from kiro_crew.config import KiroCrewConfig
+    from kiro_crew.decisions import pause
+    from kiro_crew.decisions.impl_systemone import ProviderHttpError
+
+    config = KiroCrewConfig()
+    config.decisions.provider.api_key = reference
+    config.decisions.provider.endpoint = endpoint
+    monkeypatch.setattr("kiro_crew.config.live.snapshot", lambda: config)
+    with patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(vault_dir)):
+        async with TestClient(TestServer(_app())) as client:
+            body = {"name": name, "value": "a-value"}
+            assert (await client.post("/api/secrets", json=body)).status == 200
+            pause.Attempt("m", pause.generation()).failed(ProviderHttpError(401))
+            assert pause.held("m")
+            if change == "save":
+                answered = await client.post("/api/secrets", json={**body, "value": "another"})
+            else:
+                answered = await client.delete(f"/api/secrets/{name}")
+            assert answered.status == 200
+    assert pause.held("m") is not again
+
+
 _WAKATIME_MANAGED = {"name": "WAKATIME_API_KEY", "kind": "wakatime_api_key"}
 
 
@@ -98,7 +165,12 @@ class TestApiSecretsList:
                 resp = await client.get("/api/secrets")
                 assert resp.status == 200
                 data = await resp.json()
-                assert data == {"names": ["DB_PASS", "TEST_KEY"], "managed": []}
+                assert data["names"] == ["DB_PASS", "TEST_KEY"]
+                assert data["managed"] == []
+                assert [(i["name"], i["type"]) for i in data["items"]] == [
+                    ("DB_PASS", "secret"),
+                    ("TEST_KEY", "secret"),
+                ]
 
     @pytest.mark.asyncio
     async def test_empty_vault(self, empty_vault_dir: Path) -> None:
@@ -113,7 +185,7 @@ class TestApiSecretsList:
                 resp = await client.get("/api/secrets")
                 assert resp.status == 200
                 data = await resp.json()
-                assert data == {"names": [], "managed": []}
+                assert data == {"names": [], "items": [], "managed": []}
 
     @pytest.mark.asyncio
     async def test_classifies_only_actual_jira_vault_consumers(self, tmp_path: Path) -> None:
@@ -220,7 +292,7 @@ class TestApiSecretsList:
             async with TestClient(TestServer(app)) as client:
                 response = await client.get("/api/secrets")
                 assert response.status == 200
-                assert await response.json() == {"names": [], "managed": []}
+                assert await response.json() == {"names": [], "items": [], "managed": []}
 
     @pytest.mark.asyncio
     async def test_single_whitespace_jira_entry_is_ignored(self, tmp_path: Path) -> None:
@@ -242,7 +314,7 @@ class TestApiSecretsList:
             async with TestClient(TestServer(app)) as client:
                 response = await client.get("/api/secrets")
                 assert response.status == 200
-                assert await response.json() == {"names": [], "managed": []}
+                assert await response.json() == {"names": [], "items": [], "managed": []}
 
     @pytest.mark.asyncio
     async def test_config_failure_keeps_names_and_reports_managed_error(
@@ -262,11 +334,10 @@ class TestApiSecretsList:
             async with TestClient(TestServer(app)) as client:
                 response = await client.get("/api/secrets")
                 assert response.status == 200
-                assert await response.json() == {
-                    "names": ["DB_PASS", "TEST_KEY"],
-                    "managed": [],
-                    "managed_error": True,
-                }
+                data = await response.json()
+                assert data["names"] == ["DB_PASS", "TEST_KEY"]
+                assert data["managed"] == []
+                assert data["managed_error"] is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("degraded", [{"*"}, {"dashboard"}, {"wakatime"}])
@@ -294,6 +365,7 @@ class TestApiSecretsList:
                 assert response.status == 200
                 assert await response.json() == {
                     "names": [],
+                    "items": [],
                     "managed": [],
                     "managed_error": True,
                 }
@@ -370,6 +442,111 @@ class TestApiSecretsList:
         ]
 
 
+_GERRIT_ONE = "gerrit.example.com:9080"
+_GERRIT_ONE_NAME = "GERRIT_HTTP_CREDENTIAL_6765727269742E6578616D706C652E636F6D3A39303830"
+_GERRIT_TWO = "gerritv.example.com:9081"
+_GERRIT_TWO_NAME = "GERRIT_HTTP_CREDENTIAL_676572726974762E6578616D706C652E636F6D3A39303831"
+
+
+class TestGerritManagedRows:
+    """``dashboard.gerrit_hosts`` publishes one labelled row per host.
+
+    The user fills the row by host and never derives the hex-suffixed vault
+    name, which the provider's credential lookup still reads.
+    """
+
+    def test_no_hosts_no_rows(self) -> None:
+        assert _managed_secret_catalog([], [], False, False, []) == []
+
+    def test_stored_wakatime_oauth_tokens_stay_labelled_while_wakatime_is_off(self) -> None:
+        # The vault routes refuse this entry whether or not WakaTime is enabled,
+        # so a disabled integration must not turn it into a deletable custom row.
+        catalog = _managed_secret_catalog(["WAKATIME_OAUTH_TOKENS"], [], False, False, [])
+        assert catalog == [{"name": "WAKATIME_OAUTH_TOKENS", "kind": "wakatime_oauth"}]
+
+    def test_lone_host_offers_the_global_name(self) -> None:
+        catalog = _managed_secret_catalog([], [], False, False, [_GERRIT_ONE])
+        assert catalog == [
+            {
+                "name": "GERRIT_HTTP_CREDENTIAL",
+                "kind": "gerrit_http_credential",
+                "host": _GERRIT_ONE,
+            }
+        ]
+
+    def test_lone_host_with_stored_per_host_name_lists_that_name(self) -> None:
+        """The provider prefers the per-host entry, so the row must edit that one."""
+        catalog = _managed_secret_catalog([_GERRIT_ONE_NAME], [], False, False, [_GERRIT_ONE])
+        assert catalog == [
+            {"name": _GERRIT_ONE_NAME, "kind": "gerrit_http_credential", "host": _GERRIT_ONE}
+        ]
+
+    def test_two_hosts_get_per_host_rows_and_no_global_row(self) -> None:
+        catalog = _managed_secret_catalog(
+            ["GERRIT_HTTP_CREDENTIAL"], [], False, False, [_GERRIT_ONE, _GERRIT_TWO]
+        )
+        assert catalog == [
+            {"name": _GERRIT_ONE_NAME, "kind": "gerrit_http_credential", "host": _GERRIT_ONE},
+            {"name": _GERRIT_TWO_NAME, "kind": "gerrit_http_credential", "host": _GERRIT_TWO},
+        ]
+
+    def test_rows_follow_jira_rows_and_precede_connections(self) -> None:
+        catalog = _managed_secret_catalog([], ["jira.corp"], False, True, [_GERRIT_ONE])
+        assert [entry["kind"] for entry in catalog] == [
+            "wakatime_api_key",
+            "jira_host_token",
+            "gerrit_http_credential",
+        ]
+
+    def test_global_name_unused_reasons(self) -> None:
+        assert _unused_stored_secrets(
+            ["GERRIT_HTTP_CREDENTIAL"], [], False, False, [_GERRIT_ONE, _GERRIT_TWO]
+        ) == [{"name": "GERRIT_HTTP_CREDENTIAL", "reason": "gerrit_multi_host"}]
+        assert _unused_stored_secrets(
+            ["GERRIT_HTTP_CREDENTIAL", _GERRIT_ONE_NAME], [], False, False, [_GERRIT_ONE]
+        ) == [{"name": "GERRIT_HTTP_CREDENTIAL", "reason": "gerrit_host_precedence"}]
+        # A lone host served by the global name: nothing is unused.
+        assert (
+            _unused_stored_secrets(["GERRIT_HTTP_CREDENTIAL"], [], False, False, [_GERRIT_ONE])
+            == []
+        )
+        # No hosts listed: the stored name is an ordinary user secret, not flagged.
+        assert _unused_stored_secrets(["GERRIT_HTTP_CREDENTIAL"], [], False, False, []) == []
+
+    @pytest.mark.asyncio
+    async def test_list_reads_gerrit_hosts_from_config(self, tmp_path: Path) -> None:
+        """The endpoint threads ``dashboard.gerrit_hosts`` into rows and unused hints."""
+        vault = SecretVault(tmp_path)
+        vault._set_sync("GERRIT_HTTP_CREDENTIAL", "user:pw")
+        app = _app()
+        config = SimpleNamespace(
+            wakatime=SimpleNamespace(enabled=False),
+            dashboard=SimpleNamespace(jira_auth=[], gerrit_hosts=[_GERRIT_TWO, _GERRIT_ONE]),
+        )
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        with (
+            patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(tmp_path)),
+            patch("kiro_crew.dashboard.handlers.secrets.KiroCrewConfig.load", return_value=config),
+        ):
+            async with TestClient(TestServer(app)) as client:
+                data = await (await client.get("/api/secrets")).json()
+
+        assert data["managed"] == [
+            {"name": _GERRIT_ONE_NAME, "kind": "gerrit_http_credential", "host": _GERRIT_ONE},
+            {"name": _GERRIT_TWO_NAME, "kind": "gerrit_http_credential", "host": _GERRIT_TWO},
+        ]
+        assert data["unused"] == [{"name": "GERRIT_HTTP_CREDENTIAL", "reason": "gerrit_multi_host"}]
+
+    def test_row_names_match_the_provider_lookup(self) -> None:
+        """The row's name is exactly the vault name the provider reads for the host."""
+        from kiro_crew.dashboard.source_providers import gerrit
+
+        assert gerrit.host_credential_name(_GERRIT_ONE) == _GERRIT_ONE_NAME
+        assert gerrit.GLOBAL_CREDENTIAL_NAME == "GERRIT_HTTP_CREDENTIAL"
+
+
 class TestApiSecretsSet:
     """Tests for POST /api/secrets."""
 
@@ -389,7 +566,6 @@ class TestApiSecretsSet:
                 data = await resp.json()
                 assert data["ok"] is True
 
-                # Verify stored
                 vault = SecretVault(tmp_path)
                 assert vault.get("NEW_KEY").reveal() == "new-value"
 
@@ -414,6 +590,90 @@ class TestApiSecretsSet:
             async with TestClient(TestServer(app)) as client:
                 resp = await client.post("/api/secrets", json={"name": "X"})
                 assert resp.status == 400
+
+    @pytest.mark.asyncio
+    async def test_symlinked_vault_folder_refused_with_json_error(self, tmp_path: Path) -> None:
+        """Saving into a vault whose ``.vault`` folder is a symlink is refused with
+        a typed JSON error the page can render, not a bare 500.
+
+        ``atomic_write`` refuses to write through a symlinked parent, so the
+        secret never lands at the link's target. The handler maps that refusal to
+        a 409 carrying an ``error`` reason and a ``vault_folder_symlinked`` code,
+        and nothing is written through the link.
+        """
+        app = _app()
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        data_home = tmp_path / "home"
+        data_home.mkdir()
+        link_target = tmp_path / "elsewhere"
+        link_target.mkdir()
+        # The data home's .vault redirects to another folder: a symlink, or on a
+        # Windows host without symlink privilege a junction, which the handler
+        # and ``atomic_write`` treat the same way.
+        symlink_or_junction(link_target, data_home / ".vault")
+
+        with patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(data_home)):
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    "/api/secrets", json={"name": "GH_TOKEN", "value": "s3cr3t"}
+                )
+                assert resp.status == 409
+                assert resp.headers["Content-Type"].startswith("application/json")
+                data = await resp.json()
+                assert data["code"] == "vault_folder_symlinked"
+                # A readable reason the page can show, with no raw server path.
+                assert isinstance(data["error"], str) and data["error"].strip()
+                assert "symlink" in data["error"]
+                assert str(data_home) not in data["error"]
+                assert str(link_target) not in data["error"]
+
+        # Nothing was written through the symlink: no encrypted store landed at
+        # the link's target.
+        assert not (link_target / "secrets.enc").exists()
+        # And the secret is not retrievable, i.e. the vault holds no entry for it.
+        assert SecretVault(data_home).get("GH_TOKEN") is None
+
+    @pytest.mark.asyncio
+    async def test_non_symlink_write_failure_is_generic_json_error(self, tmp_path: Path) -> None:
+        """A vault write that fails for a reason OTHER than a symlinked folder
+        gets a generic JSON error, not the symlink message.
+
+        A full disk, a permission denial or a read-only filesystem raises an
+        OSError that has nothing to do with a symlink. The handler must answer
+        with the ``vault_write_failed`` code and a reason that does not claim the
+        folder is a symlink (the ``.vault`` folder here is a real directory), so
+        the operator is not sent toward the wrong fix.
+        """
+        app = _app()
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        # A real .vault directory (not a link), so the symlink branch is not taken.
+        (tmp_path / ".vault").mkdir()
+
+        async def _raise_enospc(
+            _self: SecretVault, _name: str, _item_type: str, _fields: object
+        ) -> str:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with (
+            patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(tmp_path)),
+            patch.object(SecretVault, "set_item_with_revision", _raise_enospc),
+        ):
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    "/api/secrets", json={"name": "GH_TOKEN", "value": "s3cr3t"}
+                )
+                assert resp.status == 500
+                assert resp.headers["Content-Type"].startswith("application/json")
+                data = await resp.json()
+                assert data["code"] == "vault_write_failed"
+                assert isinstance(data["error"], str) and data["error"].strip()
+                # It must NOT claim a symlink: the folder is a real directory.
+                assert "symlink" not in data["error"].lower()
+                assert str(tmp_path) not in data["error"]
 
 
 class TestApiSecretsDelete:
@@ -534,6 +794,58 @@ class TestApiSecretsOwnerAuthorization:
                 assert sorted(SecretVault(vault_dir).list_names()) == ["DB_PASS", "TEST_KEY"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "json_body", "operation"),
+        [
+            ("get", "/api/secrets", None, "secrets_list"),
+            ("post", "/api/secrets", {"name": "EVIL", "value": "x"}, "secrets_set"),
+            ("delete", "/api/secrets/TEST_KEY", None, "secrets_delete"),
+        ],
+    )
+    @pytest.mark.parametrize("subject", ["local-app", "local-startup"])
+    async def test_session_from_before_the_owner_is_told_to_sign_in_again(
+        self,
+        vault_dir: Path,
+        method: str,
+        path: str,
+        json_body: object,
+        operation: str,
+        subject: str,
+    ) -> None:
+        """A session signed in before an owner was configured is still refused, and
+        the refusal is the 401 ``stale_session_reauth`` the other owner gates give
+        it, so the dashboard asks for a new sign-in. Nothing is read or written, and
+        the refusal is audited like any other."""
+        app = _app()
+        app["state"].owner_id = "U_OWNER"  # type: ignore[attr-defined]
+
+        from unittest.mock import MagicMock
+
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from kiro_crew.dashboard.handlers.source_providers import STALE_OWNER_SESSION_CODE
+
+        sel = MagicMock()
+        with (
+            patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(vault_dir)),
+            patch("kiro_crew.dashboard.handlers.secrets._sel", return_value=sel),
+        ):
+            async with TestClient(TestServer(app)) as client:
+                resp = await getattr(client, method)(
+                    path, headers={"X-Test-User": subject}, json=json_body
+                )
+                assert resp.status == 401
+                data = await resp.json()
+                assert data["code"] == STALE_OWNER_SESSION_CODE
+                assert "names" not in data
+        assert sorted(SecretVault(vault_dir).list_names()) == ["DB_PASS", "TEST_KEY"]
+        sel.log_api_access.assert_called_once()
+        kwargs = sel.log_api_access.call_args.kwargs
+        assert (kwargs["outcome"], kwargs["operation"]) == ("denied", operation)
+        # A dashboard session carries an empty app claim, so its row names no app.
+        assert kwargs["app"] == ""
+
+    @pytest.mark.asyncio
     async def test_denial_is_audited(self, vault_dir: Path) -> None:
         """A non-owner denial writes a SEL audit record (outcome="denied"), so a
         rejected attempt on the vault is not silent — matching the sibling
@@ -561,6 +873,8 @@ class TestApiSecretsOwnerAuthorization:
         assert kwargs["outcome"] == "denied"
         assert kwargs["operation"] == "secrets_set"
         assert kwargs["source"] == "dashboard"
+        # The refused app token's app is named beside the user it acts for.
+        assert (kwargs["caller"], kwargs["app"]) == ("some-app-subject", "some-app")
 
     @pytest.mark.asyncio
     async def test_configured_owner_is_allowed(self, vault_dir: Path) -> None:
@@ -868,6 +1182,12 @@ class TestSanitizeForLog:
         assert "\u2028" not in result and "\\u2028" in result, repr(result)
 
 
+def _servers(reference: str) -> str:
+    """A config body whose one channel server entry references vault name *reference*."""
+    entry = {"command": ["python"], "env": {"BOT_TOKEN": f"secret://{reference}"}}
+    return json.dumps({"channel_servers": {"servers": {"slack-ada": entry}}})
+
+
 # A proxied request: loopback peer, but a forwarding header, so
 # ``is_direct_local_request`` reads it as a remote or tunnelled session.
 _REMOTE = {"X-Forwarded-For": "203.0.113.7"}
@@ -916,7 +1236,7 @@ class TestApiSecretsChannelCredentialRemote:
 
         assert status == 409
         assert data["code"] == "managed_by_channels"
-        assert "Channels" in data["error"]
+        assert _channels_settings_path() in data["error"]
         assert SecretVault(tmp_path).get("SLACK_BOT_TOKEN").reveal() == "xoxb-original"
 
     @pytest.mark.asyncio
@@ -947,6 +1267,136 @@ class TestApiSecretsChannelCredentialRemote:
 
         assert status == 409
         assert SecretVault(tmp_path).get("MY_DC_TOKEN").reveal() == "dc-original"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["set", "delete"])
+    @pytest.mark.parametrize(
+        ("config", "reference", "name"),
+        [
+            # A Bots-page entry's token (``bot_channels.vault_name``).
+            ("config.json", "channel-slack-ada-bot_token-r1", "channel-slack-ada-bot_token-r1"),
+            # A hand-written entry's own name, from the overlay, and a field's item.
+            ("config.local.json", "MY_TOKEN", "MY_TOKEN"),
+            ("config.json", "MY_ITEM#secret", "MY_ITEM"),
+        ],
+    )
+    async def test_remote_write_to_a_name_a_channel_server_references_is_refused(
+        self, tmp_path: Path, method: str, config: str, reference: str, name: str
+    ) -> None:
+        (tmp_path / config).write_text(_servers(reference), encoding="utf-8")
+        SecretVault(tmp_path)._set_sync(name, "original")
+
+        status, data = await self._call(tmp_path, method, name, headers=_REMOTE)
+
+        assert status == 409
+        assert data["code"] == "managed_by_channels"
+        assert SecretVault(tmp_path).get(name).reveal() == "original"
+
+    @pytest.mark.asyncio
+    async def test_a_name_only_the_endorsed_config_references_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A pending edit took the entry off the disk; the gateway still runs the
+        # endorsed copy, so its token stays reserved.
+        from kiro_crew.config import loosening_provenance
+
+        (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+        copies = {"config.json": _servers("RUNNING").encode("utf-8")}
+        monkeypatch.setattr(
+            loosening_provenance, "endorsed_bytes", lambda leaf, **_kw: copies.get(leaf)
+        )
+        SecretVault(tmp_path)._set_sync("RUNNING", "original")
+
+        status, data = await self._call(tmp_path, "set", "RUNNING", headers=_REMOTE)
+
+        assert status == 409 and data["code"] == "managed_by_channels"
+        assert SecretVault(tmp_path).get("RUNNING").reveal() == "original"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("view", ["config.json", "config.local.json", "endorsed", "raises"])
+    async def test_an_unreadable_config_view_fails_closed_for_remote_write(
+        self, tmp_path: Path, view: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from kiro_crew.config import loosening_provenance
+
+        def endorsed(leaf: str, *, strict: bool = False) -> bytes | None:
+            assert strict
+            if view == "raises":
+                raise PermissionError(13, "denied")
+            return b"{not json" if view == "endorsed" and leaf == "config.json" else None
+
+        monkeypatch.setattr(loosening_provenance, "endorsed_bytes", endorsed)
+        if view.startswith("config"):
+            (tmp_path / view).write_text("{not json", encoding="utf-8")
+
+        status, data = await self._call(tmp_path, "set", "ANY_NAME", headers=_REMOTE)
+
+        assert status == 409
+        assert data["code"] == "managed_by_channels"
+        assert SecretVault(tmp_path).get("ANY_NAME") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["set", "delete"])
+    async def test_remote_write_to_any_name_with_the_editors_prefix_is_refused(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        # No config names it: one staged before its entry is written, or one a save
+        # rotated out while a server may still run on it.
+        from kiro_crew.bot_channels import VAULT_NAME_PREFIX
+
+        name = f"{VAULT_NAME_PREFIX}slack-ada-bot_token-r9"
+        SecretVault(tmp_path)._set_sync(name, "original")
+
+        status, data = await self._call(tmp_path, method, name, headers=_REMOTE)
+
+        assert status == 409 and data["code"] == "managed_by_channels"
+        assert SecretVault(tmp_path).get(name).reveal() == "original"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("copy", ["disk", "endorsed"])
+    async def test_a_config_view_with_a_bom_is_read_as_the_loader_reads_it(
+        self, tmp_path: Path, copy: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from kiro_crew.config import loosening_provenance
+
+        body = ("\ufeff" + _servers("HELD")).encode("utf-8")
+        if copy == "disk":
+            (tmp_path / "config.json").write_bytes(body)
+        else:
+            monkeypatch.setattr(
+                loosening_provenance,
+                "endorsed_bytes",
+                lambda leaf, **_kw: body if leaf == "config.json" else None,
+            )
+
+        held, _ = await self._call(tmp_path, "set", "HELD", headers=_REMOTE)
+        other, _ = await self._call(tmp_path, "set", "OTHER", headers=_REMOTE)
+
+        # The reference is read, and an unrelated name is not refused by a parse error.
+        assert (held, other) == (409, 200)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+    async def test_a_config_that_is_no_regular_file_fails_closed_without_blocking(
+        self, tmp_path: Path
+    ) -> None:
+        os.mkfifo(tmp_path / "config.json")
+
+        status, data = await asyncio.wait_for(
+            self._call(tmp_path, "set", "ANY_NAME", headers=_REMOTE), timeout=30
+        )
+
+        assert status == 409 and data["code"] == "managed_by_channels"
+
+    @pytest.mark.asyncio
+    async def test_a_config_nested_past_the_decoder_limit_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "config.json").write_text("[" * 200_000, encoding="utf-8")
+
+        status, data = await self._call(tmp_path, "set", "ANY_NAME", headers=_REMOTE)
+
+        assert status == 409 and data["code"] == "managed_by_channels"
 
     @pytest.mark.asyncio
     async def test_unreadable_env_fails_closed_for_remote_write(self, tmp_path: Path) -> None:
@@ -993,3 +1443,42 @@ class TestApiSecretsChannelCredentialRemote:
             status, _ = await self._call(tmp_path, "delete", name, headers=_REMOTE)
             assert status == 200, name
             assert SecretVault(tmp_path).get(name) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["post", "delete"])
+async def test_wakatime_oauth_tokens_entry_is_not_edited_here(vault_dir: Path, method: str) -> None:
+    """The OAuth flow rotates WAKATIME_OAUTH_TOKENS under its own lock, so the
+    generic routes refuse it with 409 and leave the stored entry untouched."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from kiro_crew.config.loader import CRED_WAKATIME_OAUTH_TOKENS
+
+    SecretVault(vault_dir)._set_sync(CRED_WAKATIME_OAUTH_TOKENS, "{}")
+    with patch("kiro_crew.dashboard.handlers.secrets.config_dir", return_value=str(vault_dir)):
+        async with TestClient(TestServer(_app())) as client:
+            if method == "post":
+                resp = await client.post(
+                    "/api/secrets", json={"name": CRED_WAKATIME_OAUTH_TOKENS, "value": "x"}
+                )
+            else:
+                resp = await client.delete(f"/api/secrets/{CRED_WAKATIME_OAUTH_TOKENS}")
+            assert resp.status == 409
+            assert (await resp.json())["code"] == "managed_by_wakatime_oauth"
+    stored = SecretVault(vault_dir).get(CRED_WAKATIME_OAUTH_TOKENS)
+    assert stored is not None and stored.reveal() == "{}"
+
+
+def test_a_strict_endorsed_read_raises_on_a_copy_it_cannot_read() -> None:
+    # Wherever the sandbox seals or not: a copy there and unreadable is no absence.
+    from kiro_crew.config import loosening_provenance as lp
+
+    path = lp._endorsed_path(lp.LEAF_CONFIG)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.mkdir()
+    try:
+        with pytest.raises(OSError):
+            lp.endorsed_bytes(lp.LEAF_CONFIG, strict=True)
+    finally:
+        path.rmdir()
+    assert lp.endorsed_bytes(lp.LEAF_CONFIG, strict=True) is None
