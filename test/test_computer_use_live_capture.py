@@ -1235,9 +1235,13 @@ class TestTheServiceFloors:
 
     def test_a_withheld_screenshot_channel_holds_the_frame_before_any_capture(self) -> None:
         svc, backend = _streaming_service(DriverResult(ok=True, snapshot=_streamed()))
-        with patch(
-            "kiro_crew.computer_use.gate.permitted_observation_channels",
-            return_value=frozenset(),
+        with (
+            patch(
+                "kiro_crew.computer_use.gate.permitted_observation_channels",
+                return_value=frozenset(),
+            ),
+            # A Mac with no passed Run check answers True, which is another reason.
+            patch("kiro_crew.computer_use.gate.screenshots_wait_for_check", return_value=False),
         ):
             frame = _tick(svc)
         assert frame.reason == ls.REASON_OBSERVATION_WITHHELD
@@ -1268,7 +1272,10 @@ class TestTheServiceFloors:
             "kiro_crew.computer_use.gate.permitted_observation_channels",
             return_value=frozenset(),
         ):
-            assert svc.live_block(session_key="chat-1") == ls.REASON_OBSERVATION_WITHHELD
+            with patch(
+                "kiro_crew.computer_use.gate.screenshots_wait_for_check", return_value=False
+            ):
+                assert svc.live_block(session_key="chat-1") == ls.REASON_OBSERVATION_WITHHELD
             # No screenshot of the agent ends that wait, so the card must not say so.
             with patch("kiro_crew.computer_use.gate.screenshots_wait_for_check", return_value=True):
                 assert svc.live_block(session_key="chat-1") == ls.REASON_CHECK_PENDING

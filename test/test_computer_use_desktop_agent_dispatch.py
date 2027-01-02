@@ -256,6 +256,8 @@ def test_a_check_that_cannot_be_made_withholds_the_screenshot(monkeypatch) -> No
         raise RuntimeError("keystone unreadable")
 
     monkeypatch.setattr(desktop_agent, "screenshots_withheld", broken)
+    # The note asks this too, and a Mac with no passed Run check answers True.
+    monkeypatch.setattr(desktop_agent, "screenshots_need_check", lambda _choice: False)
     assert OBS_SCREENSHOT not in gate.permitted_observation_channels(session_key=OTHER)
     assert gate.withheld_screenshot_note(session_key=OTHER) == OBS_SUPPRESSED_DESKTOP_NOTE
 

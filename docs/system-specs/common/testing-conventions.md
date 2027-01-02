@@ -1334,6 +1334,22 @@ macOS, `launchctl getenv` reached that fake: `_popen() got an unexpected keyword
 argument 'text'`, four tests red on three pull requests (run 53109720689), while
 Linux stayed green.
 
+The platform can hide behind a second question. A test that fakes one answer
+("is the screenshot withheld?") often drives code that then asks why, and the
+"why" reads `IS_MACOS` or a record on the host. Nothing in the test names a
+platform, so a search for `IS_MACOS` in `test/` does not find it. When you add such
+a question after an existing one, search for the tests that fake the FIRST answer
+(`git grep -n "<first function>" -- test`) and pin the second one in each.
+
+MEASURED: #63180 gave a withheld screenshot a second reason, "run the check in
+Settings first", which `desktop_agent.screenshots_need_check` answers with True only
+on a Mac with no passed check. Three tests in
+`test/test_computer_use_desktop_agent_dispatch.py` and
+`test/test_computer_use_live_capture.py` faked only the withholding and expected the
+first reason. No path of that pull request starts the macOS shards, so they were
+skipped. After the merge, all three were red on macOS shards 11 and 12 of unrelated
+pull requests (run 53326848613), while Linux stayed green.
+
 AutoSDE rule: `a-platform-branch-pins-the-tests-that-reach-it` in `AUTOSDE.yaml`.
 
 ### A status test pins the cached runtime result it does not test
