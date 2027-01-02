@@ -30,13 +30,17 @@ from kiro_crew.config.paths import data_home
 logger = logging.getLogger(__name__)
 
 STORE_FILENAME = "mcp-tool-names.json"
-STORE_VERSION = 1
+STORE_VERSION = 2  # Older readers ignore the version and filter out the empty truncation mark.
 
 # Bounds for a file the agent's own file tools can reach: a hand-edited store must
 # not put an unbounded read or list into a spec rebuild.
 _STORE_MAX_BYTES = 1024 * 1024
 _MAX_SERVERS = 256
-_MAX_TOOLS = 512
+#: Far past any real server: a name over it asks until the server's first check, unless
+#: the page saved it as one that runs unasked.
+_MAX_TOOLS = 4096
+#: The names each server keeps before another one keeps more, where the file is full.
+SURE_TOOLS = 512
 _NAME_MAX_CHARS = 128
 
 _LOCK = threading.Lock()
@@ -73,15 +77,25 @@ def _load(path: Path | None = None, *, strict: bool = False) -> dict[str, list[s
     for name, tools in list(servers.items())[:_MAX_SERVERS]:
         if not isinstance(name, str) or not isinstance(tools, list):
             continue
-        out[name[:_NAME_MAX_CHARS]] = [
+        names = [
             t for t in tools[:_MAX_TOOLS] if isinstance(t, str) and 0 < len(t) <= _NAME_MAX_CHARS
         ]
+        legacy_limit = raw.get("version") != STORE_VERSION and len(names) == SURE_TOOLS
+        if tools[-1:] == [""] or len(tools) > _MAX_TOOLS or legacy_limit:
+            names.append("")
+        out[name[:_NAME_MAX_CHARS]] = names
     return out
+
+
+def kept_tool_names(server: str) -> tuple[list[str], bool]:
+    """The kept names and whether that same read supplied a whole, nonempty list."""
+    names = _load().get(server[:_NAME_MAX_CHARS], [])
+    return (names[:-1], False) if names[-1:] == [""] else (names, bool(names))
 
 
 def remembered_tool_names(server: str) -> list[str]:
     """The tool names *server*'s last successful probe listed, or ``[]``."""
-    return list(_load().get(server[:_NAME_MAX_CHARS], ()))
+    return kept_tool_names(server)[0]
 
 
 def _log_failure(fut: asyncio.Future[None]) -> None:
@@ -117,7 +131,8 @@ def record_tool_names(server: str, tools: list[str], path: Path | None = None) -
     if not isinstance(server, str) or not server or not names:
         return
     server = server[:_NAME_MAX_CHARS]
-    names = names[:_MAX_TOOLS]
+    if len(names) > _MAX_TOOLS:
+        names = [*names[:_MAX_TOOLS], ""]
     target = path if path is not None else store_path()
     with _LOCK:
         try:
@@ -127,9 +142,12 @@ def record_tool_names(server: str, tools: list[str], path: Path | None = None) -
             return
         if servers.get(server) == names:
             return
-        servers.pop(server, None)
-        servers[server] = names
-        kept = list(servers.items())[-_MAX_SERVERS:]
+        kept = [(k, v) for k, v in servers.items() if k != server] + [(server, names)]
+        kept = kept[-_MAX_SERVERS:]
+        if len(json.dumps(dict(kept))) > _STORE_MAX_BYTES - 64:
+            kept = [(k, v if len(v) <= SURE_TOOLS else [*v[:SURE_TOOLS], ""]) for k, v in kept]
+            if dict(kept) == servers:
+                return
         text = ""
         while kept:
             text = json.dumps({"version": STORE_VERSION, "servers": dict(kept)}) + "\n"

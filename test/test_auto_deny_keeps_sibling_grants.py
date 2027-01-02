@@ -14,6 +14,7 @@ import json
 import unittest.mock
 
 import pytest
+from conftest_resets_mcp import _reset_operator_deny_unlisted_servers
 from kas_agents_helpers import _spec
 
 from kiro_crew.acp import kas_hook_mcp
@@ -368,3 +369,23 @@ def test_a_built_in_server_keeps_its_other_tools_granted_before_the_first_probe(
         f"@kirocrew-core/{name}" for name in declared if name != "delete_message"
     ]
     assert not governance.may_skip_gate_now("@kirocrew-core/delete_message")
+
+
+def test_an_incomplete_server_is_gone_at_setup_and_after_teardown() -> None:
+    """The floor's own guard clears the mark, so no later test on this worker sees it."""
+    from kiro_crew.platform import operator_deny_grants as odg
+
+    def mark() -> None:
+        odg.spec_build_started()
+        odg._BUILD.incomplete.add("notes")
+        odg.spec_written()
+        assert odg.built_without_list("notes")
+
+    mark()
+    guard = _reset_operator_deny_unlisted_servers()
+    next(guard)
+    assert not odg.built_without_list("notes") and not odg._BUILD.incomplete
+    mark()
+    for _ in guard:
+        pass
+    assert not odg.built_without_list("notes") and not odg._BUILD.incomplete

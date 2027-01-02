@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 
 #: The names that become an exact grant: the characters MCP allows in a tool name,
@@ -41,12 +41,27 @@ _UNLISTED_LOCK = threading.Lock()
 #: edited server can list other tools later, and :func:`newly_listed` then asks for the
 #: rebuild that grants them. Process state, under :data:`_UNLISTED_LOCK`.
 _WRITTEN_FROM: dict[str, frozenset[str]] = {}
+#: The servers whose exact grants in that spec came from kept names that were missing or cut
+#: short. Process state, under :data:`_UNLISTED_LOCK`.
+_INCOMPLETE: set[str] = set()
+
+
+def grant_can_name(server: str, tool: str) -> bool:
+    """Whether a rebuild can grant *tool* of *server* by its own name."""
+    return bool(_EXACT_SERVER.fullmatch(server) and _EXACT_NAME.fullmatch(tool))
+
+
+def built_without_list(server: str) -> bool:
+    """Whether the spec on disk used a missing or incomplete list of *server*'s tools."""
+    with _UNLISTED_LOCK:
+        return server in _INCOMPLETE
 
 
 class _SpecBuild(threading.local):
     """The lists the rebuild on this thread read, until its spec is on disk."""
 
     lists: dict[str, frozenset[str]] | None = None
+    incomplete: set[str]
 
 
 _BUILD = _SpecBuild()
@@ -55,6 +70,7 @@ _BUILD = _SpecBuild()
 def spec_build_started() -> None:
     """The rebuild on this thread starts to grant tools: keep the lists it reads."""
     _BUILD.lists = {}
+    _BUILD.incomplete = set()
 
 
 def spec_written() -> None:
@@ -69,10 +85,16 @@ def spec_written() -> None:
     with _UNLISTED_LOCK:
         _WRITTEN_FROM.clear()
         _WRITTEN_FROM.update(lists)
+        _INCOMPLETE.clear()
+        _INCOMPLETE.update(_BUILD.incomplete)
 
 
 def sibling_tool_grants(
-    ref: str, permits: Callable[[str], bool], *, remembered: bool = False
+    ref: str,
+    permits: Callable[[str], bool],
+    *,
+    remembered: bool = False,
+    saved: Iterable[str] = (),
 ) -> list[str]:
     """The exact ``@server/<tool>`` grants that stand in for a withheld ``@server``.
 
@@ -98,18 +120,23 @@ def sibling_tool_grants(
         return []
     if not withheld_by_auto_deny_tools(ref) or withheld_by_confirm_tools(ref):
         return []
-    return exact_tool_grants(server, permits, remembered=remembered)
+    return exact_tool_grants(server, permits, remembered=remembered, saved=saved)
 
 
 def exact_tool_grants(
-    server: str, permits: Callable[[str], bool], *, remembered: bool = False
+    server: str,
+    permits: Callable[[str], bool],
+    *,
+    remembered: bool = False,
+    saved: Iterable[str] = (),
 ) -> list[str]:
     """``@server/<tool>`` for each known tool of *server* that *permits* grants.
 
     For a server whose whole grant something withholds: a deny rule
     (:func:`sibling_tool_grants`) or a tool the person set to Ask
     (``mcp_provenance.ASK_TOOLS_KEY``), or a list of the only tools that run unasked
-    (``CHOSEN_TOOLS_KEY``), which *permits* applies.
+    (``CHOSEN_TOOLS_KEY``), which *permits* applies. *saved* is that list: while no check has
+    listed the server's tools, its names count as known, whatever was kept across a restart.
     """
     if not _EXACT_SERVER.fullmatch(server):
         return []
@@ -133,9 +160,12 @@ def exact_tool_grants(
             return []
         # The list the server's last successful probe gave before a restart emptied
         # the cache; the rebuild that :func:`newly_listed` triggers replaces it.
-        from kiro_crew.mcp_tool_names_store import remembered_tool_names
+        from kiro_crew.mcp_tool_names_store import kept_tool_names
 
-        listed = remembered_tool_names(server)
+        names, whole = kept_tool_names(server)
+        if _BUILD.lists is not None and not whole:
+            _BUILD.incomplete.add(server)
+        listed = [*names, *sorted(saved)]
         if not listed:
             return []
     grants: list[str] = []
@@ -153,13 +183,14 @@ def newly_listed() -> bool:
 
     True when a server :func:`exact_tool_grants` found unlisted now has a list. Each such
     server is answered once: it leaves the set here, and a rebuild that still finds no
-    list puts it back. True as well while a server lists other tools than the spec on
+    list puts it back. One whose spec on disk was built from missing or cut names is asked
+    for until a spec with its list is written. True as well while a server lists other tools than the spec on
     disk was written from (:func:`spec_written`).
     """
     with _UNLISTED_LOCK:
-        if not _UNLISTED and not _WRITTEN_FROM:
+        pending = _UNLISTED | _INCOMPLETE
+        if not pending and not _WRITTEN_FROM:
             return False
-        pending = set(_UNLISTED)
         written = dict(_WRITTEN_FROM)
     # Deferred for the same reason as in :func:`sibling_tool_grants`.
     from kiro_crew.agent_sdk import cached_mcp_tool_names
@@ -216,12 +247,14 @@ def add_sibling_grants(
         return permits(ref)
 
     for ref in dict.fromkeys(refs):
-        for exact in sibling_tool_grants(ref, _grants, remembered=True):
+        kept = chosen.get(ref[1:], ())
+        for exact in sibling_tool_grants(ref, _grants, remembered=True, saved=kept):
             if exact not in allowed:
                 allowed.append(exact)
                 added.append(exact)
     for server in dict.fromkeys(split):
-        for exact in exact_tool_grants(server, _grants, remembered=True):
+        kept = chosen.get(server, ())
+        for exact in exact_tool_grants(server, _grants, remembered=True, saved=kept):
             if exact not in allowed:
                 allowed.append(exact)
     return added
